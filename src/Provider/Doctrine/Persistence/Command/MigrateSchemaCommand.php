@@ -88,6 +88,13 @@ final class MigrateSchemaCommand extends Command
      */
     private const int MAX_PARAMETERS = 900;
 
+    /**
+     * Bytes of diffs and blame values a statement that writes converted diffs carries at most (a row larger than that
+     * gets a statement of its own): well below max_allowed_packet on MySQL (64 MiB by default) and MariaDB (16 MiB),
+     * which bounds a statement and its parameters.
+     */
+    private const int MAX_STATEMENT_BYTES = 4 * 1_024 * 1_024;
+
     private Auditor $auditor;
 
     public function setAuditor(Auditor $auditor): self
@@ -1042,15 +1049,14 @@ final class MigrateSchemaCommand extends Command
 
                 // escaped like the diffs written by the provider, so that the column charset does not matter
                 $updates[] = [
-                    'id' => is_numeric($row['id']) ? (int) $row['id'] : 0,
+                    'id' => \is_int($row['id']) || \is_string($row['id']) ? $row['id'] : throw new \UnexpectedValueException(\sprintf('Audit table %s: an id that is neither an integer nor a string.', $tableName)),
                     'diffs' => json_encode($convertedDiffs, JSON_THROW_ON_ERROR),
                     'blame' => $withBlame ? $this->legacyBlame($row) : null,
                 ];
             }
 
             $connection->transactional(function (Connection $connection) use ($tableName, $updates, $withBlame, $diffsValue, $blameValue): void {
-                // SQLite before 3.32 accepts 999 parameters per statement: 3 per row, 5 with the blame
-                foreach (array_chunk($updates, intdiv(self::MAX_PARAMETERS, $withBlame ? 5 : 3)) as $chunk) {
+                foreach ($this->chunkConvertedDiffs($updates, $withBlame) as $chunk) {
                     $this->writeConvertedDiffs($connection, $tableName, $chunk, $diffsValue, $blameValue);
                 }
             });
@@ -1069,9 +1075,45 @@ final class MigrateSchemaCommand extends Command
     }
 
     /**
-     * Writes the converted diffs of some rows, and their blame JSON when given, in one statement.
+     * Splits the rows of a batch into the statements that write them: at most MAX_PARAMETERS parameters (3 per row, 5
+     * with the blame) and MAX_STATEMENT_BYTES bytes of values per statement; a row larger than that gets a statement
+     * of its own.
      *
-     * @param non-empty-list<array{id: int, diffs: string, blame: ?string}> $updates
+     * @param list<array{id: int|string, diffs: string, blame: ?string}> $updates
+     *
+     * @return list<non-empty-list<array{id: int|string, diffs: string, blame: ?string}>>
+     */
+    private function chunkConvertedDiffs(array $updates, bool $withBlame): array
+    {
+        $maxRows = intdiv(self::MAX_PARAMETERS, $withBlame ? 5 : 3);
+        $chunks = [];
+        $chunk = [];
+        $bytes = 0;
+        foreach ($updates as $update) {
+            $size = mb_strlen($update['diffs']) + mb_strlen($update['blame'] ?? '');
+            if ([] !== $chunk && (\count($chunk) >= $maxRows || $bytes + $size > self::MAX_STATEMENT_BYTES)) {
+                $chunks[] = $chunk;
+                $chunk = [];
+                $bytes = 0;
+            }
+
+            $chunk[] = $update;
+            $bytes += $size;
+        }
+
+        if ([] !== $chunk) {
+            $chunks[] = $chunk;
+        }
+
+        return $chunks;
+    }
+
+    /**
+     * Writes the converted diffs of some rows, and their blame JSON when given, in one statement. Every row it targets
+     * is rewritten (schema_version goes from 1 to 2): a statement that rewrites fewer rows than given throws, which
+     * rolls the batch back, instead of reporting rows as converted.
+     *
+     * @param non-empty-list<array{id: int|string, diffs: string, blame: ?string}> $updates
      */
     private function writeConvertedDiffs(Connection $connection, string $tableName, array $updates, string $diffsValue, string $blameValue): void
     {
@@ -1103,12 +1145,16 @@ final class MigrateSchemaCommand extends Command
         $parameters = [...$diffsParameters, ...$blameParameters, ...$ids];
         $types = array_map(static fn (int|string $value): ParameterType => \is_int($value) ? ParameterType::INTEGER : ParameterType::STRING, $parameters);
 
-        $connection->executeStatement($sql, $parameters, $types);
+        $rewritten = $connection->executeStatement($sql, $parameters, $types);
+        if ($rewritten !== \count($ids)) {
+            throw new \RuntimeException(\sprintf('Converting the diffs of %s: %d row(s) rewritten instead of %d (ids %s).', $tableName, $rewritten, \count($ids), implode(', ', $ids)));
+        }
     }
 
     /**
-     * The blame JSON of a legacy row, as the blame phase builds it (see buildBlameMigrationSql()), or null when the
-     * row has no blame.
+     * The blame JSON of a legacy row, with the keys and values the blame phase gives it (see buildBlameMigrationSql()),
+     * encoded like the blame written by the provider; null when the row has no blame, or when a value cannot be
+     * encoded (invalid UTF-8): the blame phase then writes it in SQL, as before.
      *
      * @param array<string, mixed> $row
      */
@@ -1121,7 +1167,15 @@ final class MigrateSchemaCommand extends Command
             'ip' => $row['ip'] ?? null,
         ];
 
-        return [] === array_filter($blame, static fn (mixed $value): bool => null !== $value) ? null : json_encode($blame, JSON_THROW_ON_ERROR);
+        if ([] === array_filter($blame, static fn (mixed $value): bool => null !== $value)) {
+            return null;
+        }
+
+        try {
+            return json_encode($blame, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
     }
 
     /**
@@ -1139,7 +1193,7 @@ final class MigrateSchemaCommand extends Command
             [$tableName, $column],
         );
 
-        return \is_string($type) && 1 === preg_match('/^[a-z ]+$/', $type) ? \sprintf('CAST(? AS %s)', $type) : '?';
+        return \is_string($type) && 1 === preg_match('/^[a-z_][a-z0-9_ .]*$/', $type) ? \sprintf('CAST(? AS %s)', $type) : '?';
     }
 
     /**

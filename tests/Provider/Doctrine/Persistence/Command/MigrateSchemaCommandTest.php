@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Command;
 
+use DH\Auditor\Auditor;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\MigrateSchemaCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
@@ -33,6 +34,7 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Command\LockableTrait;
 use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\EventDispatcher\EventDispatcher;
 use Symfony\Component\Uid\Ulid;
 
 /**
@@ -780,8 +782,13 @@ final class MigrateSchemaCommandTest extends TestCase
      * The ULID of a legacy transaction carries the date of the transaction (its earliest entry), not the date of the
      * migration: the viewer shows it on the page of an action.
      */
-    public function testConvertedTransactionIdCarriesTheDateOfItsTransaction(): void
+    #[DataProvider('provideConvertedTransactionIdCarriesTheDateOfItsTransactionCases')]
+    public function testConvertedTransactionIdCarriesTheDateOfItsTransaction(string $timezone): void
     {
+        // the provider of this test, registered to an auditor whose entries are written in that timezone
+        $auditor = new Auditor($this->createAuditorConfiguration(['timezone' => $timezone]), new EventDispatcher());
+        $auditor->registerProvider($this->provider);
+
         $this->simulateLegacySchema('post_audit');
         $connection = $this->auditConnection();
         $first = $this->insertLegacyRow('post_audit', 'update', '1', ['title' => ['old' => 'a', 'new' => 'b']]);
@@ -798,9 +805,96 @@ final class MigrateSchemaCommandTest extends TestCase
         $this->assertIsString($ulid);
         $this->assertTrue(Ulid::isValid($ulid));
         $this->assertSame(
-            new \DateTimeImmutable('2023-05-17 10:42:13', new \DateTimeZone($this->provider->getAuditor()->getConfiguration()->timezone))->getTimestamp(),
+            new \DateTimeImmutable('2023-05-17 10:42:13', new \DateTimeZone($timezone))->getTimestamp(),
             Ulid::fromString($ulid)->getDateTime()->getTimestamp(),
         );
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function provideConvertedTransactionIdCarriesTheDateOfItsTransactionCases(): iterable
+    {
+        yield 'UTC' => ['UTC'];
+
+        // 08:42:13 UTC: a conversion that read the dates as UTC would be two hours late
+        yield 'Europe/Paris' => ['Europe/Paris'];
+    }
+
+    /**
+     * A transaction spread over the first and the last of three tables, and not the one in between, keeps one ULID:
+     * the last table looks it up in every table converted before, not only in the previous one.
+     */
+    public function testTransactionSkippingATableKeepsOneUlid(): void
+    {
+        foreach (['post_audit', 'comment_audit', 'tag_audit'] as $tableName) {
+            $this->simulateLegacySchema($tableName);
+        }
+
+        $connection = $this->auditConnection();
+        $postRow = $this->insertLegacyRow('post_audit', 'insert', 'shared', ['title' => ['new' => 'Shared']]);
+        $tagRow = $this->insertLegacyRow('tag_audit', 'insert', 'shared', ['title' => ['new' => 'Shared']]);
+        $connection->executeStatement('UPDATE post_audit SET transaction_hash = ? WHERE id = ?', ['shared-hash', $postRow]);
+        $connection->executeStatement('UPDATE tag_audit SET transaction_hash = ? WHERE id = ?', ['shared-hash', $tagRow]);
+        // posts converted first (5 hashes), then comments (3), then tags (1)
+        for ($i = 1; $i <= 4; ++$i) {
+            $this->insertLegacyRow('post_audit', 'insert', (string) $i, ['title' => ['new' => 'Post '.$i]]);
+        }
+
+        for ($i = 1; $i <= 3; ++$i) {
+            $this->insertLegacyRow('comment_audit', 'insert', (string) $i, ['body' => ['new' => 'Comment '.$i]]);
+        }
+
+        $commandTester = new CommandTester($this->createCommand());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--force' => true, '--convert-transaction-hash' => true]), $commandTester->getDisplay(true));
+
+        $postUlid = $connection->fetchOne('SELECT transaction_id FROM post_audit WHERE id = ?', [$postRow]);
+        $this->assertIsString($postUlid);
+        $this->assertSame($postUlid, $connection->fetchOne('SELECT transaction_id FROM tag_audit WHERE id = ?', [$tagRow]));
+        $this->assertSame(8, (int) $connection->fetchOne('SELECT COUNT(*) FROM (SELECT transaction_id FROM post_audit UNION SELECT transaction_id FROM comment_audit UNION SELECT transaction_id FROM tag_audit) t'));
+    }
+
+    /**
+     * The converted diffs of a batch are written by statements of at most MAX_PARAMETERS parameters and
+     * MAX_STATEMENT_BYTES bytes of values (max_allowed_packet on MySQL and MariaDB); a larger row gets one of its own.
+     */
+    public function testConvertedDiffsAreWrittenByStatementsOfBoundedSize(): void
+    {
+        $chunk = new \ReflectionMethod(MigrateSchemaCommand::class, 'chunkConvertedDiffs');
+        $command = $this->createCommand();
+        $row = static fn (int $id, int $bytes): array => ['id' => $id, 'diffs' => str_repeat('x', $bytes), 'blame' => null];
+
+        // by the number of parameters: 3 per row (300 rows), 5 with the blame (180 rows)
+        $small = array_map(static fn (int $id): array => $row($id, 10), range(1, 500));
+        $this->assertSame([300, 200], array_map(count(...), $chunk->invoke($command, $small, false)));
+        $this->assertSame([180, 180, 140], array_map(count(...), $chunk->invoke($command, $small, true)));
+
+        // by the size of the values: 4 MiB per statement, a larger row alone
+        $mib = 1_024 * 1_024;
+        $large = [$row(1, 3 * $mib), $row(2, $mib), $row(3, 1), $row(4, 5 * $mib), $row(5, 1)];
+        $this->assertSame([[1, 2], [3], [4], [5]], array_map(static fn (array $statement): array => array_column($statement, 'id'), $chunk->invoke($command, $large, false)));
+    }
+
+    /**
+     * A legacy blame that cannot be encoded in JSON by PHP (invalid UTF-8) does not stop the conversion: the blame
+     * phase writes it in SQL, as before.
+     */
+    public function testBlameThatCannotBeEncodedIsLeftToTheBlamePhase(): void
+    {
+        $connection = $this->auditConnection();
+        if (!$connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('MySQL, MariaDB and PostgreSQL reject invalid UTF-8 in a text column.');
+        }
+
+        $this->simulateLegacySchema('post_audit');
+        $id = $this->insertLegacyRow('post_audit', 'update', '1', ['title' => ['old' => 'Old', 'new' => 'New']]);
+        $connection->executeStatement('UPDATE post_audit SET blame_user = ?, ip = ? WHERE id = ?', ["dark.vador\xff", '1.2.3.4', $id]);
+
+        $commandTester = new CommandTester($this->createCommand());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--force' => true, '--convert-all' => true]), $commandTester->getDisplay(true));
+
+        $this->assertSame(2, (int) $connection->fetchOne('SELECT schema_version FROM post_audit WHERE id = ?', [$id]));
+        $this->assertNotNull($connection->fetchOne('SELECT blame FROM post_audit WHERE id = ?', [$id]), 'The blame phase writes the blame.');
     }
 
     /**
