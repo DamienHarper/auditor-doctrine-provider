@@ -23,7 +23,8 @@ of magnitude and to compare configurations, and measure your own workload before
 - **Before the 2.0 release**, fewer indexes, `RETURNING id` on PostgreSQL, a lighter transaction page, deferred joins
   for deep pages on MySQL and a batched `audit:snapshot`: see [Before the 2.0 release](#-before-the-20-release-write-read-and-snapshot).
 - **Migrating** a 1,000,000-row schema v1 audit table with `audit:schema:migrate --force --convert-all` took
-  **5 minutes on MySQL** and **3 minutes on PostgreSQL**.
+  **5 minutes on MySQL** and **3 minutes on PostgreSQL**; the audit tables of an application (67 tables, 284,539 rows)
+  take **1 minute on MySQL**, 56 % less than before the ULID lookups were narrowed and the diffs written in batches.
   See [Schema v2 migration](#-schema-v2-migration).
 
 ## 🚀 Before the 2.0 release: write, read and snapshot
@@ -337,12 +338,16 @@ The migration of a schema v1 audit table (see [Upgrading to 2.0](../../upgrade/v
 | **Total**                                             | **4 min 59 s**    | **3 min 13 s**    |
 | Table size after `OPTIMIZE TABLE` / `VACUUM FULL`     | 690 MiB (+26 %)   | 614 MiB (+37 %)   |
 
+These figures were measured before the blame moved after the conversions and the diffs were written in batches
+(see [Many audit tables](#many-audit-tables)).
+
 After the migration, both tables had 60,000 distinct `transaction_id` values (one per legacy transaction, the
 grouping is kept), no row without `transaction_id`, `blame` or `source` in its diffs, and every row at
 `schema_version` 2.
 
-- **What takes the time**: every row is read, its diffs decoded, rewritten in the v2 envelope and updated. Both
-  conversions work in batches of 500 rows (or transactions), each written in one database transaction, and read the
+- **What takes the time**: every row is read, its diffs decoded, rewritten in the v2 envelope and updated. The diffs
+  conversion works in batches of 500 rows, each written in one database transaction, the transaction hash conversion
+  in batches of 300 hashes, one `UPDATE` each; both read the
   rows through the primary key or the `transaction_hash` index: their duration grows linearly with the size of the
   audit tables.
 - **Disk space**: the rows are rewritten in place, so the table grows during the migration (878 MiB on MySQL and up
@@ -364,6 +369,38 @@ The scripts are not part of the repository; the steps are:
 ```bash
 time bin/console audit:schema:migrate --force --convert-all
 ```
+
+### Many audit tables
+
+The table above has one audit table. An application audits many entities, and a legacy transaction may span several
+of their audit tables: the conversion gives it one ULID across them, which costs lookups in the other tables. It was
+timed on a copy of the audit tables of a production application, back to back before and after the changes listed
+below, on the same data restored twice.
+
+- **Data**: 67 audit tables, 284,539 rows, 128,699 `transaction_hash` values counted per table (125,904
+  transactions), 293 MiB;
+  `ANALYZE TABLE` run after the restore.
+- **Machine**: MySQL 8.4 (official Docker image, default configuration) on a developer laptop (Docker Desktop on
+  macOS), `audit:schema:migrate --force --convert-all --no-debug` in a Symfony application.
+
+| Step                                         | Before     | After      |
+|----------------------------------------------|-----------:|-----------:|
+| `transaction_hash` → `transaction_id`        | 70.9 s     | 18.8 s     |
+| Diffs conversion (with the blame)            | 36.8 s     | 25.0 s     |
+| **Whole command**                            | **137.0 s**| **60.5 s** |
+
+Both runs left the same rows, transactions (125,904 ULIDs across the tables), diffs and blame, table by table.
+
+- **ULID lookups**: before, each batch of 300 hashes looked them up in every audit table, its own included (30,686 queries for
+  20.6 s). Now only the tables that may hold ULIDs are looked up (those converted earlier, in this run or an
+  interrupted one), and the tables are converted from the one with the most transactions to the one with the
+  fewest, so that the large tables, which make most of the batches, are looked up in few other tables.
+- **Diffs written in batches**: one `UPDATE` per row (284,539 statements) became one statement per chunk of rows.
+- **One rewrite less**: the blame JSON of a row is written by the statement that writes its converted diffs; a
+  separate `UPDATE` of the whole table only fills the rows left out (no `--convert-diffs`, unconvertible rows).
+- **Table statistics**: the same copy restored without `ANALYZE TABLE` took 270 s before the changes, the query
+  planner reading whole tables instead of the `transaction_hash` index. Analyze the tables of a restored copy before
+  timing a rehearsal.
 
 ## Next Steps
 

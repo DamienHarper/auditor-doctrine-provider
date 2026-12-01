@@ -43,8 +43,10 @@ use Symfony\Component\Uid\Ulid;
  * Migration is split into two DDL phases so that optional data conversions can run
  * while legacy columns are still present:
  *
- *   Phase 1 (additive)   — add new columns, mark rows as schema_version=1, migrate blame JSON
- *   Conversions          — --convert-transaction-hash and/or --convert-diffs (reads transaction_hash)
+ *   Phase 1 (additive)   — add new columns, mark rows as schema_version=1
+ *   Conversions          — --convert-transaction-hash and/or --convert-diffs (reads transaction_hash); the diffs
+ *                          conversion also writes the blame JSON of the rows it rewrites
+ *   Blame                — the blame JSON of the rows that have none yet (no --convert-diffs, rows left unconverted)
  *   Phase 2 (destructive)— drop the indexes covering legacy columns, then the legacy columns (transaction_hash, blame_user, …);
  *                          the alteration that drops the last one sets the v2 default of schema_version (2)
  *
@@ -80,6 +82,18 @@ final class MigrateSchemaCommand extends Command
      * parameters per hash, below the 999 parameters of SQLite before 3.32.
      */
     private const int HASH_BATCH_SIZE = 300;
+
+    /**
+     * Parameters of a statement that writes converted diffs: below the 999 parameters of SQLite before 3.32.
+     */
+    private const int MAX_PARAMETERS = 900;
+
+    /**
+     * Bytes of diffs and blame values a statement that writes converted diffs carries at most (a row larger than that
+     * gets a statement of its own): well below max_allowed_packet on MySQL (64 MiB by default) and MariaDB (16 MiB),
+     * which bounds a statement and its parameters.
+     */
+    private const int MAX_STATEMENT_BYTES = 4 * 1_024 * 1_024;
 
     private Auditor $auditor;
 
@@ -200,7 +214,7 @@ final class MigrateSchemaCommand extends Command
         // Tables to use for diffs conversion: DDL tables + diffs-only tables (already migrated DDL).
         $allDiffsTables = array_merge($tables, $diffsOnlyTables);
 
-        $hasDdl = [] !== array_filter(array_column($allDdlSqls, 'additive')) || [] !== array_filter(array_column($allDdlSqls, 'destructive'));
+        $hasDdl = [] !== array_filter(array_column($allDdlSqls, 'additive')) || [] !== array_filter(array_column($allDdlSqls, 'blame')) || [] !== array_filter(array_column($allDdlSqls, 'destructive'));
 
         if ([] === $tables && !$convertDiffs) {
             // Only unconverted diffs are left: this is not "nothing to migrate".
@@ -239,7 +253,13 @@ final class MigrateSchemaCommand extends Command
             }
 
             if ($convertDiffs) {
-                $io->text('    [+ UPDATE queries to convert diffs (executed in PHP batches)]');
+                $io->text('    [+ UPDATE queries to convert diffs (executed in PHP batches), with the blame of the rows they rewrite]');
+            }
+
+            foreach ($allDdlSqls as $phases) {
+                foreach ($phases['blame'] as $sql) {
+                    $io->text(\sprintf('    %s;', $sql));
+                }
             }
 
             if (null === $limit) {
@@ -277,7 +297,15 @@ final class MigrateSchemaCommand extends Command
             return $dumpSql ? Command::SUCCESS : Command::FAILURE;
         }
 
-        // Phase 1: additive DDL — add new columns, mark rows, migrate blame
+        // Tables that had transaction_id before this run: the only ones that may hold ULIDs given by an earlier run.
+        $tablesWithTransactionId = [];
+        foreach ($this->collectAuditTables($provider, $schemaManager) as $auditTableName => [, $table]) {
+            if (isset($tables[$auditTableName]) && $table->hasColumn('transaction_id')) {
+                $tablesWithTransactionId[$auditTableName] = true;
+            }
+        }
+
+        // Phase 1: additive DDL — add new columns, mark rows
         foreach ($tables as $tableName => $connection) {
             $additiveSqls = $allDdlSqls[$tableName]['additive'] ?? [];
             if ([] !== $additiveSqls) {
@@ -291,7 +319,7 @@ final class MigrateSchemaCommand extends Command
         if ($convertTransactionHash) {
             $io->newLine();
             $io->text('<comment>Converting transaction_hash → transaction_id (ULID)...</comment>');
-            $this->convertTransactionHashAcrossTables($tables, $limit, $io);
+            $this->convertTransactionHashAcrossTables($tables, $tablesWithTransactionId, $limit, $io);
         }
 
         // Per-table diffs conversion (includes tables whose DDL was already applied in a previous run)
@@ -306,6 +334,14 @@ final class MigrateSchemaCommand extends Command
                 $limit,
                 $io,
             );
+        }
+
+        // Blame of the rows the diffs conversion did not rewrite, before the legacy columns are dropped
+        foreach ($tables as $tableName => $connection) {
+            $blameSqls = $allDdlSqls[$tableName]['blame'] ?? [];
+            if ([] !== $blameSqls) {
+                $this->executeStatements($connection, $blameSqls);
+            }
         }
 
         // Phase 2: destructive DDL — drop legacy columns
@@ -524,10 +560,11 @@ final class MigrateSchemaCommand extends Command
     }
 
     /**
-     * Generates additive and destructive DDL SQL statements per legacy audit table.
+     * Generates the additive, blame and destructive SQL statements per legacy audit table.
      *
      * Additive: add new columns (idempotent — skips already-present columns),
-     *           existing rows get schema_version=1, migrate blame columns to JSON.
+     *           existing rows get schema_version=1.
+     * Blame: migrate the blame columns to JSON, for the rows that have no blame yet (run after the conversions).
      * Destructive: drop the indexes covering legacy columns, then the legacy columns (transaction_hash, blame_user, …),
      *              in one table alteration: SQLite rebuilds the table once instead of once per column and index. When
      *              no legacy column is left after it, the same alteration sets the default of schema_version to the
@@ -537,7 +574,7 @@ final class MigrateSchemaCommand extends Command
      * @param bool                      $dropTransactionHash Whether to include transaction_hash in the destructive phase:
      *                                                       false keeps it, unconverted, for a later run
      *
-     * @return array<string, array{additive: list<string>, destructive: list<string>}>
+     * @return array<string, array{additive: list<string>, blame: list<string>, destructive: list<string>}>
      */
     private function generateDdlStatements(array $tables, bool $dropTransactionHash): array
     {
@@ -589,11 +626,10 @@ final class MigrateSchemaCommand extends Command
                 }
             }
 
-            // 2. Migrate blame fields to the new blame JSON column (idempotent — WHERE filters nulls). The legacy columns
-            // are dropped in one alteration, so they are either all there or all gone.
-            if ($table->hasColumn('blame_user')) {
-                $additive[] = $this->buildBlameMigrationSql($tableName, $connection);
-            }
+            // 2. Migrate blame fields to the new blame JSON column, for the rows the diffs conversion did not rewrite
+            // (idempotent — WHERE filters nulls). The legacy columns are dropped in one alteration, so they are either
+            // all there or all gone.
+            $blame = $table->hasColumn('blame_user') ? [$this->buildBlameMigrationSql($tableName, $connection)] : [];
 
             // 3. Drop legacy columns (destructive — executed after conversions, and only when --limit is not set).
             // Skip transaction_hash if it should be preserved for a subsequent conversion run.
@@ -646,14 +682,15 @@ final class MigrateSchemaCommand extends Command
                 });
             }
 
-            $allSqls[$tableName] = ['additive' => $additive, 'destructive' => $destructive];
+            $allSqls[$tableName] = ['additive' => $additive, 'blame' => $blame, 'destructive' => $destructive];
         }
 
         return $allSqls;
     }
 
     /**
-     * Builds the SQL statement that migrates legacy blame columns into the new blame JSON column.
+     * Builds the SQL statement that migrates legacy blame columns into the new blame JSON column, for the rows that
+     * have no blame yet: the diffs conversion writes the blame of the rows it rewrites (see convertDiffsForTable()).
      */
     private function buildBlameMigrationSql(string $tableName, Connection $connection): string
     {
@@ -666,7 +703,7 @@ final class MigrateSchemaCommand extends Command
         };
 
         return \sprintf(
-            'UPDATE %s SET blame = %s WHERE blame_user IS NOT NULL OR blame_user_fqdn IS NOT NULL OR blame_user_firewall IS NOT NULL OR ip IS NOT NULL',
+            'UPDATE %s SET blame = %s WHERE blame IS NULL AND (blame_user IS NOT NULL OR blame_user_fqdn IS NOT NULL OR blame_user_firewall IS NOT NULL OR ip IS NOT NULL)',
             $tableName,
             $jsonBuild,
         );
@@ -676,17 +713,25 @@ final class MigrateSchemaCommand extends Command
      * Converts legacy transaction_hash (SHA1) values to transaction_id (ULID) across all tables.
      *
      * Table by table, the distinct hashes left to convert are read in batches of HASH_BATCH_SIZE, in hash order (keyset
-     * pagination on the transaction_hash index). For each batch, the ULID a hash already got in any table (converted
-     * earlier in this run, or by an interrupted run) is reused, and the other hashes get a new one: the entries of a
-     * legacy transaction get one ULID across all tables and storages. One UPDATE per batch writes them.
+     * pagination on the transaction_hash index), each with the date of its earliest entry. For each batch, the ULID a
+     * hash already got in another table is reused, and the other hashes get a new one, dated like their transaction:
+     * the entries of a legacy transaction get one ULID across all tables and storages. One UPDATE per batch writes them.
      * Memory stays bounded by the batch size, and every table is only read and written for its own hashes.
+     *
+     * Only the tables that may already hold ULIDs are looked up: those that had transaction_id before this run (an
+     * earlier run added it, and may have converted some of their hashes: interrupted run, --limit), and those converted
+     * earlier in this run. The UPDATE of a batch gives every row of a hash its ULID at once, so the table being
+     * converted holds none of the hashes it reads. The tables are converted from the one with the most hashes to the
+     * one with the fewest: the large tables, which make most of the batches, are looked up in few other tables (none
+     * for the first one, on a first run).
      *
      * Idempotent: already-converted rows (transaction_id IS NOT NULL) are never touched.
      * --limit unit: number of unique hashes, counted per table.
      *
      * @param array<string, Connection> $tables
+     * @param array<string, true>       $tablesWithTransactionId tables that had transaction_id before this run
      */
-    private function convertTransactionHashAcrossTables(array $tables, ?int $limit, SymfonyStyle $io): void
+    private function convertTransactionHashAcrossTables(array $tables, array $tablesWithTransactionId, ?int $limit, SymfonyStyle $io): void
     {
         $tables = array_filter(
             $tables,
@@ -694,17 +739,25 @@ final class MigrateSchemaCommand extends Command
             ARRAY_FILTER_USE_BOTH,
         );
 
-        $leftHashes = 0;
+        $leftHashesPerTable = [];
         foreach ($tables as $tableName => $connection) {
             $count = $connection->fetchOne(\sprintf('SELECT COUNT(DISTINCT transaction_hash) FROM %s WHERE transaction_id IS NULL AND transaction_hash IS NOT NULL', $tableName));
-            $leftHashes += is_numeric($count) ? (int) $count : 0;
+            $leftHashesPerTable[$tableName] = is_numeric($count) ? (int) $count : 0;
         }
 
+        $leftHashes = array_sum($leftHashesPerTable);
         if (0 === $leftHashes) {
             $io->text('  No transaction_hash values to convert.');
 
             return;
         }
+
+        // most hashes first; a stable order otherwise
+        uksort($tables, static fn (string $a, string $b): int => [$leftHashesPerTable[$b], $a] <=> [$leftHashesPerTable[$a], $b]);
+
+        // the tables that may hold ULIDs given before (see above)
+        $tablesWithUlids = array_intersect_key($tables, $tablesWithTransactionId);
+        $timezone = new \DateTimeZone($this->auditor->getConfiguration()->timezone);
 
         $startTime = microtime(true);
         $processed = 0;
@@ -717,19 +770,28 @@ final class MigrateSchemaCommand extends Command
             while (null === $limit || $processed < $limit) {
                 $batchSize = null === $limit ? self::HASH_BATCH_SIZE : min(self::HASH_BATCH_SIZE, $limit - $processed);
 
-                /** @var list<string> $hashes */
-                $hashes = array_map(strval(...), $connection->fetchFirstColumn(
-                    \sprintf('SELECT DISTINCT transaction_hash FROM %s WHERE transaction_hash > ? AND transaction_id IS NULL ORDER BY transaction_hash LIMIT %d', $tableName, $batchSize),
+                /** @var array<string, string> $dates date of the earliest entry, keyed by hash */
+                $dates = [];
+                foreach ($connection->fetchAllNumeric(
+                    \sprintf('SELECT transaction_hash, MIN(created_at) FROM %s WHERE transaction_hash > ? AND transaction_id IS NULL GROUP BY transaction_hash ORDER BY transaction_hash LIMIT %d', $tableName, $batchSize),
                     [$lastHash],
-                ));
+                ) as [$hash, $createdAt]) {
+                    $dates[(string) $hash] = (string) $createdAt;
+                }
 
-                if ([] === $hashes) {
+                if ([] === $dates) {
                     break;
                 }
 
+                $hashes = array_map(strval(...), array_keys($dates));
+
                 // the ULID each hash got in a table converted before, otherwise a new one
                 $ulids = [];
-                foreach ($tables as $otherTableName => $otherConnection) {
+                foreach ($tablesWithUlids as $otherTableName => $otherConnection) {
+                    if ($otherTableName === $tableName) {
+                        continue;
+                    }
+
                     $pairs = $otherConnection->fetchAllNumeric(
                         \sprintf('SELECT DISTINCT transaction_hash, transaction_id FROM %s WHERE transaction_hash IN (?) AND transaction_id IS NOT NULL', $otherTableName),
                         [$hashes],
@@ -745,7 +807,7 @@ final class MigrateSchemaCommand extends Command
                 foreach ($hashes as $hash) {
                     $cases[] = 'WHEN ? THEN ?';
                     $parameters[] = $hash;
-                    $parameters[] = $ulids[$hash] ?? (string) new Ulid();
+                    $parameters[] = $ulids[$hash] ?? $this->legacyTransactionUlid($dates[$hash], $timezone);
                 }
 
                 $sql = \sprintf(
@@ -762,6 +824,10 @@ final class MigrateSchemaCommand extends Command
                 if (\count($hashes) < $batchSize) {
                     break;
                 }
+            }
+
+            if (0 < $tableRows) {
+                $tablesWithUlids[$tableName] = $connection;
             }
 
             $totalRows += $tableRows;
@@ -789,6 +855,22 @@ final class MigrateSchemaCommand extends Command
                 $remaining,
             ));
         }
+    }
+
+    /**
+     * A new ULID for a legacy transaction, dated by its earliest entry (written in the configured timezone), so that
+     * the date of the ULID is the date of the transaction, not the date of the migration. A date that cannot be read, or before 1970,
+     * falls back to the current time.
+     */
+    private function legacyTransactionUlid(string $createdAt, \DateTimeZone $timezone): string
+    {
+        try {
+            $date = new \DateTimeImmutable($createdAt, $timezone);
+        } catch (\Exception) {
+            return (string) new Ulid();
+        }
+
+        return 0 > $date->getTimestamp() ? (string) new Ulid() : Ulid::generate($date);
     }
 
     /**
@@ -904,9 +986,11 @@ final class MigrateSchemaCommand extends Command
      * conversion of a large table would cost (rows / BATCH_SIZE) × rows row reads.
      * No OFFSET is used and every run starts from the first unconverted row, so the operation is
      * safe to resume after an interruption.
-     * Each batch is written in one database transaction: in autocommit mode, each UPDATE would be committed
-     * (and its log flushed to disk) on its own, which dominates the duration of the conversion. A failing row
-     * rolls its whole batch back, and the next run converts it again.
+     * Each batch is written in one database transaction, by a few UPDATE statements that each rewrite many rows (one
+     * CASE on the id), instead of one statement per row: the round trips and the per-statement work dominated the
+     * duration of the conversion. A failing statement rolls its whole batch back, and the next run converts it again.
+     * While the table still has the legacy blame columns, the same statements write the blame JSON of the rows they
+     * rewrite, so that a row is rewritten once; the rows left out get theirs from the blame phase.
      * A row that cannot be converted (see convertLegacyDiffs()) is left as it is, at schema_version 1, and reported.
      *
      * @param array<string, true>                         $jsonFields    JSON fields of the entities audited in this table
@@ -918,6 +1002,11 @@ final class MigrateSchemaCommand extends Command
     private function convertDiffsForTable(string $tableName, Connection $connection, array $jsonFields, array $auditedEntity, SymfonyStyle $io, ?int $limit): array
     {
         $io->text(\sprintf('  Converting legacy diffs for <info>%s</info>...', $tableName));
+
+        $columns = SchemaHelper::getTableColumnNames($connection, $tableName);
+        $withBlame = \in_array('blame_user', $columns, true) && \in_array('blame', $columns, true);
+        $diffsValue = $this->jsonValuePlaceholder($connection, $tableName, 'diffs');
+        $blameValue = $withBlame ? $this->jsonValuePlaceholder($connection, $tableName, 'blame') : '?';
 
         $converted = 0;
         $skipped = [];
@@ -937,7 +1026,8 @@ final class MigrateSchemaCommand extends Command
 
             $rows = $connection->fetchAllAssociative(
                 \sprintf(
-                    'SELECT id, type, object_id, discriminator, diffs FROM %s WHERE schema_version = 1 AND id > ? ORDER BY id LIMIT %d',
+                    'SELECT id, type, object_id, discriminator, diffs%s FROM %s WHERE schema_version = 1 AND id > ? ORDER BY id LIMIT %d',
+                    $withBlame ? ', blame_user, blame_user_fqdn, blame_user_firewall, ip' : '',
                     $tableName,
                     $batchLimit,
                 ),
@@ -959,12 +1049,16 @@ final class MigrateSchemaCommand extends Command
                 }
 
                 // escaped like the diffs written by the provider, so that the column charset does not matter
-                $updates[] = ['id' => $row['id'], 'diffs' => json_encode($convertedDiffs, JSON_THROW_ON_ERROR)];
+                $updates[] = [
+                    'id' => \is_int($row['id']) || \is_string($row['id']) ? $row['id'] : throw new \UnexpectedValueException(\sprintf('Audit table %s: an id that is neither an integer nor a string.', $tableName)),
+                    'diffs' => json_encode($convertedDiffs, JSON_THROW_ON_ERROR),
+                    'blame' => $withBlame ? $this->legacyBlame($row) : null,
+                ];
             }
 
-            $connection->transactional(static function (Connection $connection) use ($tableName, $updates): void {
-                foreach ($updates as $update) {
-                    $connection->update($tableName, ['diffs' => $update['diffs'], 'schema_version' => 2], ['id' => $update['id']]);
+            $connection->transactional(function (Connection $connection) use ($tableName, $updates, $withBlame, $diffsValue, $blameValue): void {
+                foreach ($this->chunkConvertedDiffs($updates, $withBlame) as $chunk) {
+                    $this->writeConvertedDiffs($connection, $tableName, $chunk, $diffsValue, $blameValue);
                 }
             });
 
@@ -979,6 +1073,128 @@ final class MigrateSchemaCommand extends Command
         $io->text(\sprintf('    Converted <info>%d</info> row(s)%s.', $converted, [] === $skipped ? '' : \sprintf(', <comment>%d left unconverted</comment>', \count($skipped))));
 
         return [$converted, $skipped];
+    }
+
+    /**
+     * Splits the rows of a batch into the statements that write them: at most MAX_PARAMETERS parameters (3 per row, 5
+     * with the blame) and MAX_STATEMENT_BYTES bytes of values per statement; a row larger than that gets a statement
+     * of its own.
+     *
+     * @param list<array{id: int|string, diffs: string, blame: ?string}> $updates
+     *
+     * @return list<non-empty-list<array{id: int|string, diffs: string, blame: ?string}>>
+     */
+    private function chunkConvertedDiffs(array $updates, bool $withBlame): array
+    {
+        $maxRows = intdiv(self::MAX_PARAMETERS, $withBlame ? 5 : 3);
+        $chunks = [];
+        $chunk = [];
+        $bytes = 0;
+        foreach ($updates as $update) {
+            $size = mb_strlen($update['diffs']) + mb_strlen($update['blame'] ?? '');
+            if ([] !== $chunk && (\count($chunk) >= $maxRows || $bytes + $size > self::MAX_STATEMENT_BYTES)) {
+                $chunks[] = $chunk;
+                $chunk = [];
+                $bytes = 0;
+            }
+
+            $chunk[] = $update;
+            $bytes += $size;
+        }
+
+        if ([] !== $chunk) {
+            $chunks[] = $chunk;
+        }
+
+        return $chunks;
+    }
+
+    /**
+     * Writes the converted diffs of some rows, and their blame JSON when given, in one statement. Every row it targets
+     * is rewritten (schema_version goes from 1 to 2): a statement that rewrites fewer rows than given throws, which
+     * rolls the batch back, instead of reporting rows as converted.
+     *
+     * @param non-empty-list<array{id: int|string, diffs: string, blame: ?string}> $updates
+     */
+    private function writeConvertedDiffs(Connection $connection, string $tableName, array $updates, string $diffsValue, string $blameValue): void
+    {
+        $diffsCases = [];
+        $blameCases = [];
+        $diffsParameters = [];
+        $blameParameters = [];
+        $ids = [];
+        foreach ($updates as $update) {
+            $diffsCases[] = 'WHEN ? THEN '.$diffsValue;
+            $diffsParameters[] = $update['id'];
+            $diffsParameters[] = $update['diffs'];
+            if (null !== $update['blame']) {
+                $blameCases[] = 'WHEN ? THEN '.$blameValue;
+                $blameParameters[] = $update['id'];
+                $blameParameters[] = $update['blame'];
+            }
+
+            $ids[] = $update['id'];
+        }
+
+        $sql = \sprintf(
+            'UPDATE %s SET diffs = CASE id %s END%s, schema_version = 2 WHERE id IN (%s)',
+            $tableName,
+            implode(' ', $diffsCases),
+            [] === $blameCases ? '' : \sprintf(', blame = CASE id %s ELSE blame END', implode(' ', $blameCases)),
+            implode(', ', array_fill(0, \count($ids), '?')),
+        );
+        $parameters = [...$diffsParameters, ...$blameParameters, ...$ids];
+        $types = array_map(static fn (int|string $value): ParameterType => \is_int($value) ? ParameterType::INTEGER : ParameterType::STRING, $parameters);
+
+        $rewritten = $connection->executeStatement($sql, $parameters, $types);
+        if ($rewritten !== \count($ids)) {
+            throw new \RuntimeException(\sprintf('Converting the diffs of %s: %d row(s) rewritten instead of %d (ids %s).', $tableName, $rewritten, \count($ids), implode(', ', $ids)));
+        }
+    }
+
+    /**
+     * The blame JSON of a legacy row, with the keys and values the blame phase gives it (see buildBlameMigrationSql()),
+     * encoded like the blame written by the provider; null when the row has no blame, or when a value cannot be
+     * encoded (invalid UTF-8): the blame phase then writes it in SQL, as before.
+     *
+     * @param array<string, mixed> $row
+     */
+    private function legacyBlame(array $row): ?string
+    {
+        $blame = [
+            'username' => $row['blame_user'] ?? null,
+            'user_fqdn' => $row['blame_user_fqdn'] ?? null,
+            'user_firewall' => $row['blame_user_firewall'] ?? null,
+            'ip' => $row['ip'] ?? null,
+        ];
+
+        if ([] === array_filter($blame, static fn (mixed $value): bool => null !== $value)) {
+            return null;
+        }
+
+        try {
+            return json_encode($blame, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
+    }
+
+    /**
+     * The placeholder of a JSON value written to a column inside a CASE expression. PostgreSQL types a CASE of
+     * parameters as text, and does not assign text to a json or jsonb column: the value is cast to the column type.
+     */
+    private function jsonValuePlaceholder(Connection $connection, string $tableName, string $column): string
+    {
+        if (!$connection->getDatabasePlatform() instanceof PostgreSQLPlatform) {
+            return '?';
+        }
+
+        $type = $connection->fetchOne(
+            'SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = CAST(? AS regclass) AND attname = ? AND NOT attisdropped',
+            [$tableName, $column],
+        );
+
+        return \is_string($type) && 1 === preg_match('/^[a-z_][a-z0-9_ .]*$/', $type) ? \sprintf('CAST(? AS %s)', $type) : '?';
     }
 
     /**
