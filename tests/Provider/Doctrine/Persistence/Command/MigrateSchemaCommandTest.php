@@ -26,12 +26,14 @@ use Doctrine\DBAL\Schema\ColumnDiff;
 use Doctrine\DBAL\Schema\Index\IndexedColumn;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Schema\Table;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Depends;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Command\LockableTrait;
 use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\Uid\Ulid;
 
 /**
  * @internal
@@ -772,6 +774,130 @@ final class MigrateSchemaCommandTest extends TestCase
 
         $this->assertMatchesRegularExpression('/(\[OK\] Audit schema migration completed successfully!|Step done\. The migration is not complete)/', $commandTester->getDisplay());
         $this->assertSame('01JZZZZZZZZZZZZZZZZZZZZZZZ', $connection->fetchOne('SELECT transaction_id FROM comment_audit WHERE id = ?', [$commentRow]));
+    }
+
+    /**
+     * The ULID of a legacy transaction carries the date of the transaction (its earliest entry), not the date of the
+     * migration: the viewer shows it on the page of an action.
+     */
+    public function testConvertedTransactionIdCarriesTheDateOfItsTransaction(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $connection = $this->auditConnection();
+        $first = $this->insertLegacyRow('post_audit', 'update', '1', ['title' => ['old' => 'a', 'new' => 'b']]);
+        $second = $this->insertLegacyRow('post_audit', 'update', '2', ['title' => ['old' => 'c', 'new' => 'd']]);
+        $connection->executeStatement('UPDATE post_audit SET transaction_hash = ?, created_at = ? WHERE id = ?', ['one-transaction', '2023-05-17 10:42:13', $first]);
+        $connection->executeStatement('UPDATE post_audit SET transaction_hash = ?, created_at = ? WHERE id = ?', ['one-transaction', '2023-05-17 10:42:14', $second]);
+
+        $commandTester = new CommandTester($this->createCommand());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--force' => true, '--convert-transaction-hash' => true]));
+
+        $ulids = array_unique($connection->fetchFirstColumn('SELECT transaction_id FROM post_audit WHERE id IN (?, ?)', [$first, $second]));
+        $this->assertCount(1, $ulids);
+        $ulid = reset($ulids);
+        $this->assertIsString($ulid);
+        $this->assertTrue(Ulid::isValid($ulid));
+        $this->assertSame(
+            new \DateTimeImmutable('2023-05-17 10:42:13', new \DateTimeZone($this->provider->getAuditor()->getConfiguration()->timezone))->getTimestamp(),
+            Ulid::fromString($ulid)->getDateTime()->getTimestamp(),
+        );
+    }
+
+    /**
+     * A legacy transaction spread over several tables gets one ULID, whichever table is converted first: the tables
+     * are converted from the one with the most transactions to the one with the fewest.
+     */
+    #[DataProvider('provideTransactionSpreadOverTablesKeepsOneUlidCases')]
+    public function testTransactionSpreadOverTablesKeepsOneUlid(int $otherPostTransactions, int $otherCommentTransactions): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $this->simulateLegacySchema('comment_audit');
+        $connection = $this->auditConnection();
+
+        $postRow = $this->insertLegacyRow('post_audit', 'insert', 'shared', ['title' => ['new' => 'Shared']]);
+        $commentRow = $this->insertLegacyRow('comment_audit', 'insert', 'shared', ['body' => ['new' => 'Shared']]);
+        $connection->executeStatement('UPDATE post_audit SET transaction_hash = ? WHERE id = ?', ['shared-hash', $postRow]);
+        $connection->executeStatement('UPDATE comment_audit SET transaction_hash = ? WHERE id = ?', ['shared-hash', $commentRow]);
+        for ($i = 1; $i <= $otherPostTransactions; ++$i) {
+            $this->insertLegacyRow('post_audit', 'insert', (string) $i, ['title' => ['new' => 'Post '.$i]]);
+        }
+
+        for ($i = 1; $i <= $otherCommentTransactions; ++$i) {
+            $this->insertLegacyRow('comment_audit', 'insert', (string) $i, ['body' => ['new' => 'Comment '.$i]]);
+        }
+
+        $commandTester = new CommandTester($this->createCommand());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--force' => true, '--convert-transaction-hash' => true]));
+
+        $postUlid = $connection->fetchOne('SELECT transaction_id FROM post_audit WHERE id = ?', [$postRow]);
+        $this->assertIsString($postUlid);
+        $this->assertSame($postUlid, $connection->fetchOne('SELECT transaction_id FROM comment_audit WHERE id = ?', [$commentRow]));
+        $this->assertSame(1 + $otherPostTransactions + $otherCommentTransactions, (int) $connection->fetchOne('SELECT COUNT(*) FROM (SELECT transaction_id FROM post_audit UNION SELECT transaction_id FROM comment_audit) t'));
+    }
+
+    /**
+     * @return iterable<string, array{int, int}>
+     */
+    public static function provideTransactionSpreadOverTablesKeepsOneUlidCases(): iterable
+    {
+        yield 'posts converted first' => [3, 0];
+
+        yield 'comments converted first' => [0, 3];
+    }
+
+    /**
+     * The blame of a row whose diffs cannot be converted is migrated all the same: the legacy columns are dropped.
+     */
+    public function testBlameIsMigratedForARowLeftUnconverted(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $connection = $this->auditConnection();
+        $unconvertible = $this->insertLegacyRow('post_audit', 'merge', '1', ['title' => ['new' => 'Merged']]);
+        $converted = $this->insertLegacyRow('post_audit', 'update', '2', ['title' => ['old' => 'Old', 'new' => 'New']]);
+        $connection->executeStatement('UPDATE post_audit SET blame_user = ?, blame_user_fqdn = ?, blame_user_firewall = ?, ip = ?', ['dark.vador', 'App\User', 'main', '1.2.3.4']);
+
+        $commandTester = new CommandTester($this->createCommand());
+        $this->assertSame(Command::FAILURE, $commandTester->execute(['--force' => true, '--convert-all' => true]), 'The unconvertible row is reported.');
+        $this->assertFalse($this->auditTable('post_audit')->hasColumn('blame_user'));
+
+        foreach ([$unconvertible, $converted] as $id) {
+            $blame = json_decode((string) $connection->fetchOne('SELECT blame FROM post_audit WHERE id = ?', [$id]), true);
+            $this->assertSame(['ip' => '1.2.3.4', 'user_firewall' => 'main', 'user_fqdn' => 'App\User', 'username' => 'dark.vador'], \is_array($blame) ? $this->sortKeysRecursively($blame) : $blame, 'Row '.$id);
+        }
+    }
+
+    /**
+     * Without --convert-diffs, the blame is migrated too.
+     */
+    public function testBlameIsMigratedWithoutTheConversionOfTheDiffs(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $connection = $this->auditConnection();
+        $id = $this->insertLegacyRow('post_audit', 'update', '1', ['title' => ['old' => 'Old', 'new' => 'New']]);
+        $connection->update('post_audit', ['blame_user' => 'dark.vador', 'ip' => '1.2.3.4'], ['id' => $id]);
+
+        $commandTester = new CommandTester($this->createCommand());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--force' => true, '--convert-transaction-hash' => true]));
+
+        $blame = json_decode((string) $connection->fetchOne('SELECT blame FROM post_audit WHERE id = ?', [$id]), true);
+        $this->assertIsArray($blame);
+        $this->assertSame('dark.vador', $blame['username']);
+        $this->assertSame('1.2.3.4', $blame['ip']);
+        $this->assertSame(1, (int) $connection->fetchOne('SELECT schema_version FROM post_audit WHERE id = ?', [$id]), 'The diffs are not converted.');
+    }
+
+    /**
+     * A legacy row without any blame (written outside a request or a command) keeps no blame.
+     */
+    public function testRowWithoutLegacyBlameKeepsNoBlame(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $id = $this->insertLegacyRow('post_audit', 'update', '1', ['title' => ['old' => 'Old', 'new' => 'New']]);
+
+        $commandTester = new CommandTester($this->createCommand());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--force' => true, '--convert-all' => true]), $commandTester->getDisplay(true));
+
+        $this->assertNull($this->auditConnection()->fetchOne('SELECT blame FROM post_audit WHERE id = ?', [$id]));
     }
 
     public function testCompleteMigrationDropsTheLegacyBlameUserIndex(): void
