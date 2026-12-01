@@ -560,7 +560,7 @@ final class MigrateSchemaCommand extends Command
     }
 
     /**
-     * Generates additive and destructive DDL SQL statements per legacy audit table.
+     * Generates the additive, blame and destructive SQL statements per legacy audit table.
      *
      * Additive: add new columns (idempotent — skips already-present columns),
      *           existing rows get schema_version=1.
@@ -719,10 +719,11 @@ final class MigrateSchemaCommand extends Command
      * Memory stays bounded by the batch size, and every table is only read and written for its own hashes.
      *
      * Only the tables that may already hold ULIDs are looked up: those that had transaction_id before this run (an
-     * interrupted or limited run converted them, in part or in whole), and those converted earlier in this run. The
-     * UPDATE of a batch gives every row of a hash its ULID at once, so the table being converted holds none of the
-     * hashes it reads. The tables are converted from the one with the most hashes to the one with the fewest: the
-     * large tables, which make most of the batches, are converted before any lookup is needed.
+     * earlier run added it, and may have converted some of their hashes: interrupted run, --limit), and those converted
+     * earlier in this run. The UPDATE of a batch gives every row of a hash its ULID at once, so the table being
+     * converted holds none of the hashes it reads. The tables are converted from the one with the most hashes to the
+     * one with the fewest: the large tables, which make most of the batches, are looked up in few other tables (none
+     * for the first one, on a first run).
      *
      * Idempotent: already-converted rows (transaction_id IS NOT NULL) are never touched.
      * --limit unit: number of unique hashes, counted per table.
@@ -858,7 +859,7 @@ final class MigrateSchemaCommand extends Command
 
     /**
      * A new ULID for a legacy transaction, dated by its earliest entry (written in the configured timezone), so that
-     * the date of the ULID is the date of the transaction, not the date of the migration. A date that cannot be read
+     * the date of the ULID is the date of the transaction, not the date of the migration. A date that cannot be read, or before 1970,
      * falls back to the current time.
      */
     private function legacyTransactionUlid(string $createdAt, \DateTimeZone $timezone): string
