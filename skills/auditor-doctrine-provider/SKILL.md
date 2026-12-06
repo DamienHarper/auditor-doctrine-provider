@@ -296,6 +296,10 @@ Methods: `getDiffs()` (the `changes` of a v2 diff, the whole diff for associatio
 `since:`) merging the root's entries and those of entities declaring it with `#[AuditRoot]` / `roots`. By default a
 page goes past its size to finish the transaction of its last entry (`groupKey: false` cuts it exactly); an invalid
 cursor throws `InvalidArgumentException` (check with `RootQuery::isCursor()`); `iterate()` and `count()` also exist.
+`Reader` also implements the core `AuditReaderInterface`: `$reader->find(new EntryCriteria(entities: [Post::class],
+objectId: '42'), 20, $after)` returns an `EntryPage` (`entries`, `nextCursor`) across audit tables (`blameIds`,
+`types`, `transactionId`, `since`/`until`, `rootClass`/`rootId` criteria); `getReadableEntities()` lists the entities
+the current user can read.
 
 Blame contexts (`via`, `DH\Auditor\Blame\BlameContext`): wrap the work in `$auditorConfiguration->getBlameContextStack()->run(new BlameContext('import',
 'Batch #42'), fn () => $em->flush())`; the context is captured at flush time, and a context carrying a user blames

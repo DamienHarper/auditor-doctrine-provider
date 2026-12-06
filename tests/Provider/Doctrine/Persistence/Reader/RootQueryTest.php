@@ -16,6 +16,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\SimpleFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Query;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\RootQuery;
+use DH\Auditor\Reader\EntryCriteria;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
@@ -232,6 +233,33 @@ final class RootQueryTest extends TestCase
         $this->assertFalse(RootQuery::isCursor(''));
         $this->assertFalse(RootQuery::isCursor('not-a-cursor'));
         $this->assertFalse(RootQuery::isCursor(mb_rtrim(strtr(base64_encode(json_encode(['x', '', Author::class, 1], JSON_THROW_ON_ERROR)), '+/', '-_'), '=')));
+    }
+
+    public function testFindReadsTheHistoryOfARoot(): void
+    {
+        $reader = $this->reader();
+        $id = $this->id($this->alice);
+        $all = array_map($this->describe(...), iterator_to_array($reader->createRootQuery(Author::class, $id)->iterate(), false));
+
+        $read = [];
+        $after = null;
+        do {
+            $page = $reader->find(new EntryCriteria(rootClass: Author::class, rootId: (string) $id), 2, $after);
+            array_push($read, ...array_map($this->describe(...), $page->entries));
+            $after = $page->nextCursor;
+        } while ($page->hasMore());
+
+        $this->assertSame($all, $read);
+
+        $comments = $reader->find(new EntryCriteria(rootClass: Author::class, rootId: (string) $id, rootPaths: ['post.author'], types: ['insert']), 100);
+        $this->assertSame(['Comment#1 insert post.author', 'Comment#2 insert post.author'], array_map($this->describe(...), $comments->entries));
+
+        $posts = $reader->find(new EntryCriteria(entities: [Post::class], rootClass: Author::class, rootId: (string) $id), 100);
+        $this->assertSame(
+            ['Post'],
+            array_values(array_unique(array_map(static fn (Entry $entry): string => mb_substr((string) $entry->entity, (int) mb_strrpos((string) $entry->entity, '\\') + 1), $posts->entries))),
+            'The entities narrow the entities read, the root included.',
+        );
     }
 
     public function testOnlyTheRolesOfTheRootAreChecked(): void

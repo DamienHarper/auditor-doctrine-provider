@@ -19,15 +19,20 @@ use DH\Auditor\Provider\Doctrine\Persistence\Helper\JsonPlatformHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\BlameOriginFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ChangedFieldFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\CreatedAtFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\NullFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\RootFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\SimpleFilter;
+use DH\Auditor\Reader\EntryCriteria;
+use DH\Auditor\Reader\EntryPage;
+use DH\Auditor\Tests\Provider\Doctrine\Persistence\Reader\ReaderFindTest;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Reader\ReaderTest;
 use Doctrine\ORM\Mapping\ClassMetadata as ORMMetadata;
 use Symfony\Component\OptionsResolver\OptionsResolver;
 
 /**
  * @see ReaderTest
+ * @see ReaderFindTest
  */
 final readonly class Reader implements ReaderInterface
 {
@@ -46,6 +51,93 @@ final readonly class Reader implements ReaderInterface
     public function createQuery(string $entity, array $options = []): Query
     {
         return $this->buildQuery($entity, $options, true);
+    }
+
+    /**
+     * FQCNs of the audited entities (with an audit table) whose "view" role the current user has, sorted.
+     *
+     * @return list<string>
+     */
+    public function getReadableEntities(): array
+    {
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+        $roleChecker = $this->provider->getAuditor()->getConfiguration()->getRoleChecker();
+
+        $entities = [];
+        foreach (array_keys($configuration->getEntities()) as $entity) {
+            $entity = (string) $entity;
+            if (!$this->provider->isAuditable($entity) || !$this->provider->hasAuditTable($entity)) {
+                continue;
+            }
+
+            if (null !== $roleChecker && !$roleChecker($entity, Security::VIEW_SCOPE)) {
+                continue;
+            }
+
+            $entities[] = $entity;
+        }
+
+        sort($entities);
+
+        return $entities;
+    }
+
+    /**
+     * A page of the entries matching $criteria, across audit tables, most recent first (see AuditReaderInterface).
+     *
+     * An entity of a single table inheritance hierarchy reads its own entries only. The "changedFields" criterion
+     * needs a platform that supports JSON search. Dates are compared to the second.
+     */
+    public function find(EntryCriteria $criteria, int $limit = self::PAGE_SIZE, ?string $after = null): EntryPage
+    {
+        if ($limit < 1) {
+            throw new InvalidArgumentException('The page size must be at least 1.');
+        }
+
+        $options = [
+            'type' => [] === $criteria->types ? null : $criteria->types,
+            'blame_id' => [] === $criteria->blameIds ? null : $criteria->blameIds,
+            'changed_field' => [] === $criteria->changedFields ? null : $criteria->changedFields,
+        ];
+
+        if (null !== $criteria->rootClass && null !== $criteria->rootId) {
+            $query = $this->createRootQuery($criteria->rootClass, $criteria->rootId, [
+                'include' => $criteria->entities,
+                'paths' => $criteria->rootPaths,
+            ] + $options);
+        } else {
+            /** @var Configuration $configuration */
+            $configuration = $this->provider->getConfiguration();
+            $explicit = null !== $criteria->entities;
+            $sources = [];
+            foreach ($criteria->entities ?? $this->getReadableEntities() as $entity) {
+                if ($explicit && !\array_key_exists($entity, $configuration->getEntities())) {
+                    throw new InvalidArgumentException(\sprintf('Entity %s is not audited.', $entity));
+                }
+
+                $query = $this->buildQuery($entity, [
+                    'object_id' => $criteria->objectId,
+                    'page' => null,
+                    'page_size' => null,
+                ] + $options, true);
+                $sources[] = ['entity' => $entity, 'query' => $query];
+            }
+
+            $query = new RootQuery('', '', $sources);
+        }
+
+        if (null !== $criteria->transactionId) {
+            $query->addFilter(new SimpleFilter(Query::TRANSACTION_ID, $criteria->transactionId));
+        }
+
+        if (null !== $criteria->since || null !== $criteria->until) {
+            $query->addFilter(new CreatedAtFilter($criteria->since, $criteria->until));
+        }
+
+        $page = $query->fetch($limit, $after);
+
+        return new EntryPage($page->entries, $page->hasMore ? $page->lastCursor : null);
     }
 
     /**

@@ -197,6 +197,44 @@ foreach ($byEntity as $entityClass => $entries) {
 > `getAuditsByTransactionHash()` is deprecated: it forwards to `getAuditsByTransactionId()`, which also finds the
 > rows of tables not migrated yet by their legacy `transaction_hash`.
 
+## 🧩 Provider-agnostic reading (`find()`)
+
+`Reader` implements the core read contract `DH\Auditor\Reader\AuditReaderInterface`: code that must work with any
+provider (such as the `auditor-mcp` server) reads entries by criteria, across audit tables, most recent first, by
+cursor pages.
+
+```php
+<?php
+
+use DH\Auditor\Reader\EntryCriteria;
+
+$reader->getReadableEntities(); // audited entities whose "view" role the current user has, sorted
+
+// what a user did last week, across all readable entities
+$criteria = new EntryCriteria(blameIds: ['42'], since: new \DateTimeImmutable('-7 days'));
+$page = $reader->find($criteria, limit: 20);
+
+while (true) {
+    foreach ($page->entries as $entry) { /* Entry */ }
+    if (!$page->hasMore()) {
+        break;
+    }
+    $page = $reader->find($criteria, 20, $page->nextCursor);
+}
+
+// history of an object, or of an audit root
+$reader->find(new EntryCriteria(entities: [Post::class], objectId: '42', types: ['update']));
+$reader->find(new EntryCriteria(rootClass: Author::class, rootId: '1', rootPaths: ['post.author']));
+```
+
+- A page is extended past `limit` to keep its last transaction whole.
+- Without `entities`, the entities the current user cannot read are skipped; naming one throws
+  `AccessDeniedException`. The read scope applies to every audit table read.
+- `since` is inclusive and `until` exclusive, compared to the second in the auditor timezone. `changedFields` needs a
+  platform with JSON search, like `ChangedFieldFilter`.
+- An entity of a single table inheritance hierarchy reads its own entries only. With a root, `entities` narrows the
+  entities read (the root's own included), as the `include` option of `createRootQuery()`.
+
 ## 🔍 Filtering Examples
 
 ### Filter by Entity ID
