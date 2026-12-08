@@ -200,7 +200,7 @@ foreach ($byEntity as $entityClass => $entries) {
 ## 🧩 Provider-agnostic reading (`find()`)
 
 `Reader` implements the core read contract `DH\Auditor\Reader\AuditReaderInterface`: code that must work with any
-provider (such as the `auditor-mcp` server) reads entries by criteria, across audit tables, most recent first, by
+provider (such as an MCP server) reads entries by criteria, across audit tables, most recent first, by
 cursor pages.
 
 ```php
@@ -228,10 +228,12 @@ $reader->find(new EntryCriteria(rootClass: Author::class, rootId: '1', rootPaths
 ```
 
 - A page is extended past `limit` to keep its last transaction whole.
-- Without `entities`, the entities the current user cannot read are skipped; naming one throws
-  `AccessDeniedException`. The read scope applies to every audit table read.
-- `since` is inclusive and `until` exclusive, compared to the second in the auditor timezone. `changedFields` needs a
-  platform with JSON search, like `ChangedFieldFilter`.
+- Without `entities`, the entities the current user cannot read are skipped, in the history of a root too; naming one
+  throws `AccessDeniedException`. The read scope applies to every audit table read.
+- The audit tables read must be migrated to schema v2 (`audit:schema:migrate`), otherwise `find()` throws an
+  `InvalidArgumentException`; during the migration, `transactionId` also finds the rows not converted yet.
+- `since` is inclusive and `until` exclusive, compared to the microsecond in the auditor timezone. `changedFields`
+  needs a platform with JSON search, like `ChangedFieldFilter`.
 - An entity of a single table inheritance hierarchy reads its own entries only. With a root, `entities` narrows the
   entities read (the root's own included), as the `include` option of `createRootQuery()`.
 

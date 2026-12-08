@@ -262,6 +262,20 @@ final class RootQueryTest extends TestCase
         );
     }
 
+    public function testFindChecksTheRolesOfTheEntitiesOfARootHistory(): void
+    {
+        $reader = $this->reader();
+        $id = (string) $this->id($this->alice);
+        $this->provider->getAuditor()->getConfiguration()->setRoleChecker(static fn (string $entity): bool => Comment::class !== $entity);
+
+        $entities = array_map(static fn (Entry $entry): ?string => $entry->entity, $reader->find(new EntryCriteria(rootClass: Author::class, rootId: $id), 100)->entries);
+        $this->assertContains(Post::class, $entities);
+        $this->assertNotContains(Comment::class, $entities, 'The entities the user cannot read are skipped.');
+
+        $this->expectException(AccessDeniedException::class);
+        $reader->find(new EntryCriteria(entities: [Comment::class], rootClass: Author::class, rootId: $id));
+    }
+
     public function testOnlyTheRolesOfTheRootAreChecked(): void
     {
         $this->provider->getAuditor()->getConfiguration()->setRoleChecker(static fn (string $entity): bool => Author::class === $entity);

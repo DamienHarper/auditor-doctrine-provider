@@ -142,6 +142,67 @@ final class ReaderFindTest extends TestCase
         $this->assertCount($all, $this->readAll($reader, new EntryCriteria(since: new \DateTimeImmutable('-1 day', new \DateTimeZone('Pacific/Kiritimati')), until: new \DateTimeImmutable('+1 day')), 1_000));
     }
 
+    public function testDatesToTheMicrosecond(): void
+    {
+        $reader = $this->createReader();
+        $entry = $reader->find(new EntryCriteria(entities: [Post::class]), 1)->entries[0];
+        $createdAt = $entry->createdAt;
+        $this->assertInstanceOf(\DateTimeImmutable::class, $createdAt);
+        $this->assertNotSame('000000', $createdAt->format('u'), 'The audit dates keep their microseconds.');
+
+        $page = $reader->find(new EntryCriteria(entities: [Post::class], since: $createdAt, until: $createdAt->modify('+1 microsecond')), 100);
+        $this->assertContains($entry->id, array_map(static fn (Entry $read): ?int => $read->id, $page->entries), 'A range inside one second.');
+
+        $later = $reader->find(new EntryCriteria(entities: [Post::class], since: $createdAt->modify('+1 microsecond')), 100);
+        $this->assertNotContains($entry->id, array_map(static fn (Entry $read): ?int => $read->id, $later->entries), 'An entry created before "since", in the same second.');
+    }
+
+    public function testAnEntityNamedTwiceIsReadOnce(): void
+    {
+        $reader = $this->createReader();
+        $once = $this->readAll($reader, new EntryCriteria(entities: [Post::class]), 1_000);
+
+        $this->assertNotSame([], $once);
+        $this->assertCount(\count($once), $this->readAll($reader, new EntryCriteria(entities: [Post::class, Post::class]), 1_000));
+        $this->assertCount(
+            \count($this->readAll($reader, new EntryCriteria(entities: [Post::class], objectId: '1'), 1_000)),
+            $this->readAll($reader, new EntryCriteria(entities: [Post::class, Post::class], objectId: '1'), 1_000),
+        );
+    }
+
+    public function testTablesBeingMigratedToSchemaV2(): void
+    {
+        $reader = $this->createReader();
+        $all = \count($this->readAll($reader, new EntryCriteria(), 1_000));
+        [$transactionId, $expected] = $this->aTransactionOf($reader, Post::class);
+        $query = $reader->createQuery(Post::class);
+
+        // the rows of the transaction are not converted yet: transaction_id NULL, the old id in transaction_hash
+        $query->getConnection()->executeStatement(\sprintf('ALTER TABLE %s ADD transaction_hash VARCHAR(40) NULL', $query->getTable()));
+        $query->getConnection()->executeStatement(\sprintf('UPDATE %s SET transaction_hash = transaction_id, transaction_id = NULL WHERE transaction_id = ?', $query->getTable()), [$transactionId]);
+
+        $this->assertCount($expected, $reader->find(new EntryCriteria(entities: [Post::class], transactionId: $transactionId), 1_000)->entries);
+        $this->assertCount($all, $this->readAll($reader, new EntryCriteria(), 1_000));
+    }
+
+    public function testTablesNotMigratedToSchemaV2AreRefused(): void
+    {
+        $reader = $this->createReader();
+        $query = $reader->createQuery(Post::class);
+        $query->getConnection()->executeStatement(\sprintf('ALTER TABLE %s RENAME COLUMN transaction_id TO transaction_hash', $query->getTable()));
+
+        foreach ([new EntryCriteria(), new EntryCriteria(entities: [Post::class]), new EntryCriteria(rootClass: Author::class, rootId: '1')] as $criteria) {
+            try {
+                $reader->find($criteria);
+                $this->fail('A table not migrated to schema v2 is refused.');
+            } catch (InvalidArgumentException $exception) {
+                $this->assertStringContainsString('audit:schema:migrate', $exception->getMessage());
+            }
+        }
+
+        $this->assertNotSame([], $reader->find(new EntryCriteria(entities: [Author::class]))->entries, 'The other tables are still read.');
+    }
+
     public function testEntitiesTheUserCannotReadAreSkipped(): void
     {
         $reader = $this->createReader();
@@ -176,6 +237,22 @@ final class ReaderFindTest extends TestCase
         $this->expectExceptionMessage('The page size must be at least 1.');
 
         $this->createReader()->find(new EntryCriteria(), 0);
+    }
+
+    /**
+     * @param class-string $entity
+     *
+     * @return array{string, int} the transaction id of the last entry of $entity, and its number of entries in the
+     *                            audit table of $entity
+     */
+    private function aTransactionOf(Reader $reader, string $entity): array
+    {
+        $transactionId = $reader->find(new EntryCriteria(entities: [$entity]), 1)->entries[0]->transactionId;
+        $this->assertIsString($transactionId);
+        $expected = \count($reader->find(new EntryCriteria(entities: [$entity], transactionId: $transactionId), 1_000)->entries);
+        $this->assertGreaterThan(0, $expected);
+
+        return [$transactionId, $expected];
     }
 
     /**

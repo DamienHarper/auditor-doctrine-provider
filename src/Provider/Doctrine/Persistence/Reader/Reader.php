@@ -23,6 +23,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\CreatedAtFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\NullFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\RootFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\SimpleFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\TransactionIdFilter;
 use DH\Auditor\Reader\EntryCriteria;
 use DH\Auditor\Reader\EntryPage;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Reader\ReaderFindTest;
@@ -87,14 +88,23 @@ final readonly class Reader implements ReaderInterface
      * A page of the entries matching $criteria, across audit tables, most recent first (see AuditReaderInterface).
      *
      * An entity of a single table inheritance hierarchy reads its own entries only. The "changedFields" criterion
-     * needs a platform that supports JSON search. Dates are compared to the second.
+     * needs a platform that supports JSON search. Dates are compared to the microsecond.
      */
     public function find(EntryCriteria $criteria, int $limit = self::PAGE_SIZE, ?string $after = null): EntryPage
     {
-        if ($limit < 1) {
-            throw new InvalidArgumentException('The page size must be at least 1.');
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+        $entities = null === $criteria->entities ? null : array_values(array_unique($criteria->entities));
+        foreach ($entities ?? [] as $entity) {
+            if (!\array_key_exists($entity, $configuration->getEntities())) {
+                throw new InvalidArgumentException(\sprintf('Entity %s is not audited.', $entity));
+            }
+
+            $this->checkRoles($entity, Security::VIEW_SCOPE);
         }
 
+        // only the entities the current user can read: a root history would read the others too
+        $entities ??= $this->getReadableEntities();
         $options = [
             'type' => [] === $criteria->types ? null : $criteria->types,
             'blame_id' => [] === $criteria->blameIds ? null : $criteria->blameIds,
@@ -102,25 +112,23 @@ final readonly class Reader implements ReaderInterface
         ];
 
         if (null !== $criteria->rootClass && null !== $criteria->rootId) {
+            foreach ($entities as $entity) {
+                $this->checkSchemaV2($entity, $this->buildQuery($entity, ['page' => null, 'page_size' => null], false));
+            }
+
             $query = $this->createRootQuery($criteria->rootClass, $criteria->rootId, [
-                'include' => $criteria->entities,
+                'include' => $entities,
                 'paths' => $criteria->rootPaths,
             ] + $options);
         } else {
-            /** @var Configuration $configuration */
-            $configuration = $this->provider->getConfiguration();
-            $explicit = null !== $criteria->entities;
             $sources = [];
-            foreach ($criteria->entities ?? $this->getReadableEntities() as $entity) {
-                if ($explicit && !\array_key_exists($entity, $configuration->getEntities())) {
-                    throw new InvalidArgumentException(\sprintf('Entity %s is not audited.', $entity));
-                }
-
+            foreach ($entities as $entity) {
                 $query = $this->buildQuery($entity, [
                     'object_id' => $criteria->objectId,
                     'page' => null,
                     'page_size' => null,
                 ] + $options, true);
+                $this->checkSchemaV2($entity, $query);
                 $sources[] = ['entity' => $entity, 'query' => $query];
             }
 
@@ -128,7 +136,7 @@ final readonly class Reader implements ReaderInterface
         }
 
         if (null !== $criteria->transactionId) {
-            $query->addFilter(new SimpleFilter(Query::TRANSACTION_ID, $criteria->transactionId));
+            $query->addFilter(new TransactionIdFilter($criteria->transactionId));
         }
 
         if ($criteria->since instanceof \DateTimeImmutable || $criteria->until instanceof \DateTimeImmutable) {
@@ -611,6 +619,16 @@ final readonly class Reader implements ReaderInterface
      *
      * @throws AccessDeniedException
      */
+    /**
+     * find() merges audit tables by transaction id: a table not migrated to schema v2 has none.
+     */
+    private function checkSchemaV2(string $entity, Query $query): void
+    {
+        if (Query::LEGACY_TRANSACTION_HASH === $query->getTransactionColumn()) {
+            throw new InvalidArgumentException(\sprintf('The audit table of %s is not migrated to schema v2: run audit:schema:migrate to read it with find().', $entity));
+        }
+    }
+
     private function checkRoles(string $entity, string $scope): void
     {
         $roleChecker = $this->provider->getAuditor()->getConfiguration()->getRoleChecker();

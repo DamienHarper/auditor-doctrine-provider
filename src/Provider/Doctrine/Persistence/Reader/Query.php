@@ -415,6 +415,16 @@ final class Query implements QueryInterface
     }
 
     /**
+     * SQL expression of the transaction id of an entry ("at" alias): transaction_id, transaction_hash in a table not
+     * migrated to schema v2, or the hash of the rows not converted yet in a table being migrated, as in
+     * Entry::fromArray().
+     */
+    public function getTransactionExpression(): string
+    {
+        return $this->transactionColumn();
+    }
+
+    /**
      * Entries of transactions read by the query (its filters kept), most recent first: in a table being migrated to
      * schema v2, the rows whose transaction_hash is not converted yet stand for their transaction by that hash, as in
      * Entry::fromArray().
