@@ -135,6 +135,27 @@ trait AuditTrait
     }
 
     /**
+     * Tells whether the association field of an associate/dissociate entry is ignored for $source, globally, for
+     * its entity, by #[Ignore] or by the "ignored_columns_resolver".
+     *
+     * The "audited_columns" allowlist is not applied: it lists fields and to-one associations, while these entries
+     * are also written for collections.
+     *
+     * @param array<string, mixed> $mapping
+     */
+    private function isIgnoredAssociation(object $source, array $mapping): bool
+    {
+        $fieldName = $mapping['fieldName'] ?? null;
+        if (!\is_string($fieldName)) {
+            return false;
+        }
+
+        [$ignoredColumns] = $this->columnFilter(DoctrineHelper::getRealClassName($source), $source);
+
+        return isset($ignoredColumns[$fieldName]);
+    }
+
+    /**
      * Turns a list of property names into a set (property names as keys); non-string values are dropped.
      *
      * @return array<string, true>

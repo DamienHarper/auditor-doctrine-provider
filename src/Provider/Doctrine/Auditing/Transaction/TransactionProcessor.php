@@ -352,6 +352,10 @@ final class TransactionProcessor implements TransactionProcessorInterface
      */
     private function associateOrDissociate(TransactionType $type, EntityManagerInterface $entityManager, object $source, object $target, array $mapping, string $transactionId, mixed $targetId = null): void
     {
+        if ($this->isIgnoredAssociation($source, $mapping)) {
+            return;
+        }
+
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($source));
         $data = [
             'action' => $type,
