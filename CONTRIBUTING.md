@@ -6,7 +6,7 @@ Contributing
 ## Running Tests
 
 Do not forget to provide unit tests when contributing to this project.
-Follow instructions in [this dedicated README](tests/README.md).
+See the [contributing guide](docs/contributing.md) for the setup, the database matrix and the guidelines.
 
 ## Code Quality
 
