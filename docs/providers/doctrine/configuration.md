@@ -96,6 +96,26 @@ $configuration = new Configuration([
 ]);
 ```
 
+### Ignored Associations
+
+Ignoring an association property also silences its `associate` / `dissociate` entries. This matters for the
+inverse side of a bidirectional relation: when an audited entity owns a collection of children that are not audited
+themselves, every child created, moved or removed would otherwise write an entry on the parent.
+
+```php
+// Invoice::$lines is the inverse side of InvoiceLine::$invoice (ManyToOne), and InvoiceLine is not audited.
+$configuration = new Configuration([
+    'entities' => [
+        App\Entity\Invoice::class => [
+            'ignored_columns' => ['lines'],
+        ],
+    ],
+]);
+```
+
+Only the ignored side is silenced: for a many-to-many relation, the other side is still audited unless it is ignored
+too.
+
 ## 🏷️ Entity Configuration
 
 Configure entities programmatically instead of (or in addition to) using attributes:

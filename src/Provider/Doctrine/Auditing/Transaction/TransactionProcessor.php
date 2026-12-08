@@ -180,6 +180,10 @@ final class TransactionProcessor implements TransactionProcessorInterface
      */
     private function associateOrDissociate(TransactionType $type, EntityManagerInterface $entityManager, object $source, object $target, array $mapping, string $transactionHash, array $blame, mixed $targetId = null): void
     {
+        if (!$this->provider->isAuditedField($source, $mapping['fieldName'])) {
+            return;
+        }
+
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($source));
         $data = [
             'action' => $type,
