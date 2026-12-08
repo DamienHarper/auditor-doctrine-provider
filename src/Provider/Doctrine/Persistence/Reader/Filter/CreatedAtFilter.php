@@ -22,7 +22,7 @@ final readonly class CreatedAtFilter implements QueryAwareFilterInterface
         private ?\DateTimeImmutable $since = null,
         private ?\DateTimeImmutable $until = null,
     ) {
-        if (null !== $since && null !== $until && $since >= $until) {
+        if ($since instanceof \DateTimeImmutable && $until instanceof \DateTimeImmutable && $since >= $until) {
             throw new InvalidArgumentException('The "since" date must be before the "until" date.');
         }
     }
@@ -55,12 +55,12 @@ final readonly class CreatedAtFilter implements QueryAwareFilterInterface
     {
         $sqls = [];
         $params = [];
-        if (null !== $this->since) {
+        if ($this->since instanceof \DateTimeImmutable) {
             $sqls[] = 'at.created_at >= :created_at_since';
             $params['created_at_since'] = $this->since->setTimezone($timezone)->format('Y-m-d H:i:s');
         }
 
-        if (null !== $this->until) {
+        if ($this->until instanceof \DateTimeImmutable) {
             $sqls[] = 'at.created_at < :created_at_until';
             $params['created_at_until'] = $this->until->setTimezone($timezone)->format('Y-m-d H:i:s');
         }

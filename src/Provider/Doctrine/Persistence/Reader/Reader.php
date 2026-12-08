@@ -131,7 +131,7 @@ final readonly class Reader implements ReaderInterface
             $query->addFilter(new SimpleFilter(Query::TRANSACTION_ID, $criteria->transactionId));
         }
 
-        if (null !== $criteria->since || null !== $criteria->until) {
+        if ($criteria->since instanceof \DateTimeImmutable || $criteria->until instanceof \DateTimeImmutable) {
             $query->addFilter(new CreatedAtFilter($criteria->since, $criteria->until));
         }
 
