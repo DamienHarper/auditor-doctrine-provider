@@ -115,6 +115,22 @@ final class ReaderFindTest extends TestCase
         $this->assertSame([$transactionId], array_values(array_unique(array_map(static fn (Entry $entry): ?string => $entry->transactionId, $page->entries))));
     }
 
+    public function testBlameIdsAndChangedFields(): void
+    {
+        $reader = $this->createReader();
+        $all = \count($this->readAll($reader, new EntryCriteria(entities: [Author::class]), 1_000));
+
+        foreach ([
+            [new EntryCriteria(entities: [Author::class], blameIds: [1]), ['blame_id' => 1]],
+            [new EntryCriteria(entities: [Author::class], changedFields: ['fullname']), ['changed_field' => 'fullname']],
+        ] as [$criteria, $options]) {
+            $expected = $reader->createQuery(Author::class, $options + ['page_size' => null])->count();
+            $this->assertGreaterThan(0, $expected, json_encode($options, JSON_THROW_ON_ERROR));
+            $this->assertLessThan($all, $expected, json_encode($options, JSON_THROW_ON_ERROR));
+            $this->assertCount($expected, $this->readAll($reader, $criteria, 1_000), json_encode($options, JSON_THROW_ON_ERROR));
+        }
+    }
+
     public function testDates(): void
     {
         $reader = $this->createReader();
@@ -157,6 +173,7 @@ final class ReaderFindTest extends TestCase
     public function testInvalidLimit(): void
     {
         $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('The page size must be at least 1.');
 
         $this->createReader()->find(new EntryCriteria(), 0);
     }
