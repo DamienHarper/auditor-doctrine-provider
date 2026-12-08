@@ -19,15 +19,21 @@ use DH\Auditor\Provider\Doctrine\Persistence\Helper\JsonPlatformHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\BlameOriginFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ChangedFieldFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\CreatedAtFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\NullFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\RootFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\SimpleFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\TransactionIdFilter;
+use DH\Auditor\Reader\EntryCriteria;
+use DH\Auditor\Reader\EntryPage;
+use DH\Auditor\Tests\Provider\Doctrine\Persistence\Reader\ReaderFindTest;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Reader\ReaderTest;
 use Doctrine\ORM\Mapping\ClassMetadata as ORMMetadata;
 use Symfony\Component\OptionsResolver\OptionsResolver;
 
 /**
  * @see ReaderTest
+ * @see ReaderFindTest
  */
 final readonly class Reader implements ReaderInterface
 {
@@ -46,6 +52,100 @@ final readonly class Reader implements ReaderInterface
     public function createQuery(string $entity, array $options = []): Query
     {
         return $this->buildQuery($entity, $options, true);
+    }
+
+    /**
+     * FQCNs of the audited entities (with an audit table) whose "view" role the current user has, sorted.
+     *
+     * @return list<string>
+     */
+    public function getReadableEntities(): array
+    {
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+        $roleChecker = $this->provider->getAuditor()->getConfiguration()->getRoleChecker();
+
+        $entities = [];
+        foreach (array_keys($configuration->getEntities()) as $entity) {
+            $entity = (string) $entity;
+            if (!$this->provider->isAuditable($entity) || !$this->provider->hasAuditTable($entity)) {
+                continue;
+            }
+
+            if (null !== $roleChecker && !$roleChecker($entity, Security::VIEW_SCOPE)) {
+                continue;
+            }
+
+            $entities[] = $entity;
+        }
+
+        sort($entities);
+
+        return $entities;
+    }
+
+    /**
+     * A page of the entries matching $criteria, across audit tables, most recent first (see AuditReaderInterface).
+     *
+     * An entity of a single table inheritance hierarchy reads its own entries only. The "changedFields" criterion
+     * needs a platform that supports JSON search. Dates are compared to the microsecond.
+     */
+    public function find(EntryCriteria $criteria, int $limit = self::PAGE_SIZE, ?string $after = null): EntryPage
+    {
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+        $entities = null === $criteria->entities ? null : array_values(array_unique($criteria->entities));
+        foreach ($entities ?? [] as $entity) {
+            if (!\array_key_exists($entity, $configuration->getEntities())) {
+                throw new InvalidArgumentException(\sprintf('Entity %s is not audited.', $entity));
+            }
+
+            $this->checkRoles($entity, Security::VIEW_SCOPE);
+        }
+
+        // only the entities the current user can read: a root history would read the others too
+        $entities ??= $this->getReadableEntities();
+        $options = [
+            'type' => [] === $criteria->types ? null : $criteria->types,
+            'blame_id' => [] === $criteria->blameIds ? null : $criteria->blameIds,
+            'changed_field' => [] === $criteria->changedFields ? null : $criteria->changedFields,
+        ];
+
+        if (null !== $criteria->rootClass && null !== $criteria->rootId) {
+            foreach ($entities as $entity) {
+                $this->checkSchemaV2($entity, $this->buildQuery($entity, ['page' => null, 'page_size' => null], false));
+            }
+
+            $query = $this->createRootQuery($criteria->rootClass, $criteria->rootId, [
+                'include' => $entities,
+                'paths' => $criteria->rootPaths,
+            ] + $options);
+        } else {
+            $sources = [];
+            foreach ($entities as $entity) {
+                $query = $this->buildQuery($entity, [
+                    'object_id' => $criteria->objectId,
+                    'page' => null,
+                    'page_size' => null,
+                ] + $options, true);
+                $this->checkSchemaV2($entity, $query);
+                $sources[] = ['entity' => $entity, 'query' => $query];
+            }
+
+            $query = new RootQuery('', '', $sources);
+        }
+
+        if (null !== $criteria->transactionId) {
+            $query->addFilter(new TransactionIdFilter($criteria->transactionId));
+        }
+
+        if ($criteria->since instanceof \DateTimeImmutable || $criteria->until instanceof \DateTimeImmutable) {
+            $query->addFilter(new CreatedAtFilter($criteria->since, $criteria->until));
+        }
+
+        $page = $query->fetch($limit, $after);
+
+        return new EntryPage($page->entries, $page->hasMore ? $page->lastCursor : null);
     }
 
     /**
@@ -526,6 +626,16 @@ final readonly class Reader implements ReaderInterface
      *
      * @throws AccessDeniedException
      */
+    /**
+     * find() merges audit tables by transaction id: a table not migrated to schema v2 has none.
+     */
+    private function checkSchemaV2(string $entity, Query $query): void
+    {
+        if (Query::LEGACY_TRANSACTION_HASH === $query->getTransactionColumn()) {
+            throw new InvalidArgumentException(\sprintf('The audit table of %s is not migrated to schema v2: run audit:schema:migrate to read it with find().', $entity));
+        }
+    }
+
     private function checkRoles(string $entity, string $scope): void
     {
         $roleChecker = $this->provider->getAuditor()->getConfiguration()->getRoleChecker();

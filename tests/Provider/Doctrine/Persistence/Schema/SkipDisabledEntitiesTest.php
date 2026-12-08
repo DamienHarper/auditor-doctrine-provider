@@ -8,6 +8,7 @@ use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
+use DH\Auditor\Reader\EntryCriteria;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
@@ -101,6 +102,14 @@ final class SkipDisabledEntitiesTest extends TestCase
     public function testReaderIgnoresSkippedEntitiesWhenReadingATransaction(): void
     {
         $this->assertSame([], new Reader($this->provider)->getAuditsByTransactionId('01JNOTATRANSACTIONID00000'));
+    }
+
+    public function testReaderDoesNotListSkippedEntitiesAsReadable(): void
+    {
+        $reader = new Reader($this->provider);
+
+        $this->assertSame([Author::class, Comment::class], $reader->getReadableEntities());
+        $this->assertTrue($reader->find(new EntryCriteria())->isEmpty(), 'Reading every entity skips the entities without audit table.');
     }
 
     private function createAndInitDoctrineProvider(): void
