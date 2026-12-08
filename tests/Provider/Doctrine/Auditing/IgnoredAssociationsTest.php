@@ -89,9 +89,56 @@ final class IgnoredAssociationsTest extends TestCase
         $this->assertSame([TransactionType::ASSOCIATE], $this->associationTypes(Tag::class));
     }
 
+    public function testGloballyIgnoredAssociationWritesNoAssociationEntry(): void
+    {
+        $this->configure(Author::class, []);
+        $entityManager = $this->getEntityManager();
+
+        $author = $this->createAuthor('Author A');
+
+        $post = new Post();
+        $post->setTitle('Post')->setBody('Body')->setCreatedAt(new \DateTimeImmutable());
+        $post->setAuthor($author);
+        $entityManager->persist($post);
+        $entityManager->flush();
+
+        $this->assertSame([], $this->associationTypes(Author::class));
+    }
+
+    public function testAssociationIgnoredByTheResolverIsEvaluatedPerObject(): void
+    {
+        $this->configure(Author::class, []);
+        $this->provider->getConfiguration()->setIgnoredColumnsResolver(
+            static fn (object $entity): array => $entity instanceof Author && 'Draft' === $entity->getFullname() ? ['posts'] : [],
+        );
+        $entityManager = $this->getEntityManager();
+
+        $draft = $this->createAuthor('Draft');
+        $published = $this->createAuthor('Published');
+
+        foreach ([$draft, $published] as $author) {
+            $post = new Post();
+            $post->setTitle('Post')->setBody('Body')->setCreatedAt(new \DateTimeImmutable());
+            $post->setAuthor($author);
+            $entityManager->persist($post);
+        }
+
+        $entityManager->flush();
+
+        $entries = $this->createReader()->createQuery(Author::class, ['type' => TransactionType::ASSOCIATE])->execute();
+        $this->assertCount(1, $entries, 'Only the author the resolver does not ignore gets an entry.');
+        $this->assertSame((string) $published->getId(), (string) $entries[0]->objectId);
+    }
+
     private function createAndInitDoctrineProvider(): void
     {
-        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration());
+        // provider options cannot be changed once the schema is set up: pick them from the test name
+        $options = match ($this->name()) {
+            'testGloballyIgnoredAssociationWritesNoAssociationEntry' => ['ignored_columns' => ['posts']],
+            default => [],
+        };
+
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration($options));
     }
 
     private function configureEntities(): void

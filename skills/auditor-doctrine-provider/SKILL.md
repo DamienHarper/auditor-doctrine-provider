@@ -331,8 +331,9 @@ them best effort and logs failures to `$provider->setLogger($psrLogger)`.
   UnitOfWork. Only changes flushed through `persist()` / `remove()` / `flush()` are audited.
 - Entities with a composite primary key (they can still be association targets).
 - Anything flushed on a connection without `AuditorMiddleware`.
-- To-many association changes are `associate`/`dissociate` entries, not field diffs; `ignored_columns` and
-  `audited_columns` do not filter them.
+- To-many association changes are `associate`/`dissociate` entries, not field diffs; an association listed in
+  `ignored_columns` (global, per entity, `#[Ignore]`, resolver) writes none, but `audited_columns` does not
+  filter them.
 
 ## Common mistakes
 
