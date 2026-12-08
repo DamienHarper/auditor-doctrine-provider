@@ -137,15 +137,9 @@ final class Configuration implements ConfigurationInterface
 
     public static function getViewerPageSizeFromConfig(mixed $config): int
     {
-        if (\is_array($config)) {
-            if (!\array_key_exists('page_size', $config) || !\is_int($config['page_size'])) {
-                return Reader::PAGE_SIZE;
-            }
+        $pageSize = \is_array($config) ? $config['page_size'] ?? null : $config;
 
-            return abs($config['page_size']);
-        }
-
-        return \is_int($config) ? abs($config) : Reader::PAGE_SIZE;
+        return \is_int($pageSize) ? self::checkViewerPageSize($pageSize) : Reader::PAGE_SIZE;
     }
 
     /**
@@ -191,7 +185,7 @@ final class Configuration implements ConfigurationInterface
 
     public function setViewerPageSize(int $pageSize): self
     {
-        $this->viewerPageSize = abs($pageSize);
+        $this->viewerPageSize = self::checkViewerPageSize($pageSize);
 
         return $this;
     }
@@ -700,5 +694,21 @@ final class Configuration implements ConfigurationInterface
             ->setAllowedTypes('entity_label_resolver', ['null', 'callable'])
             ->setAllowedTypes('read_scope', ['null', 'callable'])
         ;
+    }
+
+    /**
+     * A page size below 1 is deprecated: 0 (which made Reader::paginate() divide by zero) falls back to the default,
+     * a negative page size counts as its absolute value.
+     */
+    private static function checkViewerPageSize(int $pageSize): int
+    {
+        if ($pageSize >= 1) {
+            return $pageSize;
+        }
+
+        $fixed = 0 === $pageSize || PHP_INT_MIN === $pageSize ? Reader::PAGE_SIZE : -$pageSize;
+        @trigger_error(\sprintf('Since damienharper/auditor-doctrine-provider 2.1: a viewer page size below 1 is deprecated and will throw an exception in 3.0, %d given (%d used).', $pageSize, $fixed), E_USER_DEPRECATED);
+
+        return $fixed;
     }
 }
