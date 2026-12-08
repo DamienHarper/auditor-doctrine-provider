@@ -120,15 +120,20 @@ final class ReaderFindTest extends TestCase
         $reader = $this->createReader();
         $all = \count($this->readAll($reader, new EntryCriteria(entities: [Author::class]), 1_000));
 
-        foreach ([
-            [new EntryCriteria(entities: [Author::class], blameIds: [1]), ['blame_id' => 1]],
-            [new EntryCriteria(entities: [Author::class], changedFields: ['fullname']), ['changed_field' => 'fullname']],
-        ] as [$criteria, $options]) {
-            $expected = $reader->createQuery(Author::class, $options + ['page_size' => null])->count();
-            $this->assertGreaterThan(0, $expected, json_encode($options, JSON_THROW_ON_ERROR));
-            $this->assertLessThan($all, $expected, json_encode($options, JSON_THROW_ON_ERROR));
-            $this->assertCount($expected, $this->readAll($reader, $criteria, 1_000), json_encode($options, JSON_THROW_ON_ERROR));
+        // the test user provider blames user 1 or 2 at random: each entry is read under one of them
+        $byUser = 0;
+        foreach ([1, 2] as $blameId) {
+            $read = $this->readAll($reader, new EntryCriteria(entities: [Author::class], blameIds: [$blameId]), 1_000);
+            $this->assertSame(array_fill(0, \count($read), (string) $blameId), array_map(static fn (Entry $entry): string => (string) $entry->userId, $read));
+            $byUser += \count($read);
         }
+
+        $this->assertSame($all, $byUser);
+
+        $expected = $reader->createQuery(Author::class, ['changed_field' => 'fullname', 'page_size' => null])->count();
+        $this->assertGreaterThan(0, $expected);
+        $this->assertLessThan($all, $expected);
+        $this->assertCount($expected, $this->readAll($reader, new EntryCriteria(entities: [Author::class], changedFields: ['fullname']), 1_000));
     }
 
     public function testDates(): void
