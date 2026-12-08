@@ -274,12 +274,19 @@ final readonly class Reader implements ReaderInterface
 
     /**
      * @return array{results: \ArrayIterator<int|string, Entry>, currentPage: int, hasPreviousPage: bool, hasNextPage: bool, previousPage: null|int, nextPage: null|int, numPages: int, haveToPaginate: bool, numResults: int, pageSize: int}
+     *
+     * @throws InvalidArgumentException when the page size is below 1
      */
     public function paginate(Query $query, int $page = 1, ?int $pageSize = null): array
     {
         /** @var Configuration $configuration */
         $configuration = $this->provider->getConfiguration();
         $pageSize ??= $configuration->getViewerPageSize();
+
+        if ($pageSize < 1) {
+            throw new InvalidArgumentException(\sprintf('The page size must be at least 1, %d given.', $pageSize));
+        }
+
         $numResults = $query->count();
         $currentPage = max(1, $page);
         $hasPreviousPage = $currentPage > 1;

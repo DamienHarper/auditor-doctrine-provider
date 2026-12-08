@@ -266,6 +266,11 @@ $configuration = new Configuration([
 ]);
 ```
 
+In the array form, the viewer is enabled only when `enabled` is the boolean `true`. `page_size` must be an integer:
+another type falls back to the default (50). A value below 1, in the option or `setViewerPageSize()`, is deprecated
+since 2.1 and will throw an exception in 3.0: `0` falls back to the default, a negative value counts as its absolute
+value. `Reader::paginate()` throws an `InvalidArgumentException` (`DH\Auditor\Exception`) on a page size below 1.
+
 ## 🌐 UTF-8 Conversion
 
 The `utf8_convert` option ensures string values are converted to valid UTF-8 before being stored in the `diffs` JSON column. Useful when your database or entities may contain non-UTF-8 encoded data:
