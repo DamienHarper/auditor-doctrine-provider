@@ -12,7 +12,9 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\AuditedEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\ProviderConfigurationTrait;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\OptionsResolver\Exception\InvalidOptionsException;
 
@@ -117,6 +119,36 @@ final class ConfigurationTest extends TestCase
         $configuration->setViewerPageSize(25);
 
         $this->assertSame(25, $configuration->getViewerPageSize(), 'Viewer pageSize is 25.');
+    }
+
+    public function testViewerPageSizeFromConfig(): void
+    {
+        $this->assertSame(25, $this->createProviderConfiguration(['viewer' => ['enabled' => true, 'page_size' => 25]])->getViewerPageSize());
+        $this->assertSame(1, $this->createProviderConfiguration(['viewer' => ['enabled' => true, 'page_size' => 1]])->getViewerPageSize());
+        $this->assertSame(Reader::PAGE_SIZE, $this->createProviderConfiguration(['viewer' => ['enabled' => true, 'page_size' => '25']])->getViewerPageSize(), 'A non-integer page size falls back to the default.');
+    }
+
+    #[TestWith([0, Reader::PAGE_SIZE])]
+    #[TestWith([-25, 25])]
+    #[TestWith([PHP_INT_MIN, Reader::PAGE_SIZE])]
+    #[IgnoreDeprecations]
+    public function testViewerPageSizeBelowOneIsDeprecated(int $pageSize, int $expected): void
+    {
+        $this->expectUserDeprecationMessage(\sprintf('Since damienharper/auditor-doctrine-provider 2.1: a viewer page size below 1 is deprecated and will throw an exception in 3.0, %d given (%d used).', $pageSize, $expected));
+
+        $this->assertSame($expected, $this->createProviderConfiguration(['viewer' => ['enabled' => true, 'page_size' => $pageSize]])->getViewerPageSize());
+    }
+
+    #[TestWith([0, Reader::PAGE_SIZE])]
+    #[TestWith([-10, 10])]
+    #[IgnoreDeprecations]
+    public function testSetViewerPageSizeBelowOneIsDeprecated(int $pageSize, int $expected): void
+    {
+        $configuration = $this->createProviderConfiguration();
+
+        $this->expectUserDeprecationMessage(\sprintf('Since damienharper/auditor-doctrine-provider 2.1: a viewer page size below 1 is deprecated and will throw an exception in 3.0, %d given (%d used).', $pageSize, $expected));
+
+        $this->assertSame($expected, $configuration->setViewerPageSize($pageSize)->getViewerPageSize());
     }
 
     public function testGloballyIgnoredColumns(): void

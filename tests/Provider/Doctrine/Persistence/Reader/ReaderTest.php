@@ -20,6 +20,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use DH\Auditor\Tests\Traits\ReflectionTrait;
 use PHPUnit\Framework\Attributes\Depends;
 use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\OptionsResolver\Exception\InvalidArgumentException as OptionsResolverInvalidArgumentException;
 
@@ -217,6 +218,19 @@ final class ReaderTest extends TestCase
 
         $pager = $reader->paginate($reader->createQuery(Author::class), 4, 2);
         $this->assertCount(1, iterator_to_array($pager['results']), 'Last page contains 1 result.');
+    }
+
+    #[TestWith([0])]
+    #[TestWith([-5])]
+    public function testPaginateRefusesAPageSizeBelowOne(int $pageSize): void
+    {
+        $reader = $this->createReader();
+        $query = $reader->createQuery(Author::class);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(\sprintf('The page size must be at least 1, %d given.', $pageSize));
+
+        $reader->paginate($query, 1, $pageSize);
     }
 
     public function testMultipleFilters(): void
