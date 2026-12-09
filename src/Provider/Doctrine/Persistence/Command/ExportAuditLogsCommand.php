@@ -52,7 +52,7 @@ final class ExportAuditLogsCommand extends Command
             ->addArgument('entity', InputArgument::OPTIONAL, 'Entity FQCN to export. Omit to export all auditable entities.')
             ->addOption('id', null, InputOption::VALUE_REQUIRED, 'Filter by object ID.')
             ->addOption('from', null, InputOption::VALUE_REQUIRED, 'Export entries created on or after this date (ISO 8601, e.g. 2025-01-01).')
-            ->addOption('to', null, InputOption::VALUE_REQUIRED, 'Export entries created on or before this date (ISO 8601, e.g. 2025-12-31).')
+            ->addOption('to', null, InputOption::VALUE_REQUIRED, 'Export entries created on or before this date (ISO 8601, e.g. 2025-12-31: the whole day).')
             ->addOption('blame-id', null, InputOption::VALUE_REQUIRED, 'Filter by blame/user ID.')
             ->addOption('format', null, InputOption::VALUE_REQUIRED, 'Output format: ndjson, json, csv. NDJSON is recommended for large exports.', 'ndjson')
             ->addOption('anonymize', null, InputOption::VALUE_NONE, 'Mask the blame fields (blame_id and the blame context: user, firewall, IP) in the output.')
@@ -68,14 +68,23 @@ final class ExportAuditLogsCommand extends Command
             return Command::SUCCESS;
         }
 
-        $io = new SymfonyStyle($input, $output);
+        try {
+            return $this->export($input, $output);
+        } finally {
+            $this->release();
+        }
+    }
+
+    private function export(InputInterface $input, OutputInterface $output): int
+    {
+        // the messages go to the error output: the entries may be written to the standard output
+        $io = new SymfonyStyle($input, $output)->getErrorStyle();
 
         /** @var string $format */
         $format = $input->getOption('format') ?? 'ndjson';
 
         if (!\in_array($format, self::VALID_FORMATS, true)) {
             $io->error(\sprintf("Invalid format '%s'. Allowed formats: %s.", $format, implode(', ', self::VALID_FORMATS)));
-            $this->release();
 
             return Command::FAILURE;
         }
@@ -88,16 +97,17 @@ final class ExportAuditLogsCommand extends Command
         $from = $this->parseDate((string) ($input->getOption('from') ?? ''), 'from', $io, $timezone);
 
         if (false === $from) {
-            $this->release();
-
             return Command::FAILURE;
         }
 
-        $to = $this->parseDate((string) ($input->getOption('to') ?? ''), 'to', $io, $timezone);
+        $toOption = (string) ($input->getOption('to') ?? '');
+        $to = $this->parseDate($toOption, 'to', $io, $timezone);
+        if ($to instanceof \DateTimeImmutable && 1 === preg_match('/^\d{4}-\d{2}-\d{2}$/', $toOption)) {
+            // a date without time: the whole day is included
+            $to = $to->setTime(23, 59, 59, 999_999);
+        }
 
         if (false === $to) {
-            $this->release();
-
             return Command::FAILURE;
         }
 
@@ -128,11 +138,12 @@ final class ExportAuditLogsCommand extends Command
             } catch (AccessDeniedException $accessDeniedException) {
                 if (null === $entityArg || '' === $entityArg) {
                     // exporting every entity: those the current user may not view are left out
+                    $io->warning(\sprintf("Entity '%s' may not be viewed by the current user. Skipping.", $entityFqcn));
+
                     continue;
                 }
 
                 $io->error($accessDeniedException->getMessage());
-                $this->release();
 
                 return Command::FAILURE;
             }
@@ -164,7 +175,6 @@ final class ExportAuditLogsCommand extends Command
 
             if (false === $fileStream) {
                 $io->error(\sprintf("Cannot open output file: '%s'.", $outputPath));
-                $this->release();
 
                 return Command::FAILURE;
             }
@@ -215,8 +225,6 @@ final class ExportAuditLogsCommand extends Command
             if (null !== $fileStream) {
                 fclose($fileStream);
             }
-
-            $this->release();
         }
 
         return Command::SUCCESS;

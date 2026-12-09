@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Provider\Doctrine\Persistence\Command\ExportAuditLogsCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
@@ -206,16 +207,59 @@ final class ExportAuditLogsCommandTest extends TestCase
         );
 
         $commandTester = new CommandTester($this->createCommand());
-        $exitCode = $commandTester->execute($input);
+        $exitCode = $commandTester->execute($input, ['capture_stderr_separately' => true]);
 
         $this->assertSame(0, $exitCode);
         $lines = array_filter(explode("\n", mb_trim($commandTester->getDisplay())));
-        $this->assertNotEmpty($lines);
-        foreach ($lines as $line) {
-            $decoded = json_decode($line, true);
-            $this->assertIsArray($decoded);
-            $this->assertNotSame(Author::class, $decoded['diffs']['source']['class'] ?? null);
+        $reader = new Reader($this->provider);
+        $expected = 0;
+        foreach ([Post::class, Comment::class, Tag::class] as $entity) {
+            $expected += $reader->createQuery($entity, ['page_size' => null])->count();
         }
+
+        $this->assertCount($expected, $lines, 'Every entry but those of the authors is exported.');
+        $this->assertStringContainsString(
+            preg_replace('/\s+/', '', \sprintf("Entity '%s' may not be viewed by the current user. Skipping.", Author::class)),
+            preg_replace('/\s+/', '', $commandTester->getErrorOutput()),
+        );
+    }
+
+    public function testTheMessagesDoNotMixWithTheEntries(): void
+    {
+        $commandTester = new CommandTester($this->createCommand());
+        $commandTester->execute(['entity' => \stdClass::class, '--format' => 'json'], ['capture_stderr_separately' => true]);
+
+        $this->assertSame('[]', $commandTester->getDisplay(), 'The standard output holds the entries only.');
+        $this->assertStringContainsString('Skipping', $commandTester->getErrorOutput());
+    }
+
+    public function testExportToADateIncludesTheWholeDay(): void
+    {
+        $today = new \DateTimeImmutable('now', new \DateTimeZone($this->provider->getAuditor()->getConfiguration()->timezone))->format('Y-m-d');
+
+        $commandTester = new CommandTester($this->createCommand());
+        $commandTester->execute(['entity' => Author::class, '--from' => $today, '--to' => $today]);
+
+        $lines = array_filter(explode("\n", mb_trim($commandTester->getDisplay())));
+        $this->assertCount(new Reader($this->provider)->createQuery(Author::class, ['page_size' => null])->count(), $lines);
+    }
+
+    public function testTheLockIsReleasedWhenTheExportFails(): void
+    {
+        $this->provider->getConfiguration()->setReadScope(static function (): never {
+            throw new \RuntimeException('read scope failure');
+        });
+        $command = $this->createCommand();
+
+        try {
+            new CommandTester($command)->execute(['entity' => Author::class]);
+            $this->fail('The failure must be thrown.');
+        } catch (\RuntimeException $runtimeException) {
+            $this->assertSame('read scope failure', $runtimeException->getMessage());
+        }
+
+        $this->provider->getConfiguration()->setReadScope(null);
+        $this->assertSame(0, new CommandTester($command)->execute(['entity' => Author::class]));
     }
 
     public function testExportOfAnEntityTheUserCannotViewWritesNothing(): void
