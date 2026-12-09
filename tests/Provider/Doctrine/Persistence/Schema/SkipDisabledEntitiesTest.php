@@ -6,9 +6,14 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Schema;
 
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
+use DH\Auditor\Provider\Doctrine\Service\AuditingService;
+use DH\Auditor\Provider\Doctrine\Service\StorageService;
 use DH\Auditor\Reader\EntryCriteria;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\AuditableButUnauditedEntity;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\AuditedEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
@@ -104,6 +109,7 @@ final class SkipDisabledEntitiesTest extends TestCase
         $configuration->disableAuditFor(Author::class);
         $configuration->disableAuditFor(Author::class); // twice: the state before the first change is kept
         $configuration->disableAuditFor(Post::class);
+        $this->assertFalse($configuration->getEntities()[Author::class]['enabled'] ?? null, 'The change shows before the provider is built.');
 
         $provider = $this->createDoctrineProvider($configuration);
 
@@ -115,10 +121,53 @@ final class SkipDisabledEntitiesTest extends TestCase
         $this->assertTrue($provider->isAudited(Author::class));
     }
 
+    public function testAnEntityDisabledByItsAttributeStaysWithoutAuditTable(): void
+    {
+        // the bundle sets "enabled: true" on every entity: #[Auditable(enabled: false)] still disables it
+        $configuration = $this->createProviderConfiguration(['skip_disabled_entities' => true, 'entities' => [AuditableButUnauditedEntity::class => ['enabled' => true]]]);
+        $configuration->disableAuditFor(AuditableButUnauditedEntity::class);
+
+        $provider = $this->createAttributeProvider($configuration);
+
+        $this->assertFalse($provider->isAudited(AuditableButUnauditedEntity::class));
+        $this->assertFalse($provider->hasAuditTable(AuditableButUnauditedEntity::class), 'The attributes are part of the configuration.');
+    }
+
+    public function testAnEntityDisabledByItsAttributeCannotBeEnabledBeforeTheProviderIsBuilt(): void
+    {
+        $configuration = $this->createProviderConfiguration(['skip_disabled_entities' => true]);
+        $configuration->enableAuditFor(AuditableButUnauditedEntity::class);
+        $configuration->disableAuditFor(AuditedEntity::class);
+
+        $provider = $this->createAttributeProvider($configuration);
+
+        try {
+            $configuration->getEntities();
+            $this->fail('An entity disabled by its attribute is refused, as enableAuditFor() refuses it once the provider is built.');
+        } catch (\LogicException $logicException) {
+            $this->assertStringContainsString(AuditableButUnauditedEntity::class, $logicException->getMessage());
+        }
+
+        $this->assertFalse($provider->isAudited(AuditableButUnauditedEntity::class));
+        $this->assertFalse($provider->isAudited(AuditedEntity::class), 'The other changes are applied.');
+    }
+
+    public function testAnEntityDeclaredByItsAttributeOnlyCanBeDisabledBeforeTheProviderIsBuilt(): void
+    {
+        $configuration = $this->createProviderConfiguration(['skip_disabled_entities' => true]);
+        $configuration->disableAuditFor(AuditedEntity::class);
+
+        $provider = $this->createAttributeProvider($configuration);
+
+        $this->assertFalse($provider->isAudited(AuditedEntity::class), 'The change waits for the attributes.');
+        $this->assertTrue($provider->hasAuditTable(AuditedEntity::class));
+    }
+
     public function testNewEntitiesStartFromTheirOwnConfiguration(): void
     {
         $configuration = $this->createProviderConfiguration(['skip_disabled_entities' => true, 'entities' => [Author::class => []]]);
         $configuration->disableAuditFor(Author::class);
+        $configuration->disableAuditFor(Post::class);
 
         // entities set again: their configuration decides, not the runtime changes made to the former ones
         $configuration->setEntities([Author::class => ['enabled' => false], Post::class => []]);
@@ -127,6 +176,7 @@ final class SkipDisabledEntitiesTest extends TestCase
 
         $this->assertFalse($provider->hasAuditTable(Author::class));
         $this->assertTrue($provider->hasAuditTable(Post::class));
+        $this->assertTrue($provider->isAudited(Post::class), 'The changes made before are forgotten.');
     }
 
     public function testReaderRefusesSkippedEntities(): void
@@ -165,5 +215,22 @@ final class SkipDisabledEntitiesTest extends TestCase
     private function getStorageConnection(): Connection
     {
         return $this->provider->getStorageServiceForEntity(Author::class)->getEntityManager()->getConnection();
+    }
+
+    private function createAttributeProvider(Configuration $configuration): DoctrineProvider
+    {
+        $entityManager = $this->createEntityManager([
+            __DIR__.'/../../../../../src/Provider/Doctrine/Auditing/Attribute',
+            __DIR__.'/../../Fixtures/Entity/Attribute',
+        ], 'default');
+
+        $auditor = $this->createAuditor();
+        $provider = new DoctrineProvider($configuration);
+        $provider->registerStorageService(new StorageService('default', $entityManager));
+        $provider->registerAuditingService(new AuditingService('default', $entityManager));
+
+        $auditor->registerProvider($provider);
+
+        return $provider;
     }
 }
