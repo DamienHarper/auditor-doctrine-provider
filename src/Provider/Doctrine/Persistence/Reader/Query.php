@@ -338,10 +338,12 @@ final class Query implements QueryInterface
      */
     public function constrain(callable $constraint): self
     {
+        // the filters themselves are held, not only their ids: a filter the callable drops would otherwise be freed,
+        // and one it adds could take its id
         $before = [];
         foreach ($this->filters as $filters) {
             foreach ($filters as $filter) {
-                $before[spl_object_id($filter)] = true;
+                $before[spl_object_id($filter)] = $filter;
             }
         }
 

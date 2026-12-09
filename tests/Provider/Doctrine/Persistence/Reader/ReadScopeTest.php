@@ -50,6 +50,20 @@ final class ReadScopeTest extends TestCase
         $this->assertSame(['1'], $this->objectIds($query->execute()), 'The scope is kept.');
     }
 
+    public function testAScopeThatResetsTheFiltersIsKept(): void
+    {
+        // the filters the scope drops are freed: the one it adds may take the object id of one of them
+        $this->provider->getConfiguration()->setReadScope(static function (Query $query): void {
+            $query->resetQueryPart('filters');
+            $query->addFilter(new SimpleFilter(Query::OBJECT_ID, '1'));
+        });
+
+        $query = $this->createReader()->createQuery(Author::class, ['type' => 'update', 'object_id' => 2]);
+
+        $this->assertSame([], array_filter($query->getFilters()), 'The filters of the scope are not filters of the query.');
+        $this->assertSame(['1'], $this->objectIds($query->resetQueryPart('filters')->execute()));
+    }
+
     public function testTheScopeSeesTheFiltersOfTheQuery(): void
     {
         $seen = null;

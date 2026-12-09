@@ -177,8 +177,8 @@ change is the creation of the object, which holds the requested fields: read the
 than `new`. For a JSON field changed since, `getValue()` returns the deep diff tree of the last change, not the whole
 value (`ChangeKind::Json`). It reads the entries that
 changed one of the fields when the platform has native JSON support, and scans the history of the object otherwise.
-Its `$options` (those of `createQuery()`, such as `blame_id`) apply to the creation too: a field the matching
-entries never changed comes with a creation that matches them, or is null.
+Its `$options` (those of `createQuery()`, such as `blame_id` or `blame_origin`) apply to the creation too, except
+`type`: a field the matching entries never changed comes with a creation that matches them, or is null.
 The field names are checked on every platform (`InvalidArgumentException`). `getFieldHistory()` returns a `Query`
 with a `ChangedFieldFilter`, which needs native JSON support.
 
