@@ -231,7 +231,8 @@ $reader->find(new EntryCriteria(rootClass: Author::class, rootId: '1', rootPaths
 - Without `entities`, the entities the current user cannot read are skipped, in the history of a root too; naming one
   throws `AccessDeniedException`. The read scope applies to every audit table read.
 - The audit tables read must be migrated to schema v2 (`audit:schema:migrate`), otherwise `find()` throws an
-  `InvalidArgumentException`; during the migration, `transactionId` also finds the rows not converted yet.
+  `InvalidArgumentException`; during the migration, `transactionId` also finds the rows not converted yet. The
+  history of a root reads the table of the root (without `rootPaths`) and those of the entities with roots only.
 - `since` is inclusive and `until` exclusive, compared to the microsecond in the auditor timezone. `changedFields`
   needs a platform with JSON search, like `ChangedFieldFilter`.
 - An entity of a single table inheritance hierarchy reads its own entries only. With a root, `entities` narrows the

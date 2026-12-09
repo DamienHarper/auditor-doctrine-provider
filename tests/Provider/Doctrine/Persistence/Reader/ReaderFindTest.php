@@ -196,7 +196,7 @@ final class ReaderFindTest extends TestCase
         $query = $reader->createQuery(Post::class);
         $query->getConnection()->executeStatement(\sprintf('ALTER TABLE %s RENAME COLUMN transaction_id TO transaction_hash', $query->getTable()));
 
-        foreach ([new EntryCriteria(), new EntryCriteria(entities: [Post::class]), new EntryCriteria(rootClass: Author::class, rootId: '1')] as $criteria) {
+        foreach ([new EntryCriteria(), new EntryCriteria(entities: [Post::class]), new EntryCriteria(rootClass: Post::class, rootId: '1')] as $criteria) {
             try {
                 $reader->find($criteria);
                 $this->fail('A table not migrated to schema v2 is refused.');
@@ -206,6 +206,8 @@ final class ReaderFindTest extends TestCase
         }
 
         $this->assertNotSame([], $reader->find(new EntryCriteria(entities: [Author::class]))->entries, 'The other tables are still read.');
+        // the history of an author reads the table of the authors only (no entity has roots): the posts are not read
+        $this->assertNotSame([], $reader->find(new EntryCriteria(rootClass: Author::class, rootId: '1'))->entries, 'A table the history does not read is not checked.');
     }
 
     public function testEntitiesTheUserCannotReadAreSkipped(): void

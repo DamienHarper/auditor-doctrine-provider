@@ -48,6 +48,9 @@ $configuration->setRootResolver(static fn (object $entity): array => match (true
 });
 ```
 
+An entity the resolver returns as its own root is indexed under itself: its history still reads each of its entries
+once.
+
 ## 🗂️ The audit root index
 
 When at least one entity has roots, `audit:schema:update` creates one more table per storage, `audit_root` (with the
@@ -174,7 +177,10 @@ change is the creation of the object, which holds the requested fields: read the
 than `new`. For a JSON field changed since, `getValue()` returns the deep diff tree of the last change, not the whole
 value (`ChangeKind::Json`). It reads the entries that
 changed one of the fields when the platform has native JSON support, and scans the history of the object otherwise.
-`getFieldHistory()` returns a `Query` with a `ChangedFieldFilter`, which needs native JSON support.
+Its `$options` (those of `createQuery()`, such as `blame_id` or `blame_origin`) apply to the creation too, except
+`type`: a field the matching entries never changed comes with a creation that matches them, or is null.
+The field names are checked on every platform (`InvalidArgumentException`). `getFieldHistory()` returns a `Query`
+with a `ChangedFieldFilter`, which needs native JSON support.
 
 The `changed_field` option of `createQuery()` also takes a list of fields (entries that changed any of them), and
 `blame_origin` keeps the entries of some origins (`BlameOriginFilter`).
@@ -190,6 +196,11 @@ $configuration->setReadScope(static function (Query $query, string $entity) use 
     $query->addFilter(new JsonFilter('extra_data', 'tenant', $tenant->getId()));
 });
 ```
+
+The filters of the scope are kept apart (`Query::constrain()`): they are ANDed with the other filters of the query, even
+a `SimpleFilter` on the same column (which would otherwise be merged into one `IN` clause), and
+`resetQueryPart('filters')` keeps them. The callable sees the filters of the query (`getFilters()`), which does not
+list those of the scope afterwards.
 
 ## 🏷️ Entity labels
 

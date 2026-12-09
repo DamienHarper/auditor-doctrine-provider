@@ -20,6 +20,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\BlameOriginFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ChangedFieldFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\CreatedAtFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ExcludedObjectFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\NullFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\RootFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\SimpleFilter;
@@ -112,8 +113,12 @@ final readonly class Reader implements ReaderInterface
         ];
 
         if (null !== $criteria->rootClass && null !== $criteria->rootId) {
+            $rootClass = $this->rootEntityName($criteria->rootClass);
             foreach ($entities as $entity) {
-                $this->checkSchemaV2($entity, $this->buildQuery($entity, ['page' => null, 'page_size' => null], false));
+                // the tables the history reads: the root's own (without root paths) and those of the entities with roots
+                if (([] === $criteria->rootPaths && $this->rootEntityName($entity) === $rootClass) || $configuration->hasRoots($entity)) {
+                    $this->checkSchemaV2($entity, $this->buildQuery($entity, ['page' => null, 'page_size' => null], false));
+                }
             }
 
             $query = $this->createRootQuery($criteria->rootClass, $criteria->rootId, [
@@ -218,7 +223,8 @@ final readonly class Reader implements ReaderInterface
             $table = spl_object_id($connection).'.'.$this->getEntityAuditTableName($entity);
 
             // entries of the root itself: its audit table is read once, through the root of its inheritance hierarchy
-            if ($config['self'] && [] === $paths && $this->rootEntityName($entity) === $rootClass && !isset($seen['self.'.$table])) {
+            $self = $config['self'] && [] === $paths && $this->rootEntityName($entity) === $rootClass;
+            if ($self && !isset($seen['self.'.$table])) {
                 $seen['self.'.$table] = true;
                 $query = $this->buildQuery($entity, ['object_id' => (string) $rootId] + $queryOptions, false);
                 $sources[] = ['entity' => $this->tableEntity($entity), 'query' => $query];
@@ -229,6 +235,11 @@ final readonly class Reader implements ReaderInterface
                 $seen['root.'.$table] = true;
                 $query = $this->buildQuery($entity, $queryOptions, false);
                 $query->setHistoryRoot(new RootFilter($rootClass, $rootId, $paths));
+                if ($self) {
+                    // the root may be indexed under itself (root_resolver): its own entries are read above
+                    $query->addFilter(new ExcludedObjectFilter((string) $rootId));
+                }
+
                 $sources[] = ['entity' => $this->tableEntity($entity), 'query' => $query];
             }
         }
@@ -255,9 +266,10 @@ final readonly class Reader implements ReaderInterface
             return [];
         }
 
+        $changed = new ChangedFieldFilter($fields); // checks the field names whatever the platform
         $query = $this->buildQuery($entity, ['object_id' => (string) $id, 'page' => null, 'page_size' => null] + $options, true);
         if (JsonPlatformHelper::isJsonSearchSupported($query->getConnection())) {
-            $query->addFilter(new ChangedFieldFilter($fields));
+            $query->addFilter($changed);
         }
 
         $extractor = new ChangeExtractor([$entity => $fields]);
@@ -277,7 +289,7 @@ final readonly class Reader implements ReaderInterface
         }
 
         // fields never changed: their value comes from the creation of the entity, or its snapshot
-        $created = $this->buildQuery($entity, ['object_id' => (string) $id, 'type' => TransactionType::Insert->value, 'page' => 1, 'page_size' => 1], true);
+        $created = $this->buildQuery($entity, ['object_id' => (string) $id, 'type' => TransactionType::Insert->value, 'page' => 1, 'page_size' => 1] + $options, true);
         foreach ($created->iterate() as $row) {
             foreach ($extractor->extract($this->entry($row, $created, $entity)) as $change) {
                 if (\in_array($change->kind, [ChangeKind::Created, ChangeKind::Snapshot], true)) {
@@ -499,7 +511,10 @@ final readonly class Reader implements ReaderInterface
 
         $scope = $configuration->getReadScope();
         if (null !== $scope) {
-            $scope($query, $entity);
+            // kept apart from the filters of the query: ANDed with them, and kept by resetQueryPart('filters')
+            $query->constrain(static function (Query $query) use ($scope, $entity): void {
+                $scope($query, $entity);
+            });
         }
 
         return $query;

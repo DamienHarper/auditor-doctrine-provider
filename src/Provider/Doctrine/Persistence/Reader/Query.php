@@ -94,6 +94,13 @@ final class Query implements QueryInterface
 
     private array $filters = [];
 
+    /**
+     * Groups of filters added through constrain(), each ANDed with the filters of the query.
+     *
+     * @var list<array<string, FilterInterface[]>>
+     */
+    private array $constraints = [];
+
     private array $orderBy = [];
 
     /**
@@ -322,6 +329,43 @@ final class Query implements QueryInterface
         return $this;
     }
 
+    /**
+     * Runs a callable that adds filters to the query, and keeps the filters it adds apart: they restrict what the query
+     * reads whatever its other filters (a SimpleFilter on a column the query already filters is ANDed with them, not
+     * merged into one IN clause), and resetQueryPart('filters') keeps them. The reader applies the read scope this way.
+     *
+     * @param callable(self): void $constraint
+     */
+    public function constrain(callable $constraint): self
+    {
+        // the filters themselves are held, not only their ids: a filter the callable drops would otherwise be freed,
+        // and one it adds could take its id
+        $before = [];
+        foreach ($this->filters as $filters) {
+            foreach ($filters as $filter) {
+                $before[spl_object_id($filter)] = $filter;
+            }
+        }
+
+        // the callable sees the filters of the query; those it adds are moved apart
+        $constraint($this);
+
+        $added = array_fill_keys($this->getSupportedFilters(), []);
+        foreach ($this->filters as $name => $filters) {
+            foreach ($filters as $filter) {
+                if (!isset($before[spl_object_id($filter)])) {
+                    $added[$name][] = $filter;
+                }
+            }
+
+            $this->filters[$name] = array_values(array_filter($filters, static fn (FilterInterface $filter): bool => isset($before[spl_object_id($filter)])));
+        }
+
+        $this->constraints[] = $added;
+
+        return $this;
+    }
+
     public function addOrderBy(string $field, string $direction = 'DESC'): self
     {
         $this->checkFilter($field);
@@ -446,14 +490,17 @@ final class Query implements QueryInterface
             ->addOrderBy(self::ID, 'DESC')
             ->limit($limit)
         ;
-        $entries = (clone $query)->addFilter(new SimpleFilter($this->getTransactionColumn(), $transactionIds))->execute();
+        // apart from the filters of the query, which may filter the same column
+        $column = $this->getTransactionColumn();
+        $entries = (clone $query)->constrain(static fn (self $query): self => $query->addFilter(new SimpleFilter($column, $transactionIds)))->execute();
         if (!$this->isBeingMigrated()) {
             return $entries;
         }
 
         $legacy = (clone $query)
-            ->addFilter(new SimpleFilter(self::LEGACY_TRANSACTION_HASH, $transactionIds))
-            ->addFilter(new NullFilter(self::TRANSACTION_ID))
+            ->constrain(static fn (self $query): self => $query
+                ->addFilter(new SimpleFilter(self::LEGACY_TRANSACTION_HASH, $transactionIds))
+                ->addFilter(new NullFilter(self::TRANSACTION_ID)))
             ->execute()
         ;
         $entries = [...$entries, ...$legacy];
@@ -492,6 +539,11 @@ final class Query implements QueryInterface
         return [self::ROOT, self::BLAME, self::CURSOR, self::ID, self::TYPE, self::OBJECT_ID, self::DISCRIMINATOR, self::TRANSACTION_ID, self::USER_ID, self::CREATED_AT, self::JSON, self::DIFFS, self::LEGACY_TRANSACTION_HASH];
     }
 
+    /**
+     * Filters of the query, without those added through constrain().
+     *
+     * @return array<string, FilterInterface[]>
+     */
     public function getFilters(): array
     {
         return $this->filters;
@@ -571,7 +623,7 @@ final class Query implements QueryInterface
 
     private function hasFilters(): bool
     {
-        return array_any($this->filters, static fn (array $filters): bool => [] !== $filters);
+        return array_any([$this->filters, ...$this->constraints], static fn (array $group): bool => array_any($group, static fn (array $filters): bool => [] !== $filters));
     }
 
     private function groupFilters(array $filters): array
@@ -611,7 +663,21 @@ final class Query implements QueryInterface
 
     private function buildWhere(QueryBuilder $queryBuilder): QueryBuilder
     {
-        foreach ($this->filters as $rawFilters) {
+        $used = [];
+        foreach ([$this->filters, ...$this->constraints] as $group) {
+            $this->applyFilters($queryBuilder, $group, $used);
+        }
+
+        return $queryBuilder;
+    }
+
+    /**
+     * @param array<string, FilterInterface[]> $group
+     * @param array<array-key, true>           $used  names of the parameters already bound
+     */
+    private function applyFilters(QueryBuilder $queryBuilder, array $group, array &$used): void
+    {
+        foreach ($group as $rawFilters) {
             if (0 === (is_countable($rawFilters) ? \count($rawFilters) : 0)) {
                 continue;
             }
@@ -641,9 +707,26 @@ final class Query implements QueryInterface
                         $data = $filter->getSQL();
                     }
 
-                    $queryBuilder->andWhere($data['sql']);
-
+                    $sql = $data['sql'];
+                    $params = [];
                     foreach ($data['params'] as $name => $value) {
+                        // two filters of the same kind (one of the query, one of a constraint) bind the same names
+                        $unique = $name;
+                        for ($i = 2; isset($used[$unique]); ++$i) {
+                            $unique = $name.'_c'.$i;
+                        }
+
+                        if ($unique !== $name) {
+                            $sql = (string) preg_replace('/(?<![:\w]):'.preg_quote($name, '/').'(?!\w)/', ':'.$unique, $sql);
+                        }
+
+                        $used[$unique] = true;
+                        $params[$unique] = $value;
+                    }
+
+                    $queryBuilder->andWhere($sql);
+
+                    foreach ($params as $name => $value) {
                         if (\is_array($value)) {
                             $queryBuilder->setParameter($name, $value, ArrayParameterType::STRING);
                         } else {
@@ -653,8 +736,6 @@ final class Query implements QueryInterface
                 }
             }
         }
-
-        return $queryBuilder;
     }
 
     private function buildOrderBy(QueryBuilder $queryBuilder): QueryBuilder
