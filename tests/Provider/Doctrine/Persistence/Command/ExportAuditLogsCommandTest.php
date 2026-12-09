@@ -220,7 +220,7 @@ final class ExportAuditLogsCommandTest extends TestCase
         $this->assertCount($expected, $lines, 'Every entry but those of the authors is exported.');
         $this->assertStringContainsString(
             preg_replace('/\s+/', '', \sprintf("Entity '%s' may not be viewed by the current user. Skipping.", Author::class)),
-            preg_replace('/\s+/', '', $commandTester->getErrorOutput()),
+            (string) preg_replace('/\s+/', '', $commandTester->getErrorOutput()),
         );
     }
 
