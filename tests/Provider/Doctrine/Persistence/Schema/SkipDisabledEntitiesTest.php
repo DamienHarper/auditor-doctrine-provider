@@ -104,6 +104,7 @@ final class SkipDisabledEntitiesTest extends TestCase
         $configuration->disableAuditFor(Author::class);
         $configuration->disableAuditFor(Author::class); // twice: the state before the first change is kept
         $configuration->disableAuditFor(Post::class);
+
         $provider = $this->createDoctrineProvider($configuration);
 
         $this->assertFalse($provider->isAudited(Author::class));
@@ -121,6 +122,7 @@ final class SkipDisabledEntitiesTest extends TestCase
 
         // entities set again: their configuration decides, not the runtime changes made to the former ones
         $configuration->setEntities([Author::class => ['enabled' => false], Post::class => []]);
+
         $provider = $this->createDoctrineProvider($configuration);
 
         $this->assertFalse($provider->hasAuditTable(Author::class));
