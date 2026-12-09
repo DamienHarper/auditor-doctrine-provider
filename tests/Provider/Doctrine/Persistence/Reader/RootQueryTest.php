@@ -276,6 +276,25 @@ final class RootQueryTest extends TestCase
         $reader->find(new EntryCriteria(entities: [Comment::class], rootClass: Author::class, rootId: $id));
     }
 
+    public function testFindChecksTheSchemaOfTheTablesOfARootHistory(): void
+    {
+        $reader = $this->reader();
+        $id = (string) $this->id($this->alice);
+        // the comments have roots: their table is read by the history of an author
+        $query = $reader->createQuery(Comment::class);
+        $query->getConnection()->executeStatement(\sprintf('ALTER TABLE %s RENAME COLUMN transaction_id TO transaction_hash', $query->getTable()));
+
+        try {
+            $reader->find(new EntryCriteria(rootClass: Author::class, rootId: $id));
+            $this->fail('A table the history reads is checked.');
+        } catch (InvalidArgumentException $invalidArgumentException) {
+            $this->assertStringContainsString('audit:schema:migrate', $invalidArgumentException->getMessage());
+        }
+
+        // the tags have no roots and are not the root: their table is not read
+        $this->assertNotSame([], $reader->find(new EntryCriteria(entities: [Author::class, Post::class, Tag::class], rootClass: Author::class, rootId: $id), 100)->entries);
+    }
+
     public function testOnlyTheRolesOfTheRootAreChecked(): void
     {
         $this->provider->getAuditor()->getConfiguration()->setRoleChecker(static fn (string $entity): bool => Author::class === $entity);
@@ -301,6 +320,27 @@ final class RootQueryTest extends TestCase
         $this->assertSame(2, $this->reader()->createRootQuery(Author::class, $this->id($this->bob), ['self' => false])->count());
     }
 
+    public function testARootIndexedUnderItselfIsReadOnce(): void
+    {
+        $this->tearDownEntitySchemas();
+        $this->tearDownAuditSchemas();
+        $this->createAndInitDoctrineProvider();
+        $this->configureEntities();
+        // every author is a root of itself
+        $this->provider->getConfiguration()->setRootResolver(static fn (object $entity): array => $entity instanceof Author ? ['self' => $entity] : []);
+        $this->setupEntitySchemas();
+        $this->setupAuditSchemas();
+        $this->setupEntities();
+
+        $history = $this->reader()->createRootQuery(Author::class, $this->id($this->alice));
+        $ids = array_map(static fn (Entry $entry): string => $entry->entity.'#'.$entry->id, iterator_to_array($history->iterate(), false));
+
+        $this->assertSame(12, $history->count());
+        $this->assertCount(12, $ids);
+        $this->assertSame($ids, array_values(array_unique($ids)), 'The entries of the root are read once.');
+        $this->assertCount(4, $this->reader()->createRootQuery(Author::class, $this->id($this->alice), ['self' => false, 'include' => [Author::class]])->fetch(100)->entries, 'Without its own query, the root is read through the index.');
+    }
+
     public function testLastChanges(): void
     {
         $changes = $this->reader()->getLastChanges(Post::class, $this->id($this->post), ['title', 'body']);
@@ -313,6 +353,14 @@ final class RootQueryTest extends TestCase
         $this->assertSame('Hello world', $changes['title']->getValue('title'));
         $this->assertSame([], $this->reader()->getLastChanges(Post::class, $this->id($this->post), []));
         $this->assertSame(['title' => null], $this->reader()->getLastChanges(Post::class, 999, ['title']));
+        $this->assertSame(['body' => null], $this->reader()->getLastChanges(Post::class, $this->id($this->post), ['body'], ['blame_id' => 'nobody']), 'The options apply to the creation too.');
+    }
+
+    public function testLastChangesChecksTheFieldNames(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->reader()->getLastChanges(Post::class, $this->id($this->post), ['title', 'title) OR (1=1']);
     }
 
     public function testFieldHistory(): void

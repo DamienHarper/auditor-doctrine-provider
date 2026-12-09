@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Auditor;
+use DH\Auditor\Exception\AccessDeniedException;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Model\Entry;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
@@ -51,7 +52,7 @@ final class ExportAuditLogsCommand extends Command
             ->addArgument('entity', InputArgument::OPTIONAL, 'Entity FQCN to export. Omit to export all auditable entities.')
             ->addOption('id', null, InputOption::VALUE_REQUIRED, 'Filter by object ID.')
             ->addOption('from', null, InputOption::VALUE_REQUIRED, 'Export entries created on or after this date (ISO 8601, e.g. 2025-01-01).')
-            ->addOption('to', null, InputOption::VALUE_REQUIRED, 'Export entries created on or before this date (ISO 8601, e.g. 2025-12-31).')
+            ->addOption('to', null, InputOption::VALUE_REQUIRED, 'Export entries created on or before this date (ISO 8601, e.g. 2025-12-31: the whole day).')
             ->addOption('blame-id', null, InputOption::VALUE_REQUIRED, 'Filter by blame/user ID.')
             ->addOption('format', null, InputOption::VALUE_REQUIRED, 'Output format: ndjson, json, csv. NDJSON is recommended for large exports.', 'ndjson')
             ->addOption('anonymize', null, InputOption::VALUE_NONE, 'Mask the blame fields (blame_id and the blame context: user, firewall, IP) in the output.')
@@ -67,36 +68,55 @@ final class ExportAuditLogsCommand extends Command
             return Command::SUCCESS;
         }
 
-        $io = new SymfonyStyle($input, $output);
+        try {
+            return $this->export($input, $output);
+        } finally {
+            $this->release();
+        }
+    }
+
+    private function export(InputInterface $input, OutputInterface $output): int
+    {
+        // the messages go to the error output: the entries may be written to the standard output
+        $io = new SymfonyStyle($input, $output)->getErrorStyle();
 
         /** @var string $format */
         $format = $input->getOption('format') ?? 'ndjson';
 
         if (!\in_array($format, self::VALID_FORMATS, true)) {
             $io->error(\sprintf("Invalid format '%s'. Allowed formats: %s.", $format, implode(', ', self::VALID_FORMATS)));
-            $this->release();
-
-            return Command::FAILURE;
-        }
-
-        $from = $this->parseDate((string) ($input->getOption('from') ?? ''), 'from', $io);
-
-        if (false === $from) {
-            $this->release();
-
-            return Command::FAILURE;
-        }
-
-        $to = $this->parseDate((string) ($input->getOption('to') ?? ''), 'to', $io);
-
-        if (false === $to) {
-            $this->release();
 
             return Command::FAILURE;
         }
 
         /** @var DoctrineProvider $provider */
         $provider = $this->auditor->getProvider(DoctrineProvider::class);
+        // the dates of the entries are stored in the timezone of the auditor
+        $timezone = new \DateTimeZone($provider->getAuditor()->getConfiguration()->timezone);
+
+        $from = $this->parseDate((string) ($input->getOption('from') ?? ''), 'from', $io, $timezone);
+
+        if (false === $from) {
+            return Command::FAILURE;
+        }
+
+        $toOption = (string) ($input->getOption('to') ?? '');
+        $to = $this->parseDate($toOption, 'to', $io, $timezone);
+        if ($to instanceof \DateTimeImmutable && 1 === preg_match('/^\d{4}-\d{2}-\d{2}$/', $toOption)) {
+            // a date without time: the whole day is included
+            $to = $to->setTime(23, 59, 59, 999_999);
+        }
+
+        if (false === $to) {
+            return Command::FAILURE;
+        }
+
+        if ($from instanceof \DateTimeImmutable && $to instanceof \DateTimeImmutable && $from > $to) {
+            $io->error('The --from date must not be later than the --to date.');
+
+            return Command::FAILURE;
+        }
+
         $schemaManager = new SchemaManager($provider);
         $reader = new Reader($provider);
 
@@ -105,6 +125,49 @@ final class ExportAuditLogsCommand extends Command
         $entityArg = \is_array($entityArg) ? $entityArg[0] : $entityArg;
 
         $entities = $this->resolveEntities($entityArg, $schemaManager, $io);
+
+        /** @var ?string $id */
+        $id = $input->getOption('id');
+
+        /** @var ?string $blameId */
+        $blameId = $input->getOption('blame-id');
+
+        // every query is built before anything is written: an entity named that cannot be read fails with no output
+        $queries = [];
+        foreach ($entities as $entityFqcn) {
+            try {
+                $query = $reader->createQuery($entityFqcn, ['page_size' => null]);
+            } catch (InvalidArgumentException) {
+                $io->warning(\sprintf("Entity '%s' is not auditable or could not be found. Skipping.", $entityFqcn));
+
+                continue;
+            } catch (AccessDeniedException $accessDeniedException) {
+                if (null === $entityArg || '' === $entityArg) {
+                    // exporting every entity: those the current user may not view are left out
+                    $io->warning(\sprintf("Entity '%s' may not be viewed by the current user. Skipping.", $entityFqcn));
+
+                    continue;
+                }
+
+                $io->error($accessDeniedException->getMessage());
+
+                return Command::FAILURE;
+            }
+
+            if (null !== $id && '' !== $id) {
+                $query->addFilter(new SimpleFilter(Query::OBJECT_ID, $id));
+            }
+
+            if (null !== $blameId && '' !== $blameId) {
+                $query->addFilter(new SimpleFilter(Query::USER_ID, $blameId));
+            }
+
+            if ($from instanceof \DateTimeImmutable || $to instanceof \DateTimeImmutable) {
+                $query->addFilter(new DateRangeFilter(Query::CREATED_AT, $from ?: null, $to ?: null));
+            }
+
+            $queries[] = $query;
+        }
 
         /** @var ?string $outputPath */
         $outputPath = $input->getOption('output');
@@ -118,7 +181,6 @@ final class ExportAuditLogsCommand extends Command
 
             if (false === $fileStream) {
                 $io->error(\sprintf("Cannot open output file: '%s'.", $outputPath));
-                $this->release();
 
                 return Command::FAILURE;
             }
@@ -132,13 +194,7 @@ final class ExportAuditLogsCommand extends Command
             }
         : static function (string $data) use ($output): void { $output->write($data, false, OutputInterface::OUTPUT_RAW); };
 
-        /** @var ?string $id */
-        $id = $input->getOption('id');
-
-        /** @var ?string $blameId */
-        $blameId = $input->getOption('blame-id');
         $anonymize = (bool) $input->getOption('anonymize');
-        $timezone = new \DateTimeZone($provider->getAuditor()->getConfiguration()->timezone);
 
         try {
             if ('json' === $format) {
@@ -148,27 +204,7 @@ final class ExportAuditLogsCommand extends Command
             $first = true;
             $headerWritten = false;
 
-            foreach ($entities as $entityFqcn) {
-                try {
-                    $query = $reader->createQuery($entityFqcn, ['page_size' => null]);
-                } catch (InvalidArgumentException) {
-                    $io->warning(\sprintf("Entity '%s' is not auditable or could not be found. Skipping.", $entityFqcn));
-
-                    continue;
-                }
-
-                if (null !== $id && '' !== $id) {
-                    $query->addFilter(new SimpleFilter(Query::OBJECT_ID, $id));
-                }
-
-                if (null !== $blameId && '' !== $blameId) {
-                    $query->addFilter(new SimpleFilter(Query::USER_ID, $blameId));
-                }
-
-                if ($from instanceof \DateTimeImmutable || $to instanceof \DateTimeImmutable) {
-                    $query->addFilter(new DateRangeFilter(Query::CREATED_AT, $from ?: null, $to ?: null));
-                }
-
+            foreach ($queries as $query) {
                 foreach ($query->iterate() as $row) {
                     \assert(\is_string($row['created_at']));
                     $row['created_at'] = new \DateTimeImmutable($row['created_at'], $timezone);
@@ -195,8 +231,6 @@ final class ExportAuditLogsCommand extends Command
             if (null !== $fileStream) {
                 fclose($fileStream);
             }
-
-            $this->release();
         }
 
         return Command::SUCCESS;
@@ -232,16 +266,17 @@ final class ExportAuditLogsCommand extends Command
     }
 
     /**
-     * Returns false on error, null for empty string (no date), or DateTimeImmutable.
+     * Returns false on error, null for empty string (no date), or DateTimeImmutable in the timezone of the auditor.
      */
-    private function parseDate(string $value, string $name, SymfonyStyle $io): \DateTimeImmutable|false|null
+    private function parseDate(string $value, string $name, SymfonyStyle $io, \DateTimeZone $timezone): \DateTimeImmutable|false|null
     {
         if ('' === $value) {
             return null;
         }
 
         try {
-            return new \DateTimeImmutable($value);
+            // a date without offset is read in the timezone of the auditor, one with an offset converted to it
+            return new \DateTimeImmutable($value, $timezone)->setTimezone($timezone);
         } catch (\Exception) {
             $io->error(\sprintf("Invalid date for --%s: '%s'. Use ISO 8601 format (e.g. 2025-01-01).", $name, $value));
 
@@ -319,7 +354,8 @@ final class ExportAuditLogsCommand extends Command
             throw new \RuntimeException('Failed to open temporary stream for CSV generation.');
         }
 
-        fputcsv($stream, $fields, escape: '\\');
+        // RFC 4180: quotes doubled, no escape character
+        fputcsv($stream, $fields, escape: '');
         rewind($stream);
         $line = stream_get_contents($stream);
         fclose($stream);

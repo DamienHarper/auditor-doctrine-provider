@@ -52,6 +52,9 @@ $query->addFilter(new SimpleFilter(Query::USER_ID, 'user-42'));
 $query->addFilter(new SimpleFilter(Query::OBJECT_ID, '100'));
 ```
 
+Several `SimpleFilter`s on the same column are merged into one `IN` clause (either value matches), except those of the
+read scope, which are ANDed with them (see [Read scope](history.md#-read-scope)).
+
 ### Supported Columns
 
 | Constant                    | Column           |
@@ -98,6 +101,11 @@ $query->addFilter(new DateRangeFilter(
     new \DateTimeImmutable('2024-06-01')
 ));
 ```
+
+Both bounds are inclusive and compared as they are, without conversion: give them in the timezone of the auditor.
+The bounds are compared to the microsecond: `2024-01-31` alone stops at midnight, so end the range at
+`23:59:59.999999` (`->setTime(23, 59, 59, 999_999)`) to include a whole day. SQLite keeps the microseconds of
+`created_at`; MySQL, MariaDB and PostgreSQL store whole seconds.
 
 ## 🔢 RangeFilter
 
