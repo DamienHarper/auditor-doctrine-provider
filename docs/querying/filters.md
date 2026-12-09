@@ -99,6 +99,11 @@ $query->addFilter(new DateRangeFilter(
 ));
 ```
 
+Both bounds are inclusive and compared as they are, without conversion: give them in the timezone of the auditor.
+The bounds are compared to the microsecond: `2024-01-31` alone stops at midnight, so end the range at
+`23:59:59.999999` (`->setTime(23, 59, 59, 999_999)`) to include a whole day. SQLite keeps the microseconds of
+`created_at`; MySQL, MariaDB and PostgreSQL store whole seconds.
+
 ## 🔢 RangeFilter
 
 Filters entries by a numeric range (e.g., `id` between two values).
