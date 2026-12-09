@@ -42,12 +42,12 @@ final readonly class DateRangeFilter implements FilterInterface
 
         if ($this->minValue instanceof \DateTimeInterface) {
             $sqls[] = \sprintf('%s >= :min_%s', $this->name, $this->name);
-            $params['min_'.$this->name] = $this->minValue->format('Y-m-d H:i:s');
+            $params['min_'.$this->name] = $this->format($this->minValue, false);
         }
 
         if ($this->maxValue instanceof \DateTimeInterface) {
             $sqls[] = \sprintf('%s <= :max_%s', $this->name, $this->name);
-            $params['max_'.$this->name] = $this->maxValue->format('Y-m-d H:i:s');
+            $params['max_'.$this->name] = $this->format($this->maxValue, true);
         }
 
         return [
@@ -59,5 +59,16 @@ final readonly class DateRangeFilter implements FilterInterface
     public function getName(): string
     {
         return $this->name;
+    }
+
+    /**
+     * created_at may hold microseconds (written as text on SQLite, where '23:59:59.000000' sorts after '23:59:59'): a
+     * bound keeps its microseconds (23:59:59.999999 covers the last second), and the maximum always carries them so
+     * that an entry written at that very second (.000000) is included. A minimum without microseconds stays short,
+     * for the legacy rows written without them.
+     */
+    private function format(\DateTimeInterface $date, bool $isMax): string
+    {
+        return $date->format(!$isMax && '000000' === $date->format('u') ? 'Y-m-d H:i:s' : 'Y-m-d H:i:s.u');
     }
 }
