@@ -52,6 +52,9 @@ $query->addFilter(new SimpleFilter(Query::USER_ID, 'user-42'));
 $query->addFilter(new SimpleFilter(Query::OBJECT_ID, '100'));
 ```
 
+Several `SimpleFilter`s on the same column are merged into one `IN` clause (either value matches), except those of the
+read scope, which are ANDed with them (see [Read scope](history.md#-read-scope)).
+
 ### Supported Columns
 
 | Constant                    | Column           |

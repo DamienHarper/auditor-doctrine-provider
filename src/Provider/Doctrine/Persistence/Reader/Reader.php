@@ -499,7 +499,10 @@ final readonly class Reader implements ReaderInterface
 
         $scope = $configuration->getReadScope();
         if (null !== $scope) {
-            $scope($query, $entity);
+            // kept apart from the filters of the query: ANDed with them, and kept by resetQueryPart('filters')
+            $query->constrain(static function (Query $query) use ($scope, $entity): void {
+                $scope($query, $entity);
+            });
         }
 
         return $query;
