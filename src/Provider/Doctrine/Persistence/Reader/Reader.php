@@ -255,9 +255,10 @@ final readonly class Reader implements ReaderInterface
             return [];
         }
 
+        $changed = new ChangedFieldFilter($fields); // checks the field names whatever the platform
         $query = $this->buildQuery($entity, ['object_id' => (string) $id, 'page' => null, 'page_size' => null] + $options, true);
         if (JsonPlatformHelper::isJsonSearchSupported($query->getConnection())) {
-            $query->addFilter(new ChangedFieldFilter($fields));
+            $query->addFilter($changed);
         }
 
         $extractor = new ChangeExtractor([$entity => $fields]);

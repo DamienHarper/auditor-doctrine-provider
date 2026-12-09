@@ -316,6 +316,13 @@ final class RootQueryTest extends TestCase
         $this->assertSame(['body' => null], $this->reader()->getLastChanges(Post::class, $this->id($this->post), ['body'], ['blame_id' => 'nobody']), 'The options apply to the creation too.');
     }
 
+    public function testLastChangesChecksTheFieldNames(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        $this->reader()->getLastChanges(Post::class, $this->id($this->post), ['title', 'title) OR (1=1']);
+    }
+
     public function testFieldHistory(): void
     {
         $entries = $this->reader()->getFieldHistory(Comment::class, null, 'body')->execute();
