@@ -21,6 +21,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\DefaultSchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
 
 /**
  * With the "skip_disabled_entities" option, entities disabled by their configuration get no audit table, whichever
@@ -140,16 +141,47 @@ final class SkipDisabledEntitiesTest extends TestCase
         $configuration->disableAuditFor(AuditedEntity::class);
 
         $provider = $this->createAttributeProvider($configuration);
+        $logger = new class extends AbstractLogger {
+            /** @var list<string> */
+            public array $messages = [];
 
-        try {
-            $configuration->getEntities();
-            $this->fail('An entity disabled by its attribute is refused, as enableAuditFor() refuses it once the provider is built.');
-        } catch (\LogicException $logicException) {
-            $this->assertStringContainsString(AuditableButUnauditedEntity::class, $logicException->getMessage());
-        }
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                $this->messages[] = $level.': '.strtr((string) $message, ['{entity}' => (string) ($context['entity'] ?? '')]);
+            }
+        };
+        $provider->setLogger($logger);
 
+        // known only once the attributes are loaded: the change is left out, with a warning
         $this->assertFalse($provider->isAudited(AuditableButUnauditedEntity::class));
+        $this->assertFalse($provider->hasAuditTable(AuditableButUnauditedEntity::class));
+        $this->assertCount(1, $logger->messages);
+        $this->assertStringContainsString('warning: Auditing cannot be enabled for "'.AuditableButUnauditedEntity::class.'"', $logger->messages[0]);
         $this->assertFalse($provider->isAudited(AuditedEntity::class), 'The other changes are applied.');
+    }
+
+    public function testTheChangesWaitForTheAuditingServices(): void
+    {
+        $configuration = $this->createProviderConfiguration(['skip_disabled_entities' => true]);
+        $configuration->disableAuditFor(AuditedEntity::class);
+
+        $provider = new DoctrineProvider($configuration);
+        $this->createAuditor()->registerProvider($provider);
+
+        // no auditing service yet: no attributes, nothing to apply the change to
+        $this->assertFalse($provider->isAuditable(AuditedEntity::class));
+        $this->assertFalse($configuration->isAuditTableSkipped(AuditedEntity::class));
+
+        $entityManager = $this->createEntityManager([
+            __DIR__.'/../../../../../src/Provider/Doctrine/Auditing/Attribute',
+            __DIR__.'/../../Fixtures/Entity/Attribute',
+        ], 'default');
+        $provider->registerStorageService(new StorageService('default', $entityManager));
+        $provider->registerAuditingService(new AuditingService('default', $entityManager));
+
+        $this->assertTrue($provider->isAuditable(AuditedEntity::class));
+        $this->assertFalse($provider->isAudited(AuditedEntity::class), 'The change is applied once the attributes are loaded.');
+        $this->assertTrue($provider->hasAuditTable(AuditedEntity::class));
     }
 
     public function testAnEntityDeclaredByItsAttributeOnlyCanBeDisabledBeforeTheProviderIsBuilt(): void
