@@ -48,6 +48,9 @@ $configuration->setRootResolver(static fn (object $entity): array => match (true
 });
 ```
 
+An entity the resolver returns as its own root is indexed under itself: its history still reads each of its entries
+once.
+
 ## 🗂️ The audit root index
 
 When at least one entity has roots, `audit:schema:update` creates one more table per storage, `audit_root` (with the

@@ -20,6 +20,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\BlameOriginFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ChangedFieldFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\CreatedAtFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ExcludedObjectFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\NullFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\RootFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\SimpleFilter;
@@ -222,7 +223,8 @@ final readonly class Reader implements ReaderInterface
             $table = spl_object_id($connection).'.'.$this->getEntityAuditTableName($entity);
 
             // entries of the root itself: its audit table is read once, through the root of its inheritance hierarchy
-            if ($config['self'] && [] === $paths && $this->rootEntityName($entity) === $rootClass && !isset($seen['self.'.$table])) {
+            $self = $config['self'] && [] === $paths && $this->rootEntityName($entity) === $rootClass;
+            if ($self && !isset($seen['self.'.$table])) {
                 $seen['self.'.$table] = true;
                 $query = $this->buildQuery($entity, ['object_id' => (string) $rootId] + $queryOptions, false);
                 $sources[] = ['entity' => $this->tableEntity($entity), 'query' => $query];
@@ -233,6 +235,11 @@ final readonly class Reader implements ReaderInterface
                 $seen['root.'.$table] = true;
                 $query = $this->buildQuery($entity, $queryOptions, false);
                 $query->setHistoryRoot(new RootFilter($rootClass, $rootId, $paths));
+                if ($self) {
+                    // the root may be indexed under itself (root_resolver): its own entries are read above
+                    $query->addFilter(new ExcludedObjectFilter((string) $rootId));
+                }
+
                 $sources[] = ['entity' => $this->tableEntity($entity), 'query' => $query];
             }
         }
