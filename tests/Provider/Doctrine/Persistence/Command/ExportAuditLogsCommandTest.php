@@ -11,6 +11,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Tester\CommandTester;
 
@@ -193,14 +194,19 @@ final class ExportAuditLogsCommandTest extends TestCase
         $this->assertNotEmpty($lines);
     }
 
-    public function testExportOfEveryEntityLeavesOutTheEntitiesTheUserCannotView(): void
+    /**
+     * @param array<string, string> $input
+     */
+    #[TestWith([[]])]
+    #[TestWith([['entity' => '']])]
+    public function testExportOfEveryEntityLeavesOutTheEntitiesTheUserCannotView(array $input): void
     {
         $this->provider->getAuditor()->getConfiguration()->setRoleChecker(
             static fn (string $entity, string $scope): bool => Author::class !== $entity
         );
 
         $commandTester = new CommandTester($this->createCommand());
-        $exitCode = $commandTester->execute([]);
+        $exitCode = $commandTester->execute($input);
 
         $this->assertSame(0, $exitCode);
         $lines = array_filter(explode("\n", mb_trim($commandTester->getDisplay())));
