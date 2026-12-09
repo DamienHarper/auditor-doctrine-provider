@@ -12,6 +12,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
+use Doctrine\DBAL\Platforms\OraclePlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
@@ -35,6 +36,7 @@ final class JsonFilterTest extends TestCase
         'it' => ['department' => 'IT', 'level' => 3, 'admin' => true, 'user' => ['role' => 'admin'], 'ratio' => 1.5, 'path' => 'a/b', 'name' => 'Émile', 'note' => null, 'tags' => ['a', 'b'], 'codes' => ['7' => 'x'], 'clé/1' => 'v'],
         'sales' => ['department' => 'Sales', 'level' => '3', 'admin' => false, 'user' => ['role' => 'user'], 'note' => 'x'],
         'percent' => ['department' => 'I%'],
+        'thirty' => ['level' => 30],
         'none' => null,
     ];
 
@@ -88,21 +90,67 @@ final class JsonFilterTest extends TestCase
 
         yield 'IN without array' => ['extra_data', 'department', 'IT', 'IN'];
 
-        yield 'NOT IN with an empty array' => ['extra_data', 'department', [], 'NOT IN'];
+        yield 'bracket in a key' => ['extra_data', 'tags[0]', 'a'];
+
+        yield 'closing bracket in a key' => ['extra_data', 'tags]', 'a'];
+
+        yield 'column with two dots' => ['a.b.extra_data', 'department', 'IT'];
 
         yield 'IN with an array item' => ['extra_data', 'department', [['IT']], 'IN'];
 
-        yield 'IN with a null item' => ['extra_data', 'department', ['IT', null], 'IN'];
-
         yield 'array with =' => ['extra_data', 'department', ['IT']];
-
-        yield 'null with =' => ['extra_data', 'department', null];
-
-        yield 'null with LIKE' => ['extra_data', 'department', null, 'LIKE'];
 
         yield 'object with !=' => ['extra_data', 'department', new \stdClass(), '!='];
 
         yield 'infinite number' => ['extra_data', 'level', INF];
+    }
+
+    /**
+     * @param list<string> $expected
+     */
+    #[DataProvider('provideDeprecatedValuesMatchAsInSqlCases')]
+    #[IgnoreDeprecations]
+    public function testDeprecatedValuesMatchAsInSql(\Closure $filter, string $deprecation, array $expected): void
+    {
+        $this->createAuthors();
+
+        $this->expectUserDeprecationMessage($deprecation);
+
+        $this->assertSame($expected, $this->matching($filter()));
+    }
+
+    /**
+     * @return iterable<string, array{0: \Closure(): JsonFilter, 1: string, 2: list<string>}>
+     */
+    public static function provideDeprecatedValuesMatchAsInSqlCases(): iterable
+    {
+        $null = static fn (string $operator): string => \sprintf('Since damienharper/auditor-doctrine-provider 2.1: a null value with the "%s" operator of JsonFilter is deprecated and will throw an exception in 3.0; it matches nothing. Use IS NULL or IS NOT NULL instead.', $operator);
+        $nullItems = static fn (string $operator): string => \sprintf('Since damienharper/auditor-doctrine-provider 2.1: null items in the list of the "%s" operator of JsonFilter are deprecated and will throw an exception in 3.0; they match nothing. Use IS NULL to look for null values.', $operator);
+        $empty = static fn (string $operator): string => \sprintf('Since damienharper/auditor-doctrine-provider 2.1: an empty list with the "%s" operator of JsonFilter is deprecated and will throw an exception in 3.0; it matches nothing.', $operator);
+
+        yield 'null with =' => [static fn (): JsonFilter => new JsonFilter('extra_data', 'note'), $null('='), []];
+
+        yield 'null with !=' => [static fn (): JsonFilter => new JsonFilter('extra_data', 'note', null, '!='), $null('!='), []];
+
+        yield 'null with LIKE' => [static fn (): JsonFilter => new JsonFilter('extra_data', 'note', null, 'like'), $null('LIKE'), []];
+
+        yield 'null item with IN' => [static fn (): JsonFilter => new JsonFilter('extra_data', 'department', ['IT', null], 'IN'), $nullItems('IN'), ['it']];
+
+        yield 'only null items with IN' => [static fn (): JsonFilter => new JsonFilter('extra_data', 'note', [null], 'IN'), $nullItems('IN'), []];
+
+        yield 'null item with NOT IN' => [static fn (): JsonFilter => new JsonFilter('extra_data', 'department', ['IT', null], 'NOT IN'), $nullItems('NOT IN'), []];
+
+        yield 'empty list with IN' => [static fn (): JsonFilter => new JsonFilter('extra_data', 'department', [], 'IN'), $empty('IN'), []];
+
+        yield 'empty list with NOT IN' => [static fn (): JsonFilter => new JsonFilter('extra_data', 'department', [], 'NOT IN'), $empty('NOT IN'), []];
+    }
+
+    public function testAColumnQualifiedByAnAlias(): void
+    {
+        $this->assertSame(
+            "(CASE json_type(at.extra_data, :json_path) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(json_extract(at.extra_data, :json_path) AS TEXT) END) = :json_value",
+            new JsonFilter('at.extra_data', 'department', 'IT')->getSQLWithConnection($this->stubConnection(new SQLitePlatform(), '3.45.1'))['sql'],
+        );
     }
 
     public function testAnArrayNeedsIn(): void
@@ -142,6 +190,8 @@ final class JsonFilterTest extends TestCase
         yield '= wildcard taken literally' => [new JsonFilter('extra_data', 'department', 'I%'), ['percent']];
 
         yield '= number matches the number and the string' => [new JsonFilter('extra_data', 'level', 3), ['it', 'sales']];
+
+        yield '!= number' => [new JsonFilter('extra_data', 'level', 3, '!='), ['thirty']];
 
         yield '= numeric string matches the number and the string' => [new JsonFilter('extra_data', 'level', '3'), ['it', 'sales']];
 
@@ -194,7 +244,7 @@ final class JsonFilterTest extends TestCase
 
         yield 'NOT IN' => [new JsonFilter('extra_data', 'department', ['IT'], 'NOT IN'), ['percent', 'sales']];
 
-        yield 'IS NULL: JSON null, missing key, null column' => [new JsonFilter('extra_data', 'note', operator: 'IS NULL'), ['it', 'none', 'percent']];
+        yield 'IS NULL: JSON null, missing key, null column' => [new JsonFilter('extra_data', 'note', operator: 'IS NULL'), ['it', 'none', 'percent', 'thirty']];
 
         yield 'IS NOT NULL' => [new JsonFilter('extra_data', 'note', operator: 'IS NOT NULL'), ['sales']];
 
@@ -301,7 +351,13 @@ final class JsonFilterTest extends TestCase
 
         yield '= wildcard taken literally' => [new JsonFilter('extra_data', 'department', 'I%'), ['percent']];
 
-        yield '= number, typed' => [new JsonFilter('extra_data', 'level', 3), ['it']];
+        yield '= number, typed, not a longer number' => [new JsonFilter('extra_data', 'level', 3), ['it']];
+
+        yield '!= number, typed, not a longer number' => [new JsonFilter('extra_data', 'level', 3, '!='), ['sales', 'thirty']];
+
+        yield 'IN with a number' => [new JsonFilter('extra_data', 'level', [30, 'x'], 'IN'), ['thirty']];
+
+        yield '= wildcards and brackets taken literally' => [new JsonFilter('extra_data', 'department', 'I[%]'), []];
 
         yield '= true' => [new JsonFilter('extra_data', 'admin', true), ['it']];
 
@@ -337,11 +393,27 @@ final class JsonFilterTest extends TestCase
 
         yield 'NOT IN' => [new JsonFilter('extra_data', 'department', ['IT', 'I%'], 'NOT IN'), ['sales']];
 
-        yield 'IS NULL' => [new JsonFilter('extra_data', 'note', operator: 'IS NULL'), ['it', 'none', 'percent']];
+        yield 'IS NULL' => [new JsonFilter('extra_data', 'note', operator: 'IS NULL'), ['it', 'none', 'percent', 'thirty']];
 
         yield 'IS NOT NULL' => [new JsonFilter('extra_data', 'note', operator: 'IS NOT NULL'), ['sales']];
 
         yield 'IS NOT NULL of a nested key, by its last key' => [new JsonFilter('extra_data', 'user.role', operator: 'IS NOT NULL'), ['it', 'sales']];
+    }
+
+    public function testTheFallbackEscapesTheBracketsOfSqlServer(): void
+    {
+        $data = @new JsonFilter('extra_data', 'code', 'a[1]', '!=')->getSQLWithConnection($this->stubConnection(new SQLServerPlatform(), '16.0'));
+        $this->assertSame('%"code":"a![1]"%', $data['params']['json_like_0']);
+
+        $data = @new JsonFilter('extra_data', 'code', 'a[%', 'LIKE')->getSQLWithConnection($this->stubConnection(new SQLServerPlatform(), '16.0'));
+        $this->assertSame('%"code":"a![%"%', $data['params']['json_like']);
+
+        // only there: other databases (Oracle) refuse the escape character before a character that is not special
+        $data = @new JsonFilter('extra_data', 'code', 'a[1]', '!=')->getSQLWithConnection($this->stubConnection(new OraclePlatform(), '19.0'));
+        $this->assertSame('%"code":"a[1]"%', $data['params']['json_like_0']);
+
+        $data = @new JsonFilter('extra_data', 'code', 'a[%', 'LIKE')->getSQLWithConnection($this->stubConnection(new OraclePlatform(), '19.0'));
+        $this->assertSame('%"code":"a[%"%', $data['params']['json_like']);
     }
 
     public function testStrictModeRefusesTheFallback(): void

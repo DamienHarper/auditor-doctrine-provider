@@ -171,8 +171,8 @@ $query->addFilter(new JsonFilter('extra_data', 'route', operator: 'IS NOT NULL')
 
 | Parameter  | Description                                                                                       |
 |------------|---------------------------------------------------------------------------------------------------|
-| `column`   | JSON column of the audit table (a plain column name)                                              |
-| `path`     | Key of the value, nested keys separated by dots (`user.role`), without double quotes nor backslashes |
+| `column`   | JSON column of the audit table, optionally qualified by the alias of its table (`at.extra_data`) |
+| `path`     | Key of the value, nested keys separated by dots (`user.role`), without double quotes, backslashes nor brackets |
 | `value`    | Scalar (or `Stringable`) to compare with; a non-empty array for `IN` and `NOT IN`; ignored by `IS NULL` and `IS NOT NULL` |
 | `operator` | `=` (default), `!=`, `<>`, `LIKE`, `NOT LIKE`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL`          |
 | `strict`   | `true` to throw when the database has no JSON support, instead of falling back to `LIKE` patterns |
@@ -183,16 +183,22 @@ is bound as a parameter. The value at the path is read as text with the JSON fun
 as JSON writes it: a number as its JSON text, a boolean as `true` or `false`. So `3` and `'3'` both match the number `3`
 and the string `"3"`. A missing key, a JSON `null` and a `NULL` column only match `IS NULL`: they never match `!=`,
 `NOT IN` nor `NOT LIKE`. `LIKE` follows the database (case-insensitive on SQLite for ASCII letters). Only
-scalar values can be compared: a key holding an object or an array is read as its JSON text. The keys of the path
-address the members of objects: a key made of digits (`tags.0`) reads an element of an array on PostgreSQL only
-(counted from the end when negative).
+scalar values can be compared: a key holding an object or an array is read as its JSON text. Floats are compared as
+text too: one that JSON writes with an exponent (`1.0e+20`) may not match. The keys of the path address the members of
+objects: a key made of digits (`tags.0`) reads an element of an array on PostgreSQL only (counted from the end when
+negative); the `items[0]` syntax is refused.
+
+> [!WARNING]
+> A `null` value (or a `null` item of `IN` and `NOT IN`) and an empty list are deprecated since 2.1 and will throw an
+> exception in 3.0. Until then they match as in SQL: nothing, a `null` item of `IN` is ignored, and a `null` item of
+> `NOT IN` leaves no match. Use `IS NULL` or `IS NOT NULL` to look for null values.
 
 > [!NOTE]
 > Native JSON support is needed: MySQL 5.7, MariaDB 10.2.3, PostgreSQL 9.4 or SQLite 3.38. Otherwise the filter
 > triggers a warning (`E_USER_WARNING`) and falls back to `LIKE` patterns on the raw JSON text: they look for the last
 > key of the path anywhere in the document (a `null` under the same key elsewhere leaves the row out of `!=`, `NOT IN`
-> and `NOT LIKE`), compare typed values (`3` no longer matches `"3"`), and `LIKE` only matches string values. Pass
-> `strict: true` to throw an `InvalidArgumentException` instead. See
+> and `NOT LIKE`), compare typed values (`3` matches the number `3` only, not `"3"`), and `LIKE` only matches string
+> values. Pass `strict: true` to throw an `InvalidArgumentException` instead. See
 > [Extra Data](../extra-data.md#filtering-by-extra-data) for the platforms and indexing.
 
 > [!TIP]

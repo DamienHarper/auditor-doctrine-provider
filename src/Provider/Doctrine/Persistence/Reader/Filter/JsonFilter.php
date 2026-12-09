@@ -12,6 +12,7 @@ use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Doctrine\DBAL\Platforms\SQLServerPlatform;
 
 /**
  * Restricts a query to the audit entries whose JSON column holds a given scalar value at a path.
@@ -42,7 +43,8 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
 
     private const array LIST_OPERATORS = ['IN', 'NOT IN'];
 
-    private const string COLUMN_PATTERN = '/^[A-Za-z_]\w*$/';
+    // a column name, optionally qualified by the alias of its table
+    private const string COLUMN_PATTERN = '/^(?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*$/';
 
     private const string MYSQL = 'mysql';
 
@@ -62,10 +64,22 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
     private array $keys;
 
     /**
-     * @param string $column   JSON column name (e.g. 'extra_data')
+     * Values compared with: the value, or the items of the list of IN and NOT IN without their nulls.
+     *
+     * @var list<mixed>
+     */
+    private array $values;
+
+    /**
+     * Whether the filter matches no entry: a null value, or a list that leaves nothing to compare (deprecated).
+     */
+    private bool $matchesNothing;
+
+    /**
+     * @param string $column   JSON column name (e.g. 'extra_data'), optionally qualified by the alias of its table
      * @param string $path     key of the value, nested keys separated by dots (e.g. 'department' or 'user.role')
      * @param mixed  $value    scalar to compare with, a list of scalars for IN and NOT IN, ignored by IS NULL and IS
-     *                         NOT NULL
+     *                         NOT NULL; a null value or item (deprecated) matches nothing
      * @param string $operator comparison operator
      * @param bool   $strict   throw when the database has no JSON support, instead of falling back to LIKE patterns
      *
@@ -84,8 +98,8 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
 
         $keys = explode('.', $this->path);
         foreach ($keys as $key) {
-            if ('' === $key || str_contains($key, '"') || str_contains($key, '\\')) {
-                throw new InvalidArgumentException(\sprintf('Invalid JSON path "%s": keys separated by dots, without double quotes nor backslashes.', $this->path));
+            if ('' === $key || 1 === preg_match('/["\\\\\[\]]/', $key)) {
+                throw new InvalidArgumentException(\sprintf('Invalid JSON path "%s": keys separated by dots, without double quotes, backslashes nor brackets (a key of digits reads an element of an array on PostgreSQL).', $this->path));
             }
         }
 
@@ -102,17 +116,30 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
         }
 
         if (\in_array($this->operator, self::NULL_OPERATORS, true)) {
+            $this->values = [];
+            $this->matchesNothing = false;
+
             return;
         }
 
         if (\in_array($this->operator, self::LIST_OPERATORS, true)) {
-            if (!\is_array($this->value) || [] === $this->value) {
-                throw new InvalidArgumentException(\sprintf('Operator "%s" requires a non-empty array value.', $operator));
+            if (!\is_array($this->value)) {
+                throw new InvalidArgumentException(\sprintf('Operator "%s" requires an array value.', $operator));
             }
 
-            foreach ($this->value as $item) {
+            $this->values = array_values(array_filter($this->value, static fn (mixed $item): bool => null !== $item));
+            foreach ($this->values as $item) {
                 $this->text($item, $operator);
             }
+
+            // as in SQL: a null item matches nothing, and leaves NOT IN without any match
+            if (\count($this->values) !== \count($this->value)) {
+                @trigger_error(\sprintf('Since damienharper/auditor-doctrine-provider 2.1: null items in the list of the "%s" operator of JsonFilter are deprecated and will throw an exception in 3.0; they match nothing. Use IS NULL to look for null values.', $this->operator), E_USER_DEPRECATED);
+            } elseif ([] === $this->value) {
+                @trigger_error(\sprintf('Since damienharper/auditor-doctrine-provider 2.1: an empty list with the "%s" operator of JsonFilter is deprecated and will throw an exception in 3.0; it matches nothing.', $this->operator), E_USER_DEPRECATED);
+            }
+
+            $this->matchesNothing = [] === $this->values || ('NOT IN' === $this->operator && \count($this->values) !== \count($this->value));
 
             return;
         }
@@ -124,7 +151,15 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
             ));
         }
 
-        $this->text($this->value, $operator);
+        // as in SQL: a comparison with null matches nothing
+        $this->matchesNothing = null === $this->value;
+        if ($this->matchesNothing) {
+            @trigger_error(\sprintf('Since damienharper/auditor-doctrine-provider 2.1: a null value with the "%s" operator of JsonFilter is deprecated and will throw an exception in 3.0; it matches nothing. Use IS NULL or IS NOT NULL instead.', $this->operator), E_USER_DEPRECATED);
+        } else {
+            $this->text($this->value, $operator);
+        }
+
+        $this->values = $this->matchesNothing ? [] : [$this->value];
     }
 
     public function getName(): string
@@ -148,6 +183,10 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
      */
     public function getSQLWithConnection(Connection $connection): array
     {
+        if ($this->matchesNothing) {
+            return ['sql' => '1 = 0', 'params' => []];
+        }
+
         $platform = $this->platform($connection);
         if (null === $platform || !JsonPlatformHelper::isJsonSearchSupported($connection)) {
             return $this->unsupported($connection);
@@ -225,11 +264,9 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
      */
     private function comparedValue(): array|string
     {
-        if (\is_array($this->value)) {
-            return array_values(array_map(fn (mixed $item): string => $this->text($item, $this->operator), $this->value));
-        }
+        $texts = array_map(fn (mixed $item): string => $this->text($item, $this->operator), $this->values);
 
-        return $this->text($this->value, $this->operator);
+        return \in_array($this->operator, self::LIST_OPERATORS, true) ? $texts : $texts[0];
     }
 
     /**
@@ -255,7 +292,7 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
 
         trigger_error($message.' Falling back to LIKE pattern matching which may produce inaccurate results.', E_USER_WARNING);
 
-        return $this->fallbackSql();
+        return $this->fallbackSql($connection->getDatabasePlatform() instanceof SQLServerPlatform);
     }
 
     /**
@@ -266,11 +303,11 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
      *
      * @return array{sql: string, params: array<string, string>}
      */
-    private function fallbackSql(): array
+    private function fallbackSql(bool $sqlServer): array
     {
         // the key and the values as the provider writes them: json_encode() escapes the slashes and the non-ASCII
         // characters
-        $key = $this->escapeLike(json_encode($this->keys[\count($this->keys) - 1], JSON_THROW_ON_ERROR)).':';
+        $key = $this->escapeLike(json_encode($this->keys[\count($this->keys) - 1], JSON_THROW_ON_ERROR), $sqlServer).':';
         $like = \sprintf("%s LIKE :%%s ESCAPE '!'", $this->column);
         $notLike = \sprintf("%s NOT LIKE :%%s ESCAPE '!'", $this->column);
 
@@ -288,7 +325,8 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
 
         if (\in_array($this->operator, ['LIKE', 'NOT LIKE'], true)) {
             // the pattern of the caller as a string value of the key, its % and _ kept as wildcards
-            $pattern = str_replace('!', '!!', mb_substr(json_encode($this->text($this->value, $this->operator), JSON_THROW_ON_ERROR), 1, -1));
+            $pattern = mb_substr(json_encode($this->text($this->value, $this->operator), JSON_THROW_ON_ERROR), 1, -1);
+            $pattern = $sqlServer ? str_replace(['!', '['], ['!!', '!['], $pattern) : str_replace('!', '!!', $pattern);
             $params = ['json_like' => '%'.$key.'"'.$pattern.'"%'];
 
             return 'LIKE' === $this->operator
@@ -299,9 +337,15 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
         $positive = \in_array($this->operator, ['=', 'IN'], true);
         $sqls = [];
         $params = [];
-        foreach (\is_array($this->value) ? array_values($this->value) : [$this->value] as $i => $item) {
-            $params['json_like_'.$i] = '%'.$key.$this->escapeLike(json_encode($this->scalar($item), JSON_THROW_ON_ERROR)).'%';
-            $sqls[] = \sprintf($positive ? $like : $notLike, 'json_like_'.$i);
+        foreach ($this->values as $i => $item) {
+            $item = $this->scalar($item);
+            $value = $key.$this->escapeLike(json_encode($item, JSON_THROW_ON_ERROR), $sqlServer);
+            // a string ends with its quote; a number or a boolean ends with the member: 3 must not match 30
+            foreach (\is_string($item) ? [''] : [',', '}'] as $j => $end) {
+                $name = 'json_like_'.$i.(\is_string($item) ? '' : '_'.$j);
+                $params[$name] = '%'.$value.$end.'%';
+                $sqls[] = \sprintf($positive ? $like : $notLike, $name);
+            }
         }
 
         return $positive
@@ -346,8 +390,14 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
         return $value;
     }
 
-    private function escapeLike(string $text): string
+    /**
+     * @param bool $sqlServer escape [ too, which starts a class of characters on SQL Server (other databases, Oracle
+     *                        among them, refuse the escape character before a character that is not special)
+     */
+    private function escapeLike(string $text, bool $sqlServer): string
     {
-        return str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $text);
+        return $sqlServer
+            ? str_replace(['!', '%', '_', '['], ['!!', '!%', '!_', '!['], $text)
+            : str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $text);
     }
 }
