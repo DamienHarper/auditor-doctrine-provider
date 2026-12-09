@@ -313,6 +313,7 @@ final class RootQueryTest extends TestCase
         $this->assertSame('Hello world', $changes['title']->getValue('title'));
         $this->assertSame([], $this->reader()->getLastChanges(Post::class, $this->id($this->post), []));
         $this->assertSame(['title' => null], $this->reader()->getLastChanges(Post::class, 999, ['title']));
+        $this->assertSame(['body' => null], $this->reader()->getLastChanges(Post::class, $this->id($this->post), ['body'], ['blame_id' => 'nobody']), 'The options apply to the creation too.');
     }
 
     public function testFieldHistory(): void

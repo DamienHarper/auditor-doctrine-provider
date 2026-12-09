@@ -277,7 +277,7 @@ final readonly class Reader implements ReaderInterface
         }
 
         // fields never changed: their value comes from the creation of the entity, or its snapshot
-        $created = $this->buildQuery($entity, ['object_id' => (string) $id, 'type' => TransactionType::Insert->value, 'page' => 1, 'page_size' => 1], true);
+        $created = $this->buildQuery($entity, ['object_id' => (string) $id, 'type' => TransactionType::Insert->value, 'page' => 1, 'page_size' => 1] + $options, true);
         foreach ($created->iterate() as $row) {
             foreach ($extractor->extract($this->entry($row, $created, $entity)) as $change) {
                 if (\in_array($change->kind, [ChangeKind::Created, ChangeKind::Snapshot], true)) {
