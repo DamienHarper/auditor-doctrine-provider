@@ -443,6 +443,11 @@ $configuration = new Configuration([
   they are: drop them yourself if you no longer need them.
 - `enableAuditFor()` throws a `LogicException` for these entities, instead of a failing flush later on. Entities
   enabled by their configuration and disabled at runtime with `disableAuditFor()` keep their audit table.
+- `enableAuditFor()` and `disableAuditFor()` called before the provider has loaded the attributes (before it is
+  built, or before an auditing service is registered) are applied once they are loaded, also to the entities that
+  only `#[Auditable]` declares; the configuration, attributes included, still decides which entities have an audit
+  table. Enabling that way an entity that `#[Auditable(enabled: false)]` disables is left out, with a warning in the
+  logger of the provider.
 - The `Reader` refuses to query these entities and ignores them when reading a transaction.
 - Entities configured without an `enabled` key are enabled, so they are never skipped.
 

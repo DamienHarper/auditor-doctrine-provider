@@ -60,6 +60,14 @@ final class Configuration implements ConfigurationInterface
      */
     private ?array $skippedEntities = null;
 
+    /**
+     * Entities enabled (true) or disabled (false) at runtime before the provider has loaded the attributes: applied
+     * once they are loaded, after the snapshot of the skipped entities.
+     *
+     * @var array<string, bool>
+     */
+    private array $pendingEnabled = [];
+
     private bool $initialized = false;
 
     /**
@@ -155,6 +163,7 @@ final class Configuration implements ConfigurationInterface
         $this->entities = $entities;
         $this->initialized = false;
         $this->skippedEntities = null;
+        $this->pendingEnabled = [];
 
         return $this;
     }
@@ -503,7 +512,10 @@ final class Configuration implements ConfigurationInterface
 
                 // do not load attributes if they're already loaded
                 if (!isset($this->attributeLoaded[$auditingService->getName()]) || !$this->attributeLoaded[$auditingService->getName()]) {
+                    // setEntities() starts over: keep the runtime changes not applied yet
+                    $pendingEnabled = $this->pendingEnabled;
                     $this->provider->loadAttributes($entityManager, $this->entities ?? []);
+                    $this->pendingEnabled = $pendingEnabled;
                     $this->attributeLoaded[$auditingService->getName()] = true;
                 }
 
@@ -552,10 +564,24 @@ final class Configuration implements ConfigurationInterface
                 }
             }
 
-            $this->initialized = true;
+            // without auditing service, the attributes are not loaded yet: the runtime changes wait for them
+            if ([] !== $auditingServices) {
+                $this->initialized = true;
+                $this->applyPendingChanges();
+
+                return $this->entities ?? [];
+            }
         }
 
-        return $this->entities ?? [];
+        // the attributes are not loaded yet: the runtime changes are shown on the configured entities
+        $entities = $this->entities ?? [];
+        foreach ($this->pendingEnabled as $entity => $enabled) {
+            if (\is_array($entities[$entity] ?? null)) {
+                $entities[$entity]['enabled'] = $enabled;
+            }
+        }
+
+        return $entities;
     }
 
     /**
@@ -571,7 +597,10 @@ final class Configuration implements ConfigurationInterface
             throw new \LogicException(\sprintf('Auditing cannot be enabled for "%s": it is disabled by its configuration and has no audit table since the "skip_disabled_entities" option is on.', $entity));
         }
 
-        if (isset($this->getEntities()[$entity])) {
+        if (!$this->initialized) {
+            // the attributes may declare the entity, or disable it: the change is applied once they are loaded
+            $this->pendingEnabled[$entity] = true;
+        } elseif (isset($this->getEntities()[$entity])) {
             $this->entities[$entity]['enabled'] = true;
         }
 
@@ -587,12 +616,15 @@ final class Configuration implements ConfigurationInterface
      */
     public function disableAuditFor(string $entity): self
     {
-        if ($this->skipDisabledEntities) {
-            // snapshot the configured state before changing it
-            $this->getSkippedEntities();
-        }
+        if (!$this->initialized) {
+            // the attributes may declare the entity: the change is applied once they are loaded
+            $this->pendingEnabled[$entity] = false;
+        } elseif (isset($this->getEntities()[$entity])) {
+            if ($this->skipDisabledEntities) {
+                // snapshot the configured state before changing it
+                $this->getSkippedEntities();
+            }
 
-        if (isset($this->getEntities()[$entity])) {
             $this->entities[$entity]['enabled'] = false;
         }
 
@@ -630,23 +662,55 @@ final class Configuration implements ConfigurationInterface
      */
     private function getSkippedEntities(): array
     {
-        if (null !== $this->skippedEntities) {
-            return $this->skippedEntities;
-        }
+        // loads the attributes when it can: the snapshot is then taken, before the runtime changes are applied (a
+        // snapshot taken before is dropped when the attributes are loaded, by setEntities())
+        $this->getEntities();
 
+        return $this->skippedEntities ??= $this->computeSkippedEntities();
+    }
+
+    /**
+     * Entities disabled by the configuration: the runtime changes made before the attributes are loaded are not
+     * applied to $this->entities yet.
+     *
+     * @return array<string, true>
+     */
+    private function computeSkippedEntities(): array
+    {
         $skipped = [];
-        foreach ($this->getEntities() as $entity => $options) {
+        foreach ($this->entities ?? [] as $entity => $options) {
             if (\is_array($options) && \array_key_exists('enabled', $options) && false === $options['enabled']) {
                 $skipped[(string) $entity] = true;
             }
         }
 
-        // only keep the snapshot once attributes are loaded, so that it reflects the whole configuration
-        if ($this->initialized) {
-            $this->skippedEntities = $skipped;
-        }
-
         return $skipped;
+    }
+
+    /**
+     * Applies the runtime changes made before the attributes were loaded, once the snapshot of the skipped entities
+     * is taken on the whole configuration.
+     */
+    private function applyPendingChanges(): void
+    {
+        $this->skippedEntities ??= $this->computeSkippedEntities();
+
+        $pending = $this->pendingEnabled;
+        $this->pendingEnabled = [];
+        foreach ($pending as $entity => $enabled) {
+            if (!isset($this->entities[$entity])) {
+                continue;
+            }
+
+            if ($enabled && $this->skipDisabledEntities && isset($this->skippedEntities[$entity])) {
+                // known only now that the attributes are loaded: enableAuditFor() would have thrown
+                $this->provider?->getLogger()->warning('Auditing cannot be enabled for "{entity}": it is disabled by its configuration and has no audit table since the "skip_disabled_entities" option is on.', ['entity' => $entity]);
+
+                continue;
+            }
+
+            $this->entities[$entity]['enabled'] = $enabled;
+        }
     }
 
     private function configureOptions(OptionsResolver $resolver): void
