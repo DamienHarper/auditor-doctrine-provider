@@ -112,8 +112,12 @@ final readonly class Reader implements ReaderInterface
         ];
 
         if (null !== $criteria->rootClass && null !== $criteria->rootId) {
+            $rootClass = $this->rootEntityName($criteria->rootClass);
             foreach ($entities as $entity) {
-                $this->checkSchemaV2($entity, $this->buildQuery($entity, ['page' => null, 'page_size' => null], false));
+                // the tables the history reads: the root's own (without root paths) and those of the entities with roots
+                if (([] === $criteria->rootPaths && $this->rootEntityName($entity) === $rootClass) || $configuration->hasRoots($entity)) {
+                    $this->checkSchemaV2($entity, $this->buildQuery($entity, ['page' => null, 'page_size' => null], false));
+                }
             }
 
             $query = $this->createRootQuery($criteria->rootClass, $criteria->rootId, [

@@ -276,6 +276,25 @@ final class RootQueryTest extends TestCase
         $reader->find(new EntryCriteria(entities: [Comment::class], rootClass: Author::class, rootId: $id));
     }
 
+    public function testFindChecksTheSchemaOfTheTablesOfARootHistory(): void
+    {
+        $reader = $this->reader();
+        $id = (string) $this->id($this->alice);
+        // the comments have roots: their table is read by the history of an author
+        $query = $reader->createQuery(Comment::class);
+        $query->getConnection()->executeStatement(\sprintf('ALTER TABLE %s RENAME COLUMN transaction_id TO transaction_hash', $query->getTable()));
+
+        try {
+            $reader->find(new EntryCriteria(rootClass: Author::class, rootId: $id));
+            $this->fail('A table the history reads is checked.');
+        } catch (InvalidArgumentException $exception) {
+            $this->assertStringContainsString('audit:schema:migrate', $exception->getMessage());
+        }
+
+        // the tags have no roots and are not the root: their table is not read
+        $this->assertNotSame([], $reader->find(new EntryCriteria(entities: [Author::class, Post::class, Tag::class], rootClass: Author::class, rootId: $id), 100)->entries);
+    }
+
     public function testOnlyTheRolesOfTheRootAreChecked(): void
     {
         $this->provider->getAuditor()->getConfiguration()->setRoleChecker(static fn (string $entity): bool => Author::class === $entity);
