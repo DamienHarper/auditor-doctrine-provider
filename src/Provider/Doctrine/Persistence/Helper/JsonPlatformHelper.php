@@ -90,9 +90,14 @@ abstract class JsonPlatformHelper
      * @param string $path   The JSON path without $ prefix (e.g., 'department' or 'user.name')
      *
      * @return string SQL expression that extracts the value as text
+     *
+     * @deprecated since 2.1, removed in 3.0: the path is written into the SQL as is, never pass it an untrusted path.
+     *             JsonFilter binds the path as a parameter.
      */
     public static function buildJsonExtractSql(Connection $connection, string $column, string $path): string
     {
+        @trigger_error('Since damienharper/auditor-doctrine-provider 2.1: JsonPlatformHelper::buildJsonExtractSql() is deprecated and will be removed in 3.0, it writes the path into the SQL as is; JsonFilter binds it as a parameter.', E_USER_DEPRECATED);
+
         $platform = $connection->getDatabasePlatform();
         $jsonPath = '$.'.$path;
 
@@ -137,9 +142,14 @@ abstract class JsonPlatformHelper
      * @param mixed  $value The value to search for
      *
      * @return string LIKE pattern
+     *
+     * @deprecated since 2.1, removed in 3.0: the path and the value are not escaped. JsonFilter builds its own
+     *             patterns.
      */
     public static function buildFallbackLikePattern(string $path, mixed $value): string
     {
+        @trigger_error('Since damienharper/auditor-doctrine-provider 2.1: JsonPlatformHelper::buildFallbackLikePattern() is deprecated and will be removed in 3.0, it escapes neither the path nor the value; JsonFilter builds its own patterns.', E_USER_DEPRECATED);
+
         // Build pattern like: %"department":"value"% or %"department":value%
         if (\is_string($value)) {
             return \sprintf('%%"%s":"%s"%%', $path, $value);

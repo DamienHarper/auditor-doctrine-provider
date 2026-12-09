@@ -189,7 +189,7 @@ $query->addFilter(new JsonFilter('extra_data', 'department', 'IT%', 'LIKE'));
 // Filter by multiple values (IN)
 $query->addFilter(new JsonFilter('extra_data', 'status', ['active', 'pending'], 'IN'));
 
-// Filter where value is NULL
+// Key missing, set to null, or no extra data at all
 $query->addFilter(new JsonFilter('extra_data', 'deleted_by', null, 'IS NULL'));
 
 // Nested JSON path
@@ -203,13 +203,16 @@ $entries = $query->execute();
 | Operator | Description | Example |
 |----------|-------------|---------|
 | `=` | Exact match (default) | `new JsonFilter('extra_data', 'dept', 'IT')` |
-| `!=` or `<>` | Not equal | `new JsonFilter('extra_data', 'dept', 'IT', '!=')` |
+| `!=` or `<>` | Not equal, key present and not null | `new JsonFilter('extra_data', 'dept', 'IT', '!=')` |
 | `LIKE` | Pattern matching | `new JsonFilter('extra_data', 'dept', 'IT%', 'LIKE')` |
 | `NOT LIKE` | Negative pattern | `new JsonFilter('extra_data', 'dept', '%temp%', 'NOT LIKE')` |
 | `IN` | Multiple values | `new JsonFilter('extra_data', 'dept', ['IT', 'HR'], 'IN')` |
-| `NOT IN` | Exclude values | `new JsonFilter('extra_data', 'dept', ['IT'], 'NOT IN')` |
-| `IS NULL` | Value is null | `new JsonFilter('extra_data', 'dept', null, 'IS NULL')` |
-| `IS NOT NULL` | Value exists | `new JsonFilter('extra_data', 'dept', null, 'IS NOT NULL')` |
+| `NOT IN` | Exclude values, key present and not null | `new JsonFilter('extra_data', 'dept', ['IT'], 'NOT IN')` |
+| `IS NULL` | Key missing, JSON `null` or no extra data | `new JsonFilter('extra_data', 'dept', null, 'IS NULL')` |
+| `IS NOT NULL` | Key holds a value other than `null` | `new JsonFilter('extra_data', 'dept', null, 'IS NOT NULL')` |
+
+Values are compared as JSON writes them: `3` and `'3'` both match the number `3` and the string `"3"`, `true` matches
+the boolean `true`. See the [Filters Reference](querying/filters.md#-jsonfilter) for the details.
 
 ### Supported Databases
 
@@ -217,12 +220,14 @@ $entries = $query->execute();
 |------------|-----------------|-------------------|
 | MySQL      | 5.7.0           | `JSON_UNQUOTE(JSON_EXTRACT())` |
 | MariaDB    | 10.2.3          | `JSON_UNQUOTE(JSON_EXTRACT())` |
-| PostgreSQL | 9.4.0           | `->>` operator |
+| PostgreSQL | 9.4.0           | `#>>` operator |
 | SQLite     | 3.38.0          | `json_extract()` |
 
 ### Strict Mode
 
-By default, if the database doesn't support JSON functions, the filter falls back to `LIKE` pattern matching with a warning. To enforce JSON support and throw an exception instead:
+By default, if the database doesn't support JSON functions, the filter falls back to `LIKE` pattern matching on the
+raw JSON text with a warning: the patterns look for the last key of the path anywhere in the document and compare
+typed values (`3` no longer matches `"3"`). To enforce JSON support and throw an exception instead:
 
 ```php
 $filter = new JsonFilter('extra_data', 'department', 'IT', '=', strict: true);
