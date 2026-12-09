@@ -93,6 +93,40 @@ final class SkipDisabledEntitiesTest extends TestCase
         $this->assertTrue($this->provider->isAudited(Author::class), 'It can be enabled again.');
     }
 
+    public function testAnEntityDisabledBeforeTheProviderIsSetKeepsItsAuditTable(): void
+    {
+        $configuration = $this->createProviderConfiguration([
+            'skip_disabled_entities' => true,
+            'entities' => [Author::class => [], Post::class => ['enabled' => false]],
+        ]);
+
+        // nothing has read the configuration yet: the configured state must still be the one that decides
+        $configuration->disableAuditFor(Author::class);
+        $configuration->disableAuditFor(Author::class); // twice: the state before the first change is kept
+        $configuration->disableAuditFor(Post::class);
+        $provider = $this->createDoctrineProvider($configuration);
+
+        $this->assertFalse($provider->isAudited(Author::class));
+        $this->assertTrue($provider->hasAuditTable(Author::class), 'An entity disabled at runtime keeps its audit table.');
+        $this->assertFalse($provider->hasAuditTable(Post::class), 'An entity disabled by its configuration has none.');
+
+        $configuration->enableAuditFor(Author::class);
+        $this->assertTrue($provider->isAudited(Author::class));
+    }
+
+    public function testNewEntitiesStartFromTheirOwnConfiguration(): void
+    {
+        $configuration = $this->createProviderConfiguration(['skip_disabled_entities' => true, 'entities' => [Author::class => []]]);
+        $configuration->disableAuditFor(Author::class);
+
+        // entities set again: their configuration decides, not the runtime changes made to the former ones
+        $configuration->setEntities([Author::class => ['enabled' => false], Post::class => []]);
+        $provider = $this->createDoctrineProvider($configuration);
+
+        $this->assertFalse($provider->hasAuditTable(Author::class));
+        $this->assertTrue($provider->hasAuditTable(Post::class));
+    }
+
     public function testReaderRefusesSkippedEntities(): void
     {
         $this->expectException(InvalidArgumentException::class);

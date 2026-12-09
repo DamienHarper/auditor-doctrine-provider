@@ -60,6 +60,14 @@ final class Configuration implements ConfigurationInterface
      */
     private ?array $skippedEntities = null;
 
+    /**
+     * "enabled" flag of the entities enabled or disabled at runtime before the snapshot of the skipped entities is
+     * taken (before the provider loads the attributes): their configured state.
+     *
+     * @var array<string, bool>
+     */
+    private array $configuredEnabled = [];
+
     private bool $initialized = false;
 
     /**
@@ -155,6 +163,7 @@ final class Configuration implements ConfigurationInterface
         $this->entities = $entities;
         $this->initialized = false;
         $this->skippedEntities = null;
+        $this->configuredEnabled = [];
 
         return $this;
     }
@@ -503,7 +512,10 @@ final class Configuration implements ConfigurationInterface
 
                 // do not load attributes if they're already loaded
                 if (!isset($this->attributeLoaded[$auditingService->getName()]) || !$this->attributeLoaded[$auditingService->getName()]) {
+                    // setEntities() starts over: keep the configured state of the entities changed at runtime
+                    $configuredEnabled = $this->configuredEnabled;
                     $this->provider->loadAttributes($entityManager, $this->entities ?? []);
+                    $this->configuredEnabled = $configuredEnabled;
                     $this->attributeLoaded[$auditingService->getName()] = true;
                 }
 
@@ -572,6 +584,7 @@ final class Configuration implements ConfigurationInterface
         }
 
         if (isset($this->getEntities()[$entity])) {
+            $this->keepConfiguredState($entity);
             $this->entities[$entity]['enabled'] = true;
         }
 
@@ -593,6 +606,7 @@ final class Configuration implements ConfigurationInterface
         }
 
         if (isset($this->getEntities()[$entity])) {
+            $this->keepConfiguredState($entity);
             $this->entities[$entity]['enabled'] = false;
         }
 
@@ -636,7 +650,9 @@ final class Configuration implements ConfigurationInterface
 
         $skipped = [];
         foreach ($this->getEntities() as $entity => $options) {
-            if (\is_array($options) && \array_key_exists('enabled', $options) && false === $options['enabled']) {
+            // an entity changed at runtime before the snapshot is judged by its configured state
+            $enabled = $this->configuredEnabled[(string) $entity] ?? (\is_array($options) && \array_key_exists('enabled', $options) ? $options['enabled'] : true);
+            if (false === $enabled) {
                 $skipped[(string) $entity] = true;
             }
         }
@@ -647,6 +663,20 @@ final class Configuration implements ConfigurationInterface
         }
 
         return $skipped;
+    }
+
+    /**
+     * Keeps the configured "enabled" flag of an entity changed at runtime: the snapshot of the skipped entities, taken
+     * once the attributes are loaded, may come after the change.
+     */
+    private function keepConfiguredState(string $entity): void
+    {
+        if (\array_key_exists($entity, $this->configuredEnabled)) {
+            return;
+        }
+
+        $options = $this->entities[$entity] ?? [];
+        $this->configuredEnabled[$entity] = !\is_array($options) || !\array_key_exists('enabled', $options) || false !== $options['enabled'];
     }
 
     private function configureOptions(OptionsResolver $resolver): void

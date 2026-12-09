@@ -442,7 +442,8 @@ $configuration = new Configuration([
   result does not depend on the tool that manages your schema. Existing audit tables of these entities are left as
   they are: drop them yourself if you no longer need them.
 - `enableAuditFor()` throws a `LogicException` for these entities, instead of a failing flush later on. Entities
-  enabled by their configuration and disabled at runtime with `disableAuditFor()` keep their audit table.
+  enabled by their configuration and disabled at runtime with `disableAuditFor()` keep their audit table, even when
+  the change is made before the provider is built.
 - The `Reader` refuses to query these entities and ignores them when reading a transaction.
 - Entities configured without an `enabled` key are enabled, so they are never skipped.
 
