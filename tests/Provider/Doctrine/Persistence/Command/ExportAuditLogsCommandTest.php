@@ -82,13 +82,13 @@ final class ExportAuditLogsCommandTest extends TestCase
             $handle = fopen($tmpFile, 'r');
             $this->assertIsResource($handle);
 
-            $headers = fgetcsv($handle, escape: '\\');
+            $headers = fgetcsv($handle, escape: '');
             $this->assertIsArray($headers);
             $this->assertContains('id', $headers);
             $this->assertContains('type', $headers);
             $this->assertContains('object_id', $headers);
 
-            $row = fgetcsv($handle, escape: '\\');
+            $row = fgetcsv($handle, escape: '');
             $this->assertIsArray($row, 'CSV must contain at least one data row.');
             fclose($handle);
         } finally {
@@ -96,6 +96,29 @@ final class ExportAuditLogsCommandTest extends TestCase
                 unlink($tmpFile);
             }
         }
+    }
+
+    public function testExportCsvFollowsRfc4180(): void
+    {
+        // the JSON of the diffs holds \" sequences: a backslash escape would leave their quotes undoubled
+        $tag = new Tag();
+        $tag->setTitle('say "hi" \\');
+
+        $entityManager = $this->provider->getAuditingServiceForEntity(Tag::class)->getEntityManager();
+        $entityManager->persist($tag);
+        $entityManager->flush();
+
+        $commandTester = new CommandTester($this->createCommand());
+        $commandTester->execute(['entity' => Tag::class, '--format' => 'csv', '--id' => (string) $tag->getId()]);
+
+        $output = $commandTester->getDisplay();
+        $this->assertStringContainsString('say \""hi\"" \\\\', $output);
+        $lines = array_map(static fn (string $line): array => str_getcsv($line, escape: ''), explode("\n", mb_rtrim($output, "\n")));
+        $this->assertCount(2, $lines);
+        $row = array_combine($lines[0], $lines[1]);
+        $diffs = json_decode((string) $row['diffs'], true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($diffs);
+        $this->assertSame('say "hi" \\', $diffs['title']['new']);
     }
 
     public function testExportWithEntityFilter(): void
@@ -155,6 +178,58 @@ final class ExportAuditLogsCommandTest extends TestCase
 
         $lines = array_filter(explode("\n", mb_trim($commandTester->getDisplay())));
         $this->assertEmpty($lines, 'Past date range should return no entries.');
+    }
+
+    public function testExportDatesAreConvertedToTheTimezoneOfTheAuditor(): void
+    {
+        // the entries are stored in the timezone of the auditor: a date with an offset is converted to it
+        $from = new \DateTimeImmutable('-1 hour')->setTimezone(new \DateTimeZone('Pacific/Kiritimati'))->format(DATE_ATOM);
+        $to = new \DateTimeImmutable('+1 hour')->setTimezone(new \DateTimeZone('Pacific/Pago_Pago'))->format(DATE_ATOM);
+
+        $commandTester = new CommandTester($this->createCommand());
+        $commandTester->execute(['entity' => Author::class, '--from' => $from, '--to' => $to]);
+
+        $lines = array_filter(explode("\n", mb_trim($commandTester->getDisplay())));
+        $this->assertNotEmpty($lines);
+    }
+
+    public function testExportOfEveryEntityLeavesOutTheEntitiesTheUserCannotView(): void
+    {
+        $this->provider->getAuditor()->getConfiguration()->setRoleChecker(
+            static fn (string $entity, string $scope): bool => Author::class !== $entity
+        );
+
+        $commandTester = new CommandTester($this->createCommand());
+        $exitCode = $commandTester->execute([]);
+
+        $this->assertSame(0, $exitCode);
+        $lines = array_filter(explode("\n", mb_trim($commandTester->getDisplay())));
+        $this->assertNotEmpty($lines);
+        foreach ($lines as $line) {
+            $decoded = json_decode($line, true);
+            $this->assertIsArray($decoded);
+            $this->assertNotSame(Author::class, $decoded['diffs']['source']['class'] ?? null);
+        }
+    }
+
+    public function testExportOfAnEntityTheUserCannotViewWritesNothing(): void
+    {
+        $this->provider->getAuditor()->getConfiguration()->setRoleChecker(
+            static fn (string $entity, string $scope): bool => Author::class !== $entity
+        );
+
+        $tmpFile = tempnam(sys_get_temp_dir(), 'audit_export_');
+
+        try {
+            $commandTester = new CommandTester($this->createCommand());
+            $exitCode = $commandTester->execute(['entity' => Author::class, '--format' => 'json', '--output' => $tmpFile]);
+
+            $this->assertSame(1, $exitCode);
+            $this->assertStringContainsString('You are not allowed', $commandTester->getDisplay());
+            $this->assertSame('', file_get_contents($tmpFile));
+        } finally {
+            unlink($tmpFile);
+        }
     }
 
     public function testExportAnonymize(): void

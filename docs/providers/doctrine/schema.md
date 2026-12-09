@@ -240,6 +240,13 @@ php bin/console audit:export --blame-id=7
 
 Each line or row is an `Entry::toArray()`: the same columns for legacy and schema v2 entries.
 
+- The entries are read through the reader: the `view` roles and the `read_scope` option apply. Without an entity
+  argument, the entities the current user may not view are left out; an entity named that they may not view fails the
+  command before anything is written.
+- `--from` and `--to` are read in the timezone of the auditor, in which the entries are stored; a date with an offset
+  (`2026-01-01T00:00:00+02:00`) is converted to it.
+- CSV follows RFC 4180: quotes are doubled, without an escape character (`fgetcsv($handle, escape: '')` reads it back).
+
 #### `audit:roots:rebuild`
 
 Indexes the existing audit entries under their audit roots (`#[AuditRoot]`, `roots` entity option), in the
