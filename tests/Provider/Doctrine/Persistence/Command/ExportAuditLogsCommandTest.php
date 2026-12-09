@@ -242,6 +242,10 @@ final class ExportAuditLogsCommandTest extends TestCase
 
         $lines = array_filter(explode("\n", mb_trim($commandTester->getDisplay())));
         $this->assertCount(new Reader($this->provider)->createQuery(Author::class, ['page_size' => null])->count(), $lines);
+
+        // with a time, the date is taken as it is
+        $commandTester->execute(['entity' => Author::class, '--from' => $today, '--to' => $today.'T00:00:00']);
+        $this->assertSame('', mb_trim($commandTester->getDisplay()));
     }
 
     public function testTheLockIsReleasedWhenTheExportFails(): void
