@@ -11,9 +11,11 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 
 /**
@@ -233,9 +235,26 @@ final class ExportAuditLogsCommandTest extends TestCase
         $this->assertStringContainsString('Skipping', $commandTester->getErrorOutput());
     }
 
+    public function testExportRefusesAFromDateLaterThanTheToDate(): void
+    {
+        $commandTester = new CommandTester($this->createCommand());
+        $commandTester->execute(['entity' => Author::class, '--from' => '2026-02-01', '--to' => '2026-01-31']);
+
+        $this->assertSame(Command::FAILURE, $commandTester->getStatusCode());
+        $this->assertStringContainsString('must not be later than', $commandTester->getDisplay());
+
+        // the same day as both bounds is the whole day
+        $commandTester->execute(['entity' => Author::class, '--from' => '2026-01-31', '--to' => '2026-01-31']);
+        $this->assertSame(Command::SUCCESS, $commandTester->getStatusCode());
+    }
+
     public function testExportToADateIncludesTheWholeDay(): void
     {
-        $today = new \DateTimeImmutable('now', new \DateTimeZone($this->provider->getAuditor()->getConfiguration()->timezone))->format('Y-m-d');
+        // every entry in the last second of the day (only SQLite keeps the microseconds)
+        $connection = $this->provider->getStorageServiceForEntity(Author::class)->getEntityManager()->getConnection();
+        $createdAt = $connection->getDatabasePlatform() instanceof SQLitePlatform ? '2026-12-31 23:59:59.500000' : '2026-12-31 23:59:59';
+        $connection->executeStatement(\sprintf('UPDATE %s SET created_at = ?', new Reader($this->provider)->getEntityAuditTableName(Author::class)), [$createdAt]);
+        $today = '2026-12-31';
 
         $commandTester = new CommandTester($this->createCommand());
         $commandTester->execute(['entity' => Author::class, '--from' => $today, '--to' => $today]);

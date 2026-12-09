@@ -111,6 +111,12 @@ final class ExportAuditLogsCommand extends Command
             return Command::FAILURE;
         }
 
+        if ($from instanceof \DateTimeImmutable && $to instanceof \DateTimeImmutable && $from > $to) {
+            $io->error('The --from date must not be later than the --to date.');
+
+            return Command::FAILURE;
+        }
+
         $schemaManager = new SchemaManager($provider);
         $reader = new Reader($provider);
 

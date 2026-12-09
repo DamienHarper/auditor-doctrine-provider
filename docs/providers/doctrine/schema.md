@@ -246,7 +246,8 @@ Each line or row is an `Entry::toArray()`: the same columns for legacy and schem
   view fails the command before anything is written.
 - Warnings and errors go to the error output, so that the standard output holds the entries only.
 - `--from` and `--to` are read in the timezone of the auditor, in which the entries are stored; a date with an offset
-  (`2026-01-01T00:00:00+02:00`) is converted to it. A `--to` date without a time includes the whole day.
+  (`2026-01-01T00:00:00+02:00`) is converted to it. A `--to` date without a time includes the whole day; a
+  `--from` later than `--to` is refused.
 - CSV follows RFC 4180: quotes are doubled, without an escape character (`fgetcsv($handle, escape: '')` reads it back).
   Cells are written as they are: a value starting with `=`, `+`, `-` or `@` (a user name, a field value) is read as a
   formula by spreadsheet applications. Import the file as text rather than opening it directly.
