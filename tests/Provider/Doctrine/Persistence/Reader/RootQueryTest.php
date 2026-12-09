@@ -287,8 +287,8 @@ final class RootQueryTest extends TestCase
         try {
             $reader->find(new EntryCriteria(rootClass: Author::class, rootId: $id));
             $this->fail('A table the history reads is checked.');
-        } catch (InvalidArgumentException $exception) {
-            $this->assertStringContainsString('audit:schema:migrate', $exception->getMessage());
+        } catch (InvalidArgumentException $invalidArgumentException) {
+            $this->assertStringContainsString('audit:schema:migrate', $invalidArgumentException->getMessage());
         }
 
         // the tags have no roots and are not the root: their table is not read

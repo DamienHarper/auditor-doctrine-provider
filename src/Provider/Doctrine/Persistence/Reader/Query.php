@@ -671,7 +671,7 @@ final class Query implements QueryInterface
 
     /**
      * @param array<string, FilterInterface[]> $group
-     * @param array<string, true>              $used  names of the parameters already bound
+     * @param array<array-key, true>           $used  names of the parameters already bound
      */
     private function applyFilters(QueryBuilder $queryBuilder, array $group, array &$used): void
     {
