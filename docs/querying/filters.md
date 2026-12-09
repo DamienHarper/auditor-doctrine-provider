@@ -99,7 +99,8 @@ $query->addFilter(new DateRangeFilter(
 ));
 ```
 
-Both bounds are inclusive. A bound is compared to the second, or to the microsecond when it has microseconds: to
+Both bounds are inclusive and compared as they are, without conversion: give them in the timezone of the auditor. A
+bound is compared to the second, or to the microsecond when it has microseconds: to
 include a whole day, end the range at `23:59:59.999999` (`->setTime(23, 59, 59, 999_999)`). SQLite keeps the
 microseconds of `created_at`; MySQL, MariaDB and PostgreSQL store whole seconds.
 
