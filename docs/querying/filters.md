@@ -146,7 +146,7 @@ $query->addFilter(new NullFilter(Query::USER_ID));
 
 ## 🔍 JsonFilter
 
-Filters entries on a value inside a JSON column, typically `extra_data`:
+Filters entries by a scalar value inside a JSON column, typically `extra_data`:
 `new JsonFilter($column, $path, $value = null, $operator = '=', $strict = false)`.
 
 ### Usage
@@ -154,16 +154,46 @@ Filters entries on a value inside a JSON column, typically `extra_data`:
 ```php
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\JsonFilter;
 
-// Entries whose extra_data.department is 'IT'
+// Entries whose extra data has "department": "IT"
 $query->addFilter(new JsonFilter('extra_data', 'department', 'IT'));
 
-// Entries whose extra_data has a non-null 'route'
-$query->addFilter(new JsonFilter('extra_data', 'route', null, 'IS NOT NULL'));
+// Nested key: {"user": {"role": "admin"}}
+$query->addFilter(new JsonFilter('extra_data', 'user.role', 'admin'));
+
+// One of several values
+$query->addFilter(new JsonFilter('extra_data', 'status', ['active', 'pending'], 'IN'));
+
+// Entries whose extra data has a non-null 'route'
+$query->addFilter(new JsonFilter('extra_data', 'route', operator: 'IS NOT NULL'));
 ```
 
-Operators: `=`, `!=`, `<>`, `LIKE`, `NOT LIKE`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL`. On a platform without JSON
-support, the filter falls back to `LIKE` unless `$strict` is `true` (it then throws). See
-[Extra Data](../extra-data.md#filtering-by-extra-data) for the platforms and indexing.
+### Parameters
+
+| Parameter  | Description                                                                                       |
+|------------|---------------------------------------------------------------------------------------------------|
+| `column`   | JSON column of the audit table (a plain column name)                                              |
+| `path`     | Key of the value, nested keys separated by dots (`user.role`), without double quotes nor backslashes |
+| `value`    | Scalar (or `Stringable`) to compare with; a non-empty array for `IN` and `NOT IN`; ignored by `IS NULL` and `IS NOT NULL` |
+| `operator` | `=` (default), `!=`, `<>`, `LIKE`, `NOT LIKE`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL`          |
+| `strict`   | `true` to throw when the database has no JSON support, instead of falling back to `LIKE` patterns |
+
+The column and the path are checked when the filter is built (an `InvalidArgumentException` otherwise), and the path
+is bound as a parameter. The value at the path is read as text with the JSON functions of the database
+(`JSON_EXTRACT()` on MySQL and MariaDB, `#>>` on PostgreSQL, `json_extract()` on SQLite), then compared with the value
+as JSON writes it: a number as its JSON text, a boolean as `true` or `false`. So `3` and `'3'` both match the number `3`
+and the string `"3"`. A missing key, a JSON `null` and a `NULL` column only match `IS NULL`: they never match `!=`,
+`NOT IN` nor `NOT LIKE`. `LIKE` follows the database (case-insensitive on SQLite for ASCII letters). Only
+scalar values can be compared: a key holding an object or an array is read as its JSON text. The keys of the path
+address the members of objects: a key made of digits (`tags.0`) reads an element of an array on PostgreSQL only
+(counted from the end when negative).
+
+> [!NOTE]
+> Native JSON support is needed: MySQL 5.7, MariaDB 10.2.3, PostgreSQL 9.4 or SQLite 3.38. Otherwise the filter
+> triggers a warning (`E_USER_WARNING`) and falls back to `LIKE` patterns on the raw JSON text: they look for the last
+> key of the path anywhere in the document (a `null` under the same key elsewhere leaves the row out of `!=`, `NOT IN`
+> and `NOT LIKE`), compare typed values (`3` no longer matches `"3"`), and `LIKE` only matches string values. Pass
+> `strict: true` to throw an `InvalidArgumentException` instead. See
+> [Extra Data](../extra-data.md#filtering-by-extra-data) for the platforms and indexing.
 
 > [!TIP]
 > To find the entries that changed a field, use [`ChangedFieldFilter`](#-changedfieldfilter) rather than a

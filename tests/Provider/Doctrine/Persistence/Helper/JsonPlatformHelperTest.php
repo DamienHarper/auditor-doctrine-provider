@@ -10,6 +10,7 @@ use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 
@@ -46,8 +47,11 @@ final class JsonPlatformHelperTest extends TestCase
         $this->assertIsBool($result);
     }
 
+    #[IgnoreDeprecations]
     public function testBuildJsonExtractSqlWithCurrentConnection(): void
     {
+        $this->expectUserDeprecationMessage('Since damienharper/auditor-doctrine-provider 2.1: JsonPlatformHelper::buildJsonExtractSql() is deprecated and will be removed in 3.0, it writes the path into the SQL as is; JsonFilter binds it as a parameter.');
+
         $connection = $this->createConnection();
         $platform = $connection->getDatabasePlatform();
 
@@ -70,8 +74,11 @@ final class JsonPlatformHelperTest extends TestCase
         }
     }
 
+    #[IgnoreDeprecations]
     public function testBuildJsonExtractSqlNestedPath(): void
     {
+        $this->expectUserDeprecationMessage('Since damienharper/auditor-doctrine-provider 2.1: JsonPlatformHelper::buildJsonExtractSql() is deprecated and will be removed in 3.0, it writes the path into the SQL as is; JsonFilter binds it as a parameter.');
+
         $connection = $this->createConnection();
         $platform = $connection->getDatabasePlatform();
 
@@ -100,22 +107,31 @@ final class JsonPlatformHelperTest extends TestCase
         $this->assertContains($name, ['MySQL', 'MariaDB', 'PostgreSQL', 'SQLite']);
     }
 
+    #[IgnoreDeprecations]
     public function testBuildFallbackLikePatternString(): void
     {
+        $this->expectUserDeprecationMessage('Since damienharper/auditor-doctrine-provider 2.1: JsonPlatformHelper::buildFallbackLikePattern() is deprecated and will be removed in 3.0, it escapes neither the path nor the value; JsonFilter builds its own patterns.');
+
         $pattern = JsonPlatformHelper::buildFallbackLikePattern('department', 'IT');
 
         $this->assertSame('%"department":"IT"%', $pattern);
     }
 
+    #[IgnoreDeprecations]
     public function testBuildFallbackLikePatternNumeric(): void
     {
+        $this->expectUserDeprecationMessage('Since damienharper/auditor-doctrine-provider 2.1: JsonPlatformHelper::buildFallbackLikePattern() is deprecated and will be removed in 3.0, it escapes neither the path nor the value; JsonFilter builds its own patterns.');
+
         $pattern = JsonPlatformHelper::buildFallbackLikePattern('count', 42);
 
         $this->assertSame('%"count":42%', $pattern);
     }
 
+    #[IgnoreDeprecations]
     public function testBuildFallbackLikePatternBoolean(): void
     {
+        $this->expectUserDeprecationMessage('Since damienharper/auditor-doctrine-provider 2.1: JsonPlatformHelper::buildFallbackLikePattern() is deprecated and will be removed in 3.0, it escapes neither the path nor the value; JsonFilter builds its own patterns.');
+
         $patternTrue = JsonPlatformHelper::buildFallbackLikePattern('active', true);
         $patternFalse = JsonPlatformHelper::buildFallbackLikePattern('active', false);
 
@@ -123,8 +139,11 @@ final class JsonPlatformHelperTest extends TestCase
         $this->assertSame('%"active":false%', $patternFalse);
     }
 
+    #[IgnoreDeprecations]
     public function testBuildFallbackLikePatternNull(): void
     {
+        $this->expectUserDeprecationMessage('Since damienharper/auditor-doctrine-provider 2.1: JsonPlatformHelper::buildFallbackLikePattern() is deprecated and will be removed in 3.0, it escapes neither the path nor the value; JsonFilter builds its own patterns.');
+
         $pattern = JsonPlatformHelper::buildFallbackLikePattern('deleted_at', null);
 
         $this->assertSame('%"deleted_at":null%', $pattern);
