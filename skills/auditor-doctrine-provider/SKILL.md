@@ -22,7 +22,7 @@ configuration. Read the bundle docs; this skill then still applies to attributes
 
 | Provider | auditor (core) | PHP | doctrine/dbal | doctrine/orm | Symfony components |
 |---|---|---|---|---|---|
-| 2.x (current) | ^5.0 | >= 8.4 | ^4.6 | ^3.7 | ^8.1 (`symfony/cache`, `symfony/lock`) |
+| 2.x (current) | ^5.1 | >= 8.4 | ^4.6 | ^3.7 | ^8.1 (`symfony/cache`, `symfony/lock`) |
 | 1.x (bug and security fixes) | ^4.1 | >= 8.4 | ^4.3 | ^3.2 | ^8.1 (`symfony/cache`, `symfony/lock`) |
 
 2.x writes **schema v2** audit tables; tables created by 1.x must be migrated (see "Migrating from 1.x").

@@ -110,7 +110,7 @@ flowchart TD
 
 | Version | Status                | Requirements                                                               |
 |---------|-----------------------|----------------------------------------------------------------------------|
-| 2.x     | Active development 🚀 | PHP >= 8.4, Doctrine DBAL >= 4.6, Doctrine ORM >= 3.7, auditor >= 5.0     |
+| 2.x     | Active development 🚀 | PHP >= 8.4, Doctrine DBAL >= 4.6, Doctrine ORM >= 3.7, auditor >= 5.1     |
 | 1.x     | Bug and security fixes | PHP >= 8.4, Doctrine DBAL >= 4.3, Doctrine ORM >= 3.2, auditor >= 4.1     |
 
 ## Quick Links
