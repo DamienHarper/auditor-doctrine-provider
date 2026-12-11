@@ -17,7 +17,7 @@ description: "Install auditor-doctrine-provider with Composer: PHP, Doctrine DBA
 | doctrine/orm              | >= 3.7   |
 | symfony/cache             | >= 8.1   |
 | symfony/lock              | >= 8.1   |
-| damienharper/auditor      | >= 5.0   |
+| damienharper/auditor      | >= 5.1   |
 
 Tested with PHP 8.4, 8.5 and 8.6, and Symfony 8.1 and 8.2.
 
