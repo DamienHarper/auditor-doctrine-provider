@@ -1,0 +1,109 @@
+[
+  {
+    "type": "doc",
+    "id": "index",
+    "label": "Introduction"
+  },
+  {
+    "type": "category",
+    "label": "Getting started",
+    "items": [
+      "getting-started/installation",
+      "getting-started/quick-start"
+    ]
+  },
+  {
+    "type": "category",
+    "label": "Guides",
+    "items": [
+      {
+        "type": "doc",
+        "id": "providers/doctrine/index",
+        "label": "How it works"
+      },
+      {
+        "type": "doc",
+        "id": "providers/doctrine/schema",
+        "label": "Audit tables"
+      },
+      {
+        "type": "doc",
+        "id": "querying/index",
+        "label": "Querying audits"
+      },
+      {
+        "type": "doc",
+        "id": "querying/history",
+        "label": "Histories"
+      },
+      {
+        "type": "doc",
+        "id": "extra-data",
+        "label": "Extra data"
+      },
+      {
+        "type": "doc",
+        "id": "providers/doctrine/services",
+        "label": "Services"
+      },
+      {
+        "type": "doc",
+        "id": "providers/doctrine/multi-database",
+        "label": "Multi-database"
+      },
+      {
+        "type": "doc",
+        "id": "providers/doctrine/performance",
+        "label": "Performance"
+      }
+    ]
+  },
+  {
+    "type": "category",
+    "label": "Reference",
+    "items": [
+      {
+        "type": "doc",
+        "id": "providers/doctrine/configuration",
+        "label": "Configuration"
+      },
+      {
+        "type": "doc",
+        "id": "providers/doctrine/attributes",
+        "label": "Attributes"
+      },
+      {
+        "type": "doc",
+        "id": "commands",
+        "label": "Console commands"
+      },
+      {
+        "type": "doc",
+        "id": "querying/entry",
+        "label": "Entry"
+      },
+      {
+        "type": "doc",
+        "id": "querying/filters",
+        "label": "Filters"
+      }
+    ]
+  },
+  {
+    "type": "category",
+    "label": "Upgrade",
+    "items": [
+      {
+        "type": "doc",
+        "id": "upgrade/index",
+        "label": "Overview"
+      },
+      {
+        "type": "doc",
+        "id": "upgrade/v2",
+        "label": "To 2.0"
+      }
+    ]
+  },
+  "contributing"
+]
