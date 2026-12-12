@@ -7,6 +7,8 @@ description: "Reference of the Entry model returned by audit queries: virtual pr
 > **The audit log entry model**
 
 An `Entry` object represents a single audit log record. It is returned by `Query::execute()` and is part of the `damienharper/auditor` core library.
+What an entry records (operations, diffs envelope, blame, transactions) is described once for every provider in
+[Audit entries](https://damienharper.github.io/auditor-docs/auditor/concepts/entries).
 
 ## 📦 The Entry Class
 

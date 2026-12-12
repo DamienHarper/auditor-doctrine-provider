@@ -265,3 +265,4 @@ foreach ($entries as $entry) {
 - 🏷️ [Attributes Reference](../providers/doctrine/attributes.md) — Complete attributes documentation
 - 🔍 [Querying Audits](../querying/index.md) — Advanced query techniques
 - 🗄️ [Multi-Database Setup](../providers/doctrine/multi-database.md) — Separate audit storage
+- 🛠️ [Console Commands](../commands.md) — Create the audit tables, clean, snapshot and export

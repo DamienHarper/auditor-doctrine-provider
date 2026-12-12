@@ -119,6 +119,8 @@ flowchart TD
 - [Quick Start](getting-started/quick-start.md)
 - [DoctrineProvider](providers/doctrine/index.md)
 - [Configuration Reference](providers/doctrine/configuration.md)
+- [Console Commands](commands.md)
+- [Audit entries](https://damienharper.github.io/auditor-docs/auditor/concepts/entries): what an entry records, in the core
 - [Querying Audits](querying/index.md)
 - [Histories](querying/history.md)
 - [Performance](providers/doctrine/performance.md)

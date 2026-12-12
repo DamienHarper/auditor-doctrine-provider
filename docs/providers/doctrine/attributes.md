@@ -356,6 +356,8 @@ container keyed by the resolver FQCN works. When using the Symfony bundle, the l
 
 Records that a property changed without storing its values. Unlike `#[Ignore]`, the change still shows in the
 history.
+[Masking sensitive fields](https://damienharper.github.io/auditor-docs/auditor/concepts/masking) explains the
+strategies and their limits for every provider.
 
 ### Namespace
 
