@@ -321,6 +321,33 @@ final class Query implements QueryInterface
         return $count;
     }
 
+    /**
+     * Number of transactions read by several queries, each on its own audit table, by day of their entries ("Y-m-d" as
+     * stored, days in ascending order, the days without any left out): a transaction that wrote in several tables of
+     * one connection is counted once a day (one that wrote in the audit tables of two connections, twice), one whose
+     * entries span midnight on each of its days.
+     *
+     * @param list<Query> $queries
+     *
+     * @return array<string, int>
+     */
+    public static function countTransactionsByDayOf(array $queries): array
+    {
+        $counts = [];
+        foreach (self::byConnection($queries) as $group) {
+            $rows = 1 === \count($group)
+                ? $group[0]->countTransactionsByDay()
+                : self::countUnionByDay($group);
+            foreach ($rows as $day => $actions) {
+                $counts[$day] = ($counts[$day] ?? 0) + $actions;
+            }
+        }
+
+        ksort($counts);
+
+        return $counts;
+    }
+
     public function addFilter(FilterInterface $filter): self
     {
         $this->checkFilter($filter->getName());
@@ -961,6 +988,30 @@ final class Query implements QueryInterface
         }
 
         return [implode(' '.$operator.' ', $parts), $params, $types];
+    }
+
+    /**
+     * Transactions of queries sharing a connection by day: the distinct transactions of each day, across the tables.
+     *
+     * @param non-empty-list<Query> $group
+     *
+     * @return array<string, int>
+     */
+    private static function countUnionByDay(array $group): array
+    {
+        [$sql, $params, $types] = self::union($group, static fn (Query $query): QueryBuilder => $query->buildTransactionQueryBuilder()
+            ->select(\sprintf('%s, DATE(at.%s) AS day', $query->transactionSelect(), self::CREATED_AT))
+            ->distinct(), 'UNION');
+        $rows = $group[0]->connection->fetchAllAssociative(\sprintf('SELECT day, COUNT(*) AS actions FROM (%s) u GROUP BY day ORDER BY day', $sql), $params, $types);
+
+        $counts = [];
+        foreach ($rows as $row) {
+            if (\is_scalar($row['day']) && is_numeric($row['actions'])) {
+                $counts[(string) $row['day']] = (int) $row['actions'];
+            }
+        }
+
+        return $counts;
     }
 
     /**
