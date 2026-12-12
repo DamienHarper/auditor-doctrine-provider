@@ -333,7 +333,7 @@ $configuration = new Configuration([
 ```
 
 Changing the secret changes the hashes of the values recorded from then on: the entries recorded before can no
-longer be matched with the new ones.
+longer be matched with the new ones. Where to keep the secret: [The mask secret](https://damienharper.github.io/auditor-docs/auditor/concepts/masking#-the-mask-secret).
 
 ## 📦 Batch INSERT
 
