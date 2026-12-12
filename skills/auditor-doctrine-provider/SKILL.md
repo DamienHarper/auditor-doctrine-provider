@@ -298,8 +298,10 @@ page goes past its size to finish the transaction of its last entry (`groupKey: 
 cursor throws `InvalidArgumentException` (check with `RootQuery::isCursor()`); `iterate()` and `count()` also exist.
 `Reader` also implements the core `AuditReaderInterface`: `$reader->find(new EntryCriteria(entities: [Post::class],
 objectId: '42'), 20, $after)` returns an `EntryPage` (`entries`, `nextCursor`) across audit tables (`blameIds`,
-`types`, `transactionId`, `since`/`until`, `rootClass`/`rootId` criteria); `getReadableEntities()` lists the entities
-the current user can read.
+`types`, `transactionId`, `since`/`until`, `rootClass`/`rootId`, and with auditor 5.2 `origins`, `anonymous`,
+`impersonated`/`impersonatorId`, `fieldValues` (`new FieldValue('status', 'cancelled')`) and `extraData` criteria);
+`getReadableEntities()` lists the entities the current user can read; `count($criteria)` (an `EntryCount`: entries,
+actions, per entity) and `countActionsByDay($criteria)` count with the same criteria.
 
 Blame contexts (`via`, `DH\Auditor\Blame\BlameContext`): wrap the work in `$auditorConfiguration->getBlameContextStack()->run(new BlameContext('import',
 'Batch #42'), fn () => $em->flush())`; the context is captured at flush time, and a context carrying a user blames

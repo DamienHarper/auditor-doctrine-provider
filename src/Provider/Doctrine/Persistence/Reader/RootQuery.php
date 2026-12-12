@@ -159,6 +159,48 @@ final readonly class RootQuery
     }
 
     /**
+     * Number of transactions (actions) of the history by day of their entries ("Y-m-d" as stored, ascending): a
+     * transaction that wrote in several audit tables is counted once a day, one whose entries span midnight on each
+     * of its days.
+     *
+     * @return array<string, int>
+     */
+    public function countTransactionsByDay(): array
+    {
+        return Query::countTransactionsByDayOf(array_column($this->sources, 'query'));
+    }
+
+    /**
+     * Number of entries and of transactions (actions) of the history in the audit table(s) of each entity, by FQCN,
+     * sorted.
+     *
+     * @return array<string, array{entries: int, actions: int}>
+     */
+    public function countByEntity(): array
+    {
+        $queries = [];
+        foreach ($this->sources as $source) {
+            $queries[$source['entity']][] = $source['query'];
+        }
+
+        ksort($queries);
+
+        $counts = [];
+        foreach ($queries as $entity => $list) {
+            // the actions first: what is written in the meantime only adds entries
+            $actions = Query::countTransactionsOf($list);
+            $entries = 0;
+            foreach ($list as $query) {
+                $entries += $query->count();
+            }
+
+            $counts[$entity] = ['entries' => $entries, 'actions' => min($actions, $entries)];
+        }
+
+        return $counts;
+    }
+
+    /**
      * Number of entries of the history.
      */
     public function count(): int

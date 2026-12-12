@@ -225,6 +225,31 @@ while (true) {
 // history of an object, or of an audit root
 $reader->find(new EntryCriteria(entities: [Post::class], objectId: '42', types: ['update']));
 $reader->find(new EntryCriteria(rootClass: Author::class, rootId: '1', rootPaths: ['post.author']));
+
+// who, how and what (auditor 5.2)
+$reader->find(new EntryCriteria(origins: ['console', 'messenger']));       // changes made by commands and workers
+$reader->find(new EntryCriteria(anonymous: true));                         // changes made without user
+$reader->find(new EntryCriteria(impersonatorId: '1'));                     // changes made while user 1 impersonated someone
+$reader->find(new EntryCriteria(entities: [Order::class], fieldValues: [
+    new FieldValue('status', 'cancelled'),                                 // changed to "cancelled"
+    new FieldValue('total', 0, ValueSide::Old),                            // from 0
+]));
+$reader->find(new EntryCriteria(extraData: ['route' => 'app_order_cancel']));
+```
+
+The `Reader` also implements `DH\Auditor\Reader\AuditStatisticsInterface`, with the same criteria:
+
+```php
+<?php
+
+use DH\Auditor\Reader\EntryCriteria;
+
+$count = $reader->count(new EntryCriteria(since: new \DateTimeImmutable('-30 days')));
+$count->entries;                       // number of entries
+$count->actions;                       // number of actions (transactions), each counted once
+$count->entities[Post::class];         // ['entries' => …, 'actions' => …]
+
+$reader->countActionsByDay(new EntryCriteria(entities: [Post::class])); // ['2026-12-01' => 4, …]
 ```
 
 - A page is extended past `limit` to keep its last transaction whole.
@@ -233,8 +258,16 @@ $reader->find(new EntryCriteria(rootClass: Author::class, rootId: '1', rootPaths
 - The audit tables read must be migrated to schema v2 (`audit:schema:migrate`), otherwise `find()` throws an
   `InvalidArgumentException`; during the migration, `transactionId` also finds the rows not converted yet. The
   history of a root reads the table of the root (without `rootPaths`) and those of the entities with roots only.
-- `since` is inclusive and `until` exclusive, compared to the microsecond in the auditor timezone. `changedFields`
-  needs a platform with JSON search, like `ChangedFieldFilter`.
+- `since` is inclusive and `until` exclusive, compared to the microsecond in the auditor timezone. `changedFields`,
+  `impersonated` / `impersonatorId`, `fieldValues` and `extraData` need a platform with JSON search, like
+  `ChangedFieldFilter`, `ImpersonatorFilter`, `FieldValueFilter` and `JsonFilter` on which they rest; `origins` rests on
+  `BlameOriginFilter`, `anonymous` on a `NullFilter` of `blame_id`.
+- A `FieldValue` compares the old or new value recorded in the diff as text, as JSON writes it (`42` and `"42"` match
+  the number and the string, `true` the boolean and `1`): the raw value of a `#[DiffLabel]` field, the id of a to-one
+  association. A `#[Mask]` field only matches its masked value. Several criteria must all match.
+- `count()` counts an action that wrote in the audit tables of several entities once (twice when these tables are on
+  two connections), and once for each of these entities in `entities`. `countActionsByDay()` gives the days as
+  stored, in the auditor timezone; an action whose entries span midnight counts on each of its days.
 - An entity of a single table inheritance hierarchy reads its own entries only. With a root, `entities` narrows the
   entities read (the root's own included), as the `include` option of `createRootQuery()`.
 
