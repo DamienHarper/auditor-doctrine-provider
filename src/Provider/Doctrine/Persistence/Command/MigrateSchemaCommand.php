@@ -113,7 +113,7 @@ final class MigrateSchemaCommand extends Command
             ->addOption('convert-transaction-hash', null, InputOption::VALUE_NONE, 'Convert legacy transaction_hash (SHA1) values to transaction_id (ULID), preserving transactional grouping across all audit tables.')
             ->addOption('convert-all', null, InputOption::VALUE_NONE, 'Shorthand for --convert-diffs --convert-transaction-hash (recommended).')
             ->addOption('drop-transaction-hash', null, InputOption::VALUE_NONE, 'Drop transaction_hash WITHOUT converting it: the legacy rows lose their transaction grouping for good.')
-            ->addOption('limit', null, InputOption::VALUE_REQUIRED, 'Limit conversions to N unique transaction hashes (--convert-transaction-hash) or N total rows (--convert-diffs). Useful for estimating migration time. When set, legacy columns are NOT dropped so the run can be resumed.')
+            ->addOption('limit', null, InputOption::VALUE_REQUIRED, 'Limit conversions to N unique transaction hashes (--convert-transaction-hash) or N total rows (--convert-diffs). Prints an estimate of the remaining time. When set, legacy columns are NOT dropped so the run can be resumed.')
         ;
     }
 

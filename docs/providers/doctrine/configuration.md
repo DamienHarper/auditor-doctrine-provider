@@ -37,24 +37,28 @@ $configuration = new Configuration([
 
 ### Options Reference
 
-| Option           | Type              | Default    | Description                                      |
-|------------------|-------------------|------------|--------------------------------------------------|
-| `table_prefix`   | `string`          | `''`       | Prefix for audit table names                     |
-| `table_suffix`   | `string`          | `'_audit'` | Suffix for audit table names                     |
-| `ignored_columns`| `array`           | `[]`       | Properties to ignore globally across all entities |
-| `entities`       | `array`           | `[]`       | Entity-specific configuration                    |
-| `viewer`         | `bool\|array`     | `true`     | Enable/configure the audit viewer                |
-| `storage_mapper` | `callable\|class-string\|null` | `null` | Callback, or class name of an invokable class without constructor arguments, routing audits to storage services |
-| `utf8_convert`   | `bool`            | `false`    | Convert string values to UTF-8 before storing   |
-| `full_snapshot_on_remove` | `bool`   | `false`    | Record every audited field of a removed entity (see below) |
-| `mask_secret`    | `string\|null`    | `null`     | Secret of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` fields, at least 32 bytes (see below) |
-| `batch_size`     | `int` (≥ 0)       | `0`        | Write audit entries with multi-row INSERTs (see Batch INSERT below) |
-| `skip_disabled_entities` | `bool`    | `false`    | No audit table for entities disabled by their configuration (see below) |
-| `compression`    | `bool`            | `false`    | Store `diffs`/`extra_data` compressed (MariaDB)  |
-| `ignored_columns_resolver` | `callable\|null` | `null` | Returns the properties to ignore for a given entity object (see below) |
-| `root_resolver`  | `callable\|null`  | `null`     | Returns extra audit roots of an entity object (see [Histories](../../querying/history.md)) |
-| `entity_label_resolver` | `callable\|null` | `null` | Builds the label of an entity written in the diffs (see [Histories](../../querying/history.md#-entity-labels)) |
-| `read_scope`     | `callable\|null`  | `null`     | Applied to every query the reader creates, to restrict what can be read (see [Histories](../../querying/history.md#-read-scope)) |
+<!-- reference:options -->
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `table_prefix` | `string` | `''` | Prefix of the audit table names |
+| `table_suffix` | `string` | `'_audit'` | Suffix of the audit table names |
+| `ignored_columns` | `array` | `[]` | Properties ignored in every entity (see [Ignored Properties](#-ignored-properties)) |
+| `entities` | `array` | `[]` | Audited entities and their options, keyed by FQCN (see [Entity Configuration](#-entity-configuration)) |
+| `storage_services` | `array` | `[]` | Services (entity managers) where audit entries can be written |
+| `auditing_services` | `array` | `[]` | Services (entity managers) whose changes are audited |
+| `viewer` | `bool\|array` | `true` | Enables the audit viewer of an integration, or configures it (see [Viewer Configuration](#-viewer-configuration)) |
+| `storage_mapper` | `null\|string\|callable` | `null` | Callable, or class name of an invokable class without constructor arguments, choosing the storage service of an entity; required with several storage services (see [Storage Mapper](#-storage-mapper)) |
+| `utf8_convert` | `bool` | `false` | Converts string values to UTF-8 before storing them (see [UTF-8 Conversion](#-utf-8-conversion)) |
+| `full_snapshot_on_remove` | `bool` | `false` | Records every audited field of a removed entity (see [Full Snapshot on Remove](#-full-snapshot-on-remove)) |
+| `mask_secret` | `null\|string` | `null` | Secret of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` fields, at least 32 bytes (see [Masked Values](#-masked-values)) |
+| `batch_size` | `int` | `0` | Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry (see [Batch INSERT](#-batch-insert)) |
+| `skip_disabled_entities` | `bool` | `false` | No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities)) |
+| `compression` | `bool` | `false` | Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression)) |
+| `ignored_columns_resolver` | `null\|callable` | `null` | Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object)) |
+| `root_resolver` | `null\|callable` | `null` | Callable returning extra audit roots of an entity object (see [Histories](../../querying/history.md#-declaring-roots)) |
+| `entity_label_resolver` | `null\|callable` | `null` | Callable building the label of an entity written in the diffs (see [Entity labels](../../querying/history.md#-entity-labels)) |
+| `read_scope` | `null\|callable` | `null` | Callable applied to every query the reader creates, to restrict what can be read (see [Read scope](../../querying/history.md#-read-scope)) |
+<!-- /reference -->
 
 ## 📛 Table Naming
 

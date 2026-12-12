@@ -43,11 +43,11 @@ final class CleanAuditLogsCommand extends Command
     protected function configure(): void
     {
         $this
-            ->addOption('no-confirm', null, InputOption::VALUE_NONE, 'No interaction mode')
-            ->addOption('dry-run', null, InputOption::VALUE_NONE, 'Do not execute SQL queries.')
-            ->addOption('dump-sql', null, InputOption::VALUE_NONE, 'Prints SQL related queries.')
-            ->addOption('exclude', 'x', InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'Entities to exclude from cleaning')
-            ->addOption('include', 'i', InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'Entities to include in cleaning')
+            ->addOption('no-confirm', null, InputOption::VALUE_NONE, 'Skip the confirmation question')
+            ->addOption('dry-run', null, InputOption::VALUE_NONE, 'Do not execute the statements (with --dump-sql, show them)')
+            ->addOption('dump-sql', null, InputOption::VALUE_NONE, 'Show the SQL statements')
+            ->addOption('exclude', 'x', InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'Entities (FQCN) left out of the cleaning')
+            ->addOption('include', 'i', InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'Entities (FQCN) to clean, all by default')
             ->addOption('date', 'd', InputOption::VALUE_REQUIRED, 'Specify a custom date to clean audits until (must be expressed as an ISO 8601 date, e.g. 2023-04-24). Entities with a "max_age" retention policy use their own cutoff instead.')
             ->addArgument('keep', InputArgument::OPTIONAL, 'Audits retention period (must be expressed as an ISO 8601 date interval, e.g. P12M to keep the last 12 months or P7D to keep the last 7 days). Entities with a "max_age" retention policy use their own period instead.', 'P12M')
         ;

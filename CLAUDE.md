@@ -26,6 +26,7 @@ composer test                                  # all tests, in-memory SQLite, no
 composer test:coverage                         # with Xdebug coverage
 vendor/bin/phpunit --filter=ReaderTest         # single test class
 DATABASE_URL="mysql://…" composer test         # another database (see "Databases" below)
+composer docs:reference                        # rewrite the generated blocks of docs/ (options and commands tables)
 ```
 
 ### Code quality
@@ -108,6 +109,10 @@ Compare back to back, with the same `BENCH_N` and `XDEBUG_MODE=off`. See `docs/c
 4. If a flusher throws, the connection rolls back; `rollBack()` clears the flushers.
 
 The DBAL `AuditorMiddleware` must be configured on the connection, otherwise nothing is written (the test `ConnectionTrait` does it).
+
+### Generated documentation
+
+`tests/Provider/Doctrine/Docs/` rewrites the blocks of `docs/` between `<!-- reference:… -->` and `<!-- /reference -->`: the options table of `docs/providers/doctrine/configuration.md` (from `Configuration::configureOptions()`, descriptions in `setInfo()`, Markdown with links to the sections of the page; a lazy or nested default is refused) and the arguments and options of each command in `docs/commands.md` (from the command definitions). Run `composer docs:reference` after changing an option or a command: `DocsReferenceTest` fails otherwise.
 
 ### Key classes
 

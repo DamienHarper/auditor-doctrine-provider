@@ -40,8 +40,8 @@ final class UpdateSchemaCommand extends Command
     protected function configure(): void
     {
         $this
-            ->addOption('dump-sql', null, InputOption::VALUE_NONE, 'Dumps the generated SQL statements to the screen (does not execute them).')
-            ->addOption('force', 'f', InputOption::VALUE_NONE, 'Causes the generated SQL statements to be physically executed against your database.')
+            ->addOption('dump-sql', null, InputOption::VALUE_NONE, 'Show the SQL statements without executing them')
+            ->addOption('force', 'f', InputOption::VALUE_NONE, 'Execute the SQL statements')
         ;
     }
 
