@@ -757,6 +757,25 @@ final class Configuration implements ConfigurationInterface
             ->setAllowedTypes('root_resolver', ['null', 'callable'])
             ->setAllowedTypes('entity_label_resolver', ['null', 'callable'])
             ->setAllowedTypes('read_scope', ['null', 'callable'])
+            // descriptions of the generated options table of docs/providers/doctrine/configuration.md
+            ->setInfo('table_prefix', 'Prefix of the audit table names')
+            ->setInfo('table_suffix', 'Suffix of the audit table names')
+            ->setInfo('ignored_columns', 'Properties ignored in every entity (see [Ignored Properties](#-ignored-properties))')
+            ->setInfo('entities', 'Audited entities and their options, keyed by FQCN (see [Entity Configuration](#-entity-configuration))')
+            ->setInfo('storage_services', 'Services (entity managers) where audit entries can be written')
+            ->setInfo('auditing_services', 'Services (entity managers) whose changes are audited')
+            ->setInfo('viewer', 'Enables the audit viewer of an integration, or configures it (see [Viewer Configuration](#-viewer-configuration))')
+            ->setInfo('storage_mapper', 'Callable, or class name of an invokable class without constructor arguments, choosing the storage service of an entity; required with several storage services (see [Storage Mapper](#-storage-mapper))')
+            ->setInfo('utf8_convert', 'Converts string values to UTF-8 before storing them (see [UTF-8 Conversion](#-utf-8-conversion))')
+            ->setInfo('full_snapshot_on_remove', 'Records every audited field of a removed entity (see [Full Snapshot on Remove](#-full-snapshot-on-remove))')
+            ->setInfo('mask_secret', 'Secret of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` fields, at least 32 bytes (see [Masked Values](#-masked-values))')
+            ->setInfo('batch_size', 'Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry (see [Batch INSERT](#-batch-insert))')
+            ->setInfo('skip_disabled_entities', 'No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities))')
+            ->setInfo('compression', 'Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression))')
+            ->setInfo('ignored_columns_resolver', 'Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object))')
+            ->setInfo('root_resolver', 'Callable returning extra audit roots of an entity object (see [Histories](../../querying/history.md#-declaring-roots))')
+            ->setInfo('entity_label_resolver', 'Callable building the label of an entity written in the diffs (see [Entity labels](../../querying/history.md#-entity-labels))')
+            ->setInfo('read_scope', 'Callable applied to every query the reader creates, to restrict what can be read (see [Read scope](../../querying/history.md#-read-scope))')
         ;
     }
 

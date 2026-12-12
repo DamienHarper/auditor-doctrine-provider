@@ -34,12 +34,14 @@ Creates new audit tables and updates existing ones to match the current schema.
 php bin/console audit:schema:update [options]
 ```
 
-### Options
+### Arguments and options
 
-| Option       | Short | Description                                          |
-|--------------|-------|------------------------------------------------------|
-| `--dump-sql` |       | Show SQL statements without executing them           |
-| `--force`    | `-f`  | Execute the SQL statements                           |
+<!-- reference:command audit:schema:update -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `--dump-sql` |  |  | Show the SQL statements without executing them |
+| `--force` | `-f` |  | Execute the SQL statements |
+<!-- /reference -->
 
 ### Examples
 
@@ -94,17 +96,23 @@ Safe to run multiple times; skips already-migrated tables.
 php bin/console audit:schema:migrate [options]
 ```
 
-### Options
+### Arguments and options
 
-| Option                       | Description                                                  |
-|------------------------------|--------------------------------------------------------------|
-| `--dump-sql`                 | Show SQL statements without executing them                   |
-| `--force`, `-f`              | Execute the migration                                        |
-| `--convert-all`              | Convert transaction hashes and diffs in one pass (recommended) |
-| `--convert-transaction-hash` | Convert SHA-1 `transaction_hash` values to ULID format       |
-| `--convert-diffs`            | Convert legacy diffs JSON to the v2 envelope format          |
-| `--limit=N`                  | Convert `N` transactions or rows only, keep the legacy columns (resumable), print an estimate of the remaining time |
-| `--drop-transaction-hash`    | ⚠️ Drop `transaction_hash` **without** converting it: legacy rows lose their transaction grouping for good |
+<!-- reference:command audit:schema:migrate -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `--dump-sql` |  |  | Print the SQL statements without executing them |
+| `--force` | `-f` |  | Execute the migration against the database |
+| `--convert-diffs` |  |  | Convert legacy diffs JSON to the new {source, changes} envelope (sets schema_version=2 on migrated rows) |
+| `--convert-transaction-hash` |  |  | Convert legacy transaction_hash (SHA1) values to transaction_id (ULID), preserving transactional grouping across all audit tables |
+| `--convert-all` |  |  | Shorthand for --convert-diffs --convert-transaction-hash (recommended) |
+| `--drop-transaction-hash` |  |  | Drop transaction_hash WITHOUT converting it: the legacy rows lose their transaction grouping for good |
+| `--limit=LIMIT` |  |  | Limit conversions to N unique transaction hashes (--convert-transaction-hash) or N total rows (--convert-diffs). Prints an estimate of the remaining time. When set, legacy columns are NOT dropped so the run can be resumed |
+<!-- /reference -->
+
+> [!WARNING]
+> `--drop-transaction-hash` drops `transaction_hash` **without** converting it: the legacy rows lose their
+> transaction grouping for good.
 
 ### Examples
 
@@ -131,22 +139,19 @@ Removes audit entries older than a specified retention period.
 php bin/console audit:clean [options] [keep]
 ```
 
-### Arguments
+### Arguments and options
 
-| Argument | Default | Description                                           |
-|----------|---------|-------------------------------------------------------|
-| `keep`   | `P12M`  | Retention period as ISO 8601 duration                 |
-
-### Options
-
-| Option         | Short | Description                                        |
-|----------------|-------|----------------------------------------------------|
-| `--no-confirm` |       | Skip confirmation prompt                           |
-| `--dry-run`    |       | Do not execute the statements (with `--dump-sql`, show them) |
-| `--dump-sql`   |       | Show the SQL statements                            |
-| `--date`       | `-d`  | Clean audits before a specific date                |
-| `--exclude`    | `-x`  | Exclude specific entities (can be used multiple times) |
-| `--include`    | `-i`  | Include only specific entities (can be used multiple times) |
+<!-- reference:command audit:clean -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `keep` |  | `P12M` | Audits retention period (must be expressed as an ISO 8601 date interval, e.g. P12M to keep the last 12 months or P7D to keep the last 7 days). Entities with a "max_age" retention policy use their own period instead |
+| `--no-confirm` |  |  | Skip the confirmation question |
+| `--dry-run` |  |  | Do not execute the statements (with --dump-sql, show them) |
+| `--dump-sql` |  |  | Show the SQL statements |
+| `--exclude=EXCLUDE` | `-x` |  | Entities (FQCN) left out of the cleaning (repeatable) |
+| `--include=INCLUDE` | `-i` |  | Entities (FQCN) to clean, all by default (repeatable) |
+| `--date=DATE` | `-d` |  | Specify a custom date to clean audits until (must be expressed as an ISO 8601 date, e.g. 2023-04-24). Entities with a "max_age" retention policy use their own cutoff instead |
+<!-- /reference -->
 
 ### Retention Period Format
 
@@ -310,20 +315,17 @@ instead of its first change.
 php bin/console audit:snapshot [options] [--] [<entities>...]
 ```
 
-### Arguments
+### Arguments and options
 
-| Argument   | Description                                      |
-|------------|--------------------------------------------------|
-| `entities` | Audited entities to snapshot (FQCN), or `--all`  |
-
-### Options
-
-| Option         | Short | Default | Description                                                     |
-|----------------|-------|---------|-----------------------------------------------------------------|
-| `--all`        | `-a`  |         | Snapshot every audited entity                                   |
-| `--batch-size` | `-b`  | `500`   | Entities read and written per database transaction              |
-| `--force`      | `-f`  |         | Also snapshot entities that already have an audit history       |
-| `--dry-run`    |       |         | Count the entities to snapshot, write nothing                   |
+<!-- reference:command audit:snapshot -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `entities...` |  |  | Audited entities to snapshot (FQCN), or --all |
+| `--all` | `-a` |  | Snapshot every audited entity |
+| `--batch-size=BATCH_SIZE` | `-b` | `500` | Number of entities read and written per database transaction |
+| `--force` | `-f` |  | Also snapshot entities that already have an audit history |
+| `--dry-run` |  |  | Count the entities to snapshot without writing anything |
+<!-- /reference -->
 
 ### What is written
 
@@ -365,16 +367,18 @@ output or to a file. Each line or row is an `Entry::toArray()`.
 php bin/console audit:export [options] [entity]
 ```
 
-| Option        | Description                                              |
-|---------------|----------------------------------------------------------|
-| `entity`      | Entity FQCN to export, all auditable entities by default |
-| `--id`        | Filter by object ID                                      |
-| `--from`      | Entries created on or after this date (ISO 8601)         |
-| `--to`        | Entries created on or before this date (ISO 8601)        |
-| `--blame-id`  | Filter by user ID                                        |
-| `--format`    | `ndjson` (default), `json` or `csv`                      |
-| `--anonymize` | Mask the user and IP fields                              |
-| `--output`    | Write to this file instead of the standard output        |
+<!-- reference:command audit:export -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `entity` |  |  | Entity FQCN to export. Omit to export all auditable entities |
+| `--id=ID` |  |  | Filter by object ID |
+| `--from=FROM` |  |  | Export entries created on or after this date (ISO 8601, e.g. 2025-01-01) |
+| `--to=TO` |  |  | Export entries created on or before this date (ISO 8601, e.g. 2025-12-31: the whole day) |
+| `--blame-id=BLAME_ID` |  |  | Filter by blame/user ID |
+| `--format=FORMAT` |  | `ndjson` | Output format: ndjson, json, csv. NDJSON is recommended for large exports |
+| `--anonymize` |  |  | Mask the blame fields (blame_id and the blame context: user, firewall, IP) in the output |
+| `--output=OUTPUT` |  |  | Write output to this file path. Defaults to stdout |
+<!-- /reference -->
 
 ```bash
 php bin/console audit:export App\\Entity\\Post --format=csv --from=2026-01-01 --output=posts.csv
@@ -387,9 +391,20 @@ php bin/console audit:export App\\Entity\\Post --format=csv --from=2026-01-01 --
 Indexes the existing audit entries under their audit roots (`#[AuditRoot]`), after declaring a new root or after
 migrating audit tables to schema v2. Only missing index rows are written, so the command can be run again.
 
+### Usage
+
 ```bash
 php bin/console audit:roots:rebuild [--entity=FQCN ...] [--dry-run]
 ```
+
+### Arguments and options
+
+<!-- reference:command audit:roots:rebuild -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `--entity=ENTITY` |  |  | Entities whose entries are indexed (FQCN), all by default (repeatable) |
+| `--dry-run` |  |  | Count the index rows without writing anything |
+<!-- /reference -->
 
 See [Histories](https://damienharper.github.io/auditor-docs/auditor/history) and the
 [Doctrine provider history page](querying/history.md#rebuilding-the-index).

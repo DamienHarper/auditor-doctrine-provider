@@ -42,7 +42,7 @@ final class SnapshotCommand extends Command
     protected function configure(): void
     {
         $this
-            ->addArgument('entities', InputArgument::OPTIONAL | InputArgument::IS_ARRAY, 'Audited entities to snapshot (FQCN)')
+            ->addArgument('entities', InputArgument::OPTIONAL | InputArgument::IS_ARRAY, 'Audited entities to snapshot (FQCN), or --all')
             ->addOption('all', 'a', InputOption::VALUE_NONE, 'Snapshot every audited entity')
             ->addOption('batch-size', 'b', InputOption::VALUE_REQUIRED, 'Number of entities read and written per database transaction', (string) Snapshotter::DEFAULT_BATCH_SIZE)
             ->addOption('force', 'f', InputOption::VALUE_NONE, 'Also snapshot entities that already have an audit history')

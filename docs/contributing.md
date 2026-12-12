@@ -548,6 +548,23 @@ the auditor packages.
 4. Link it from the related pages, with relative links to the `.md` files.
 5. If you move or remove a page, map its former path to its new one in `docs/redirects.json`.
 
+### Generated Blocks
+
+Two kinds of tables are generated from the code, between a `<!-- reference:… -->` line and a `<!-- /reference -->`
+line: do not edit them by hand.
+
+- The options table of [Configuration](providers/doctrine/configuration.md): names, allowed types and defaults of
+  the provider options, with the description given by `setInfo()` in `Configuration::configureOptions()`.
+- The arguments and options of each command in [Console Commands](commands.md), with their `--help` descriptions.
+
+After changing an option or a command, run:
+
+```bash
+composer docs:reference
+```
+
+`DocsReferenceTest` fails while a generated block is not up to date.
+
 A pull request that changes `docs/` builds the site with it and checks every link (`docs-check` workflow); the
 built site is attached to the run. To preview locally, from a clone of
 [auditor-docs](https://github.com/DamienHarper/auditor-docs) next to this repository:
