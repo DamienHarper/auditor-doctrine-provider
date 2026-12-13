@@ -383,6 +383,9 @@ before the entry is written, and has never seen the `id`. Code that reads `$even
   and MariaDB reject a statement larger than their `max_allowed_packet` setting (64 MiB by default since MySQL 8.0,
   as low as 1 MiB on older or tuned servers). Keep `max_allowed_packet` comfortably above 1 MiB, and above the size
   of your largest audit entry (as with `batch_size: 0`).
+- **A single row**: a statement of one row (the flush of a single entity, mostly) runs a single-row `INSERT` prepared
+  once per connection and table and kept across transactions, as with `batch_size: 0`: on PostgreSQL, whose driver
+  prepares statements on the server, preparing a statement for every flush cost two more round trips (2.2.0).
 - **No `id` in the payload**: the `LifecycleEvent` payload of a buffered audit entry has no `id` key, since the entry is
   not written yet when it is persisted. With `batch_size: 0`, the provider adds the `id` of the inserted row to the
   payload once the entry is written (on PostgreSQL, through `INSERT … RETURNING id`, in the same round trip).
