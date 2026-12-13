@@ -25,7 +25,7 @@ $configuration = new Configuration([
     'utf8_convert'    => false,
     'full_snapshot_on_remove' => false,
     'mask_secret'     => null,
-    'batch_size'      => 0,
+    'batch_size'      => 'auto',
     'skip_disabled_entities' => false,
     'compression'     => false,
     'ignored_columns_resolver' => null,
@@ -51,7 +51,7 @@ $configuration = new Configuration([
 | `utf8_convert` | `bool` | `false` | Converts string values to UTF-8 before storing them (see [UTF-8 Conversion](#-utf-8-conversion)) |
 | `full_snapshot_on_remove` | `bool` | `false` | Records every audited field of a removed entity (see [Full Snapshot on Remove](#-full-snapshot-on-remove)) |
 | `mask_secret` | `null\|string` | `null` | Secret of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` fields, at least 32 bytes (see [Masked Values](#-masked-values)) |
-| `batch_size` | `int` | `0` | Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry (see [Batch INSERT](#-batch-insert)) |
+| `batch_size` | `int\|string` | `'auto'` | Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert)) |
 | `skip_disabled_entities` | `bool` | `false` | No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities)) |
 | `compression` | `bool` | `false` | Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression)) |
 | `ignored_columns_resolver` | `null\|callable` | `null` | Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object)) |
@@ -341,30 +341,37 @@ longer be matched with the new ones. Where to keep the secret: [The mask secret]
 
 ## 📦 Batch INSERT
 
-By default (`batch_size: 0`), each audit entry is written with its own `INSERT` statement as soon as it is produced.
-A positive `batch_size` buffers the audit entries of the database transaction being committed and writes them with
-multi-row `INSERT` statements, which saves round trips to the database when a transaction changes many entities:
+The audit entries of a database transaction can be written one `INSERT` statement each, as soon as they are produced,
+or buffered and written with multi-row `INSERT` statements, which saves round trips to the database when a transaction
+changes many entities. `batch_size` chooses:
+
+| `batch_size`       | Audit entries of a transaction                                                                     |
+|--------------------|----------------------------------------------------------------------------------------------------|
+| `'auto'` (default) | buffered by 500, unless something can read their `id` (below): then one `INSERT` each              |
+| `0`                | one `INSERT` each; the `id` of each entry is added to its `LifecycleEvent` payload                 |
+| `100` to `1000`    | buffered by that number, whatever reads them                                                       |
 
 ```php
 $configuration = new Configuration([
-    'batch_size' => 500,
+    'batch_size' => 0,      // one INSERT per audit entry, always
 ]);
 ```
 
 > [!TIP]
-> With 500 to 1,000 audited entities per flush, `batch_size: 500` made a flush 10 to 18 % faster on SQLite, 19 to
-> 51 % faster on MySQL and 44 to 67 % faster on PostgreSQL in our measurements: see [Performance](performance.md) for
-> the method, the full results and how to reproduce them.
+> With 500 to 1,000 audited entities per flush, buffering made a flush 10 to 18 % faster on SQLite, 19 to 51 % faster
+> on MySQL and 44 to 67 % faster on PostgreSQL in our measurements: see [Performance](performance.md) for the method,
+> the full results and how to reproduce them.
 
-**Why is it off by default?** Only because of the `id`: a `LifecycleEvent` listener, or another storage provider, that
-reads `$payload['id']` gets no `id` from a buffered entry (see below). If nothing in your application reads it, a
-positive `batch_size` is the largest speed-up available for flushes of many entities, and turning it on changes
-nothing else: the entries are written in the same database transaction, and a failure still fails the commit.
+**What `'auto'` looks at.** A buffered entry has no `id` yet when its `LifecycleEvent` is dispatched, so the provider
+buffers only when nothing could read that `id`. It writes the entries one by one when, at the commit:
+- a `LifecycleEvent` listener runs after the auditor's subscriber (priority below `AuditEventSubscriber::PRIORITY`,
+  -1,000,000, or at that priority), since the `id` is added to the payload when the subscriber persists the entry;
+- another storage provider is registered after this one, since it gets the payload once this provider has added the
+  `id`.
 
-| You read `$payload['id']` in a listener or another provider? | Recommended `batch_size`          |
-|---------------------------------------------------------------|-----------------------------------|
-| No                                                            | `500`                             |
-| Yes                                                           | `0` (default): the `id` is set    |
+A listener with the default priority runs before the subscriber and does not stop the buffering: it changes the payload
+before the entry is written, and has never seen the `id`. Code that reads `$event->getPayload()['id']` in another way
+(after dispatching a `LifecycleEvent` itself, for instance) should set `batch_size: 0`.
 
 - **When**: the buffered audit entries are written right before the `COMMIT` of the audited transaction, or as soon
   as `batch_size` entries are buffered. Values between `100` and `1000` are a good start: the larger the value, the

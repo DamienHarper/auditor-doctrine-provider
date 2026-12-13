@@ -24,6 +24,16 @@ final class Configuration implements ConfigurationInterface
      */
     public const int MASK_SECRET_MIN_LENGTH = 32;
 
+    /**
+     * Value of the "batch_size" option that buffers the audit entries unless something can read their id.
+     */
+    public const string BATCH_SIZE_AUTO = 'auto';
+
+    /**
+     * Batch size of the "auto" value.
+     */
+    public const int AUTO_BATCH_SIZE = 500;
+
     private ?DoctrineProvider $provider = null;
 
     private readonly string $tablePrefix;
@@ -48,6 +58,8 @@ final class Configuration implements ConfigurationInterface
     private readonly ?string $maskSecret;
 
     private readonly int $batchSize;
+
+    private readonly bool $batchSizeAuto;
 
     private readonly bool $compression;
 
@@ -119,7 +131,8 @@ final class Configuration implements ConfigurationInterface
         $this->utf8Convert = $config['utf8_convert'];
         $this->fullSnapshotOnRemove = $config['full_snapshot_on_remove'];
         $this->maskSecret = $config['mask_secret'];
-        $this->batchSize = $config['batch_size'];
+        $this->batchSizeAuto = self::BATCH_SIZE_AUTO === $config['batch_size'];
+        $this->batchSize = \is_int($config['batch_size']) ? $config['batch_size'] : self::AUTO_BATCH_SIZE;
         $this->skipDisabledEntities = $config['skip_disabled_entities'];
         $this->compression = $config['compression'];
         $this->storageMapper = $config['storage_mapper'];
@@ -246,14 +259,26 @@ final class Configuration implements ConfigurationInterface
     /**
      * Number of buffered audit entries that triggers writing them with multi-row INSERT statements.
      *
-     * 0 (the default) writes each audit entry with its own INSERT, as soon as it is produced. A positive value
-     * buffers the audit entries of the transaction being committed and writes them with multi-row INSERT statements
-     * right before the COMMIT, or as soon as this many entries are buffered; a statement holds at most the
-     * per-platform limit of rows.
+     * 0 writes each audit entry with its own INSERT, as soon as it is produced. A positive value buffers the audit
+     * entries of the transaction being committed and writes them with multi-row INSERT statements right before the
+     * COMMIT, or as soon as this many entries are buffered; a statement holds at most the per-platform limit of rows.
+     * With "auto" (the default), this returns AUTO_BATCH_SIZE even when the provider writes the entries one by one
+     * because something can read their id: isBatchSizeAuto() tells the two cases apart, and the provider decides at
+     * each database transaction.
      */
     public function getBatchSize(): int
     {
         return $this->batchSize;
+    }
+
+    /**
+     * Whether `batch_size` is "auto" (the default): the audit entries of a transaction are buffered by batches of
+     * AUTO_BATCH_SIZE unless a LifecycleEvent listener runs after the auditor's subscriber, or a storage provider is
+     * registered after this one, since they could read the id of a persisted entry; they are written one by one then.
+     */
+    public function isBatchSizeAuto(): bool
+    {
+        return $this->batchSizeAuto;
     }
 
     /**
@@ -729,7 +754,7 @@ final class Configuration implements ConfigurationInterface
                 'utf8_convert' => false,
                 'full_snapshot_on_remove' => false,
                 'mask_secret' => null,
-                'batch_size' => 0,
+                'batch_size' => self::BATCH_SIZE_AUTO,
                 'skip_disabled_entities' => false,
                 'compression' => false,
                 'ignored_columns_resolver' => null,
@@ -749,8 +774,8 @@ final class Configuration implements ConfigurationInterface
             ->setAllowedTypes('full_snapshot_on_remove', 'bool')
             ->setAllowedTypes('mask_secret', ['null', 'string'])
             ->setAllowedValues('mask_secret', static fn (?string $value): bool => null === $value || mb_strlen($value, '8bit') >= self::MASK_SECRET_MIN_LENGTH)
-            ->setAllowedTypes('batch_size', 'int')
-            ->setAllowedValues('batch_size', static fn (int $value): bool => $value >= 0)
+            ->setAllowedTypes('batch_size', ['int', 'string'])
+            ->setAllowedValues('batch_size', static fn (int|string $value): bool => \is_int($value) ? $value >= 0 : self::BATCH_SIZE_AUTO === $value)
             ->setAllowedTypes('skip_disabled_entities', 'bool')
             ->setAllowedTypes('compression', 'bool')
             ->setAllowedTypes('ignored_columns_resolver', ['null', 'callable'])
@@ -769,7 +794,7 @@ final class Configuration implements ConfigurationInterface
             ->setInfo('utf8_convert', 'Converts string values to UTF-8 before storing them (see [UTF-8 Conversion](#-utf-8-conversion))')
             ->setInfo('full_snapshot_on_remove', 'Records every audited field of a removed entity (see [Full Snapshot on Remove](#-full-snapshot-on-remove))')
             ->setInfo('mask_secret', 'Secret of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` fields, at least 32 bytes (see [Masked Values](#-masked-values))')
-            ->setInfo('batch_size', 'Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry (see [Batch INSERT](#-batch-insert))')
+            ->setInfo('batch_size', "Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert))")
             ->setInfo('skip_disabled_entities', 'No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities))')
             ->setInfo('compression', 'Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression))')
             ->setInfo('ignored_columns_resolver', 'Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object))')

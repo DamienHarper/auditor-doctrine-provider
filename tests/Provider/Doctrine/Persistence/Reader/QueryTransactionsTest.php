@@ -274,6 +274,107 @@ final class QueryTransactionsTest extends TestCase
         $this->assertSame(\array_slice($expected, 0, 20), $this->describe($query->transactions(20)));
     }
 
+    public function testPagesByCursor(): void
+    {
+        $query = $this->query(Post::class);
+        $connection = $query->getConnection();
+        $this->addTransactions($query, 30, '2099-01-01 00:00:00');
+        $entries = $this->query(Post::class)->execute();
+        $this->assertGreaterThan(40, \count($entries));
+
+        // two entries without transaction id, and an old transaction that wrote again later: its old entries come
+        // after the cursor of the transactions listed after it, and belong to the first page
+        $connection->executeStatement(\sprintf('UPDATE %s SET transaction_id = NULL WHERE id IN (%d, %d)', $query->getTable(), (int) $entries[3]->id, (int) $entries[40]->id));
+        $old = end($entries);
+        $connection->executeStatement(\sprintf("UPDATE %s SET created_at = '2100-01-01 00:00:00' WHERE id = %d", $query->getTable(), (int) $old->id));
+
+        foreach ([$this->query(Post::class), $this->query(Post::class)->addFilter(new SimpleFilter(Query::TYPE, ['insert', 'update']))] as $paged) {
+            $expected = $this->expected([$paged]);
+            foreach ([1, 3, 7] as $size) {
+                $this->assertSame($expected, $this->describe($this->readByCursor($paged, $size)), \sprintf('Pages of %d.', $size));
+            }
+        }
+    }
+
+    public function testCursorPagesOfALargeTable(): void
+    {
+        $query = $this->query(Post::class);
+        $this->addTransactions($query, 10_050);
+        $expected = $this->expected([$query]);
+        $summaries = $query->transactions(3, 9_993);
+
+        // each cursor at another place of a group of transactions of the same instant
+        foreach ($summaries as $index => $summary) {
+            $this->assertSame(\array_slice($expected, 9_994 + $index, 20), $this->describe($query->transactionsAfter($summary, 20)));
+        }
+
+        // a page larger than a batch of the walk, whose checks run by chunks
+        $this->assertSame(\array_slice($expected, 11, 1_500), $this->describe($query->transactionsAfter($query->transactions(1, 10)[0], 1_500)));
+
+        $last = $query->transactions(1, \count($expected) - 1);
+        $this->assertSame([], $query->transactionsAfter($last[0], 20), 'Nothing comes after the last transaction.');
+    }
+
+    public function testCursorPagesOfATableBeingMigrated(): void
+    {
+        $query = $this->query(Post::class);
+        $expected = $this->expected([$query]);
+        $converted = $expected[0][0];
+        $connection = $query->getConnection();
+        $connection->executeStatement(\sprintf('ALTER TABLE %s ADD transaction_hash VARCHAR(40) NULL', $query->getTable()));
+        $connection->executeStatement(\sprintf('UPDATE %s SET transaction_hash = transaction_id, transaction_id = NULL WHERE transaction_id <> ?', $query->getTable()), [$converted]);
+
+        $this->assertSame($expected, $this->describe($this->readByCursor($this->query(Post::class), 2)), 'The table is grouped.');
+    }
+
+    public function testCursorAfterAVeryLargeTransaction(): void
+    {
+        // the walk after the cursor meets the 3,600 entries of the cursor's transaction first: it groups the table
+        $query = $this->query(Post::class);
+        $this->addTransactions($query, 3_600, '2099-01-01 00:00:00', mb_str_pad('LARGE', 26, '0'));
+        $expected = $this->expected([$query]);
+        $first = $query->transactions(1);
+
+        $this->assertSame(\array_slice($expected, 1, 20), $this->describe($query->transactionsAfter($first[0], 20)));
+    }
+
+    public function testCursorOfATransactionGone(): void
+    {
+        $query = $this->query(Post::class);
+        $expected = $this->expected([$query]);
+        $cursor = $query->transactions(1, 1)[0];
+        $query->getConnection()->executeStatement(\sprintf('DELETE FROM %s WHERE transaction_id = ?', $query->getTable()), [$cursor->transactionId]);
+
+        $this->assertSame(\array_slice($expected, 2, 2), $this->describe($query->transactionsAfter($cursor, 2)), 'The cursor stands at its date.');
+    }
+
+    public function testCursorOfATransactionWrittenSince(): void
+    {
+        // the transaction of the cursor writes again after its page was read: the cursor stays where it was listed
+        $query = $this->query(Post::class);
+        $expected = $this->expected([$query]);
+        $cursor = $query->transactions(1, 1)[0];
+        $query->getConnection()->executeStatement(\sprintf("UPDATE %s SET created_at = '2100-01-01 00:00:00' WHERE transaction_id = ?", $query->getTable()), [$cursor->transactionId]);
+
+        $this->assertSame(\array_slice($expected, 2, 3), $this->describe($query->transactionsAfter($cursor, 3)));
+    }
+
+    public function testCursorOfAnotherTable(): void
+    {
+        $query = $this->query(Post::class);
+
+        $this->expectException(InvalidArgumentException::class);
+        $query->transactionsAfter(new TransactionSummary(null, 1, 'comment_audit', new \DateTimeImmutable(), 1), 2);
+    }
+
+    public function testInvalidCursorPage(): void
+    {
+        $query = $this->query(Post::class);
+
+        $this->expectException(InvalidArgumentException::class);
+        $query->transactionsAfter($query->transactions(1)[0], 0);
+    }
+
     public function testTransactionsByDay(): void
     {
         // the entries of the fixtures spread over two days, every other one on the second: a transaction that writes on
@@ -368,6 +469,24 @@ final class QueryTransactionsTest extends TestCase
         uksort($transactions, static fn (string $a, string $b): int => $order[$b] <=> $order[$a]);
 
         return array_values($transactions);
+    }
+
+    /**
+     * Reads every transaction of the query by pages of $size, each one after the last transaction of the previous one.
+     *
+     * @return list<TransactionSummary>
+     */
+    private function readByCursor(Query $query, int $size): array
+    {
+        $summaries = $query->transactions($size);
+        $page = $summaries;
+        while (\count($page) === $size) {
+            $this->assertLessThan(1_000, \count($summaries), 'The pages come to an end.');
+            $page = $query->transactionsAfter($page[$size - 1], $size);
+            $summaries = [...$summaries, ...$page];
+        }
+
+        return $summaries;
     }
 
     /**

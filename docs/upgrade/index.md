@@ -12,6 +12,7 @@ This section contains the upgrade guides between versions.
 
 - ⬆️ [Upgrading to 2.0](v2.md) - From 1.x to 2.0
 - ⬆️ Upgrading to 2.1 - From 2.0 to 2.1, below
+- ⬆️ Upgrading to 2.2 - From 2.1 to 2.2, below
 
 ## ⬆️ Upgrading to 2.1
 
@@ -53,6 +54,28 @@ Each triggers an `E_USER_DEPRECATED` and will throw or be removed in 3.0:
 
 `Reader` implements the core read contract `DH\Auditor\Reader\AuditReaderInterface` (see
 [Querying](../querying/index.md)).
+
+## ⬆️ Upgrading to 2.2
+
+2.2 needs no schema change: update the packages, then check the points below.
+
+### Behaviour changes
+
+- **`batch_size` defaults to `'auto'`** (it was `0`): the audit entries of a database transaction are written with
+  multi-row `INSERT` statements, by 500, unless a `LifecycleEvent` listener runs after the auditor's subscriber or a
+  storage provider is registered after this one; they are then written one by one, as before. A listener that runs
+  before the subscriber (any priority above `AuditEventSubscriber::PRIORITY`, the default `0` included) no longer finds
+  the `id` in the payload: give it a lower priority, or set `batch_size` to `0` (see
+  [Batch INSERT](../providers/doctrine/configuration.md#-batch-insert)).
+- **`Query::iterate()`** reads the rows by batches of 1,000 instead of one statement when the order ends with the id
+  (the default order does), on SQLite, MySQL, MariaDB and PostgreSQL: rows written while the iteration runs can be read
+  too; run it in a `REPEATABLE READ` transaction for a fixed view (see
+  [Executing a Query](../querying/index.md#-executing-a-query)).
+
+### New
+
+`Query::transactionsAfter()` reads the page of transactions after a `TransactionSummary`, at the cost of the page
+instead of the offset (see [Pages of transactions](../querying/index.md#pages-of-transactions)).
 
 ## 📋 Version Support
 

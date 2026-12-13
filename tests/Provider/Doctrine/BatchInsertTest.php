@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace DH\Auditor\Tests\Provider\Doctrine;
 
 use DH\Auditor\Event\LifecycleEvent;
+use DH\Auditor\EventSubscriber\AuditEventSubscriber;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditInsertBuffer;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Provider\Doctrine\Service\StorageService;
+use DH\Auditor\Provider\ProviderInterface;
 use DH\Auditor\Provider\Service\StorageServiceInterface;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
@@ -36,7 +38,7 @@ final class BatchInsertTest extends TestCase
 {
     use SchemaSetupTrait;
 
-    private int $batchSize = 3;
+    private int|string $batchSize = 3;
 
     #[DataProvider('provideBatchedAuditEntriesAreIdenticalToUnbatchedOnesCases')]
     public function testBatchedAuditEntriesAreIdenticalToUnbatchedOnes(int $batchSize): void
@@ -108,6 +110,90 @@ final class BatchInsertTest extends TestCase
         $event = $this->event('direct');
         $this->provider->persist($event);
         $this->assertArrayHasKey('id', $event->getPayload(), 'The buffer is no longer used once the transaction is committed.');
+    }
+
+    public function testAutoBatchSizeBuffersWhenNothingCanReadTheIds(): void
+    {
+        $this->useProviderWithBatchSize('auto');
+        $events = $this->recordEvents();
+        $this->flushTwoAuthors();
+
+        $this->assertCount(2, $events);
+        foreach ($events as $event) {
+            $this->assertArrayNotHasKey('id', $event->getPayload(), 'A listener that runs before the auditor cannot read the id: the entries are buffered.');
+        }
+
+        $this->assertCount(2, $this->auditedObjectIds(Author::class));
+    }
+
+    #[DataProvider('provideAutoBatchSizeWritesOneByOneForALaterListenerCases')]
+    public function testAutoBatchSizeWritesOneByOneForALaterListener(int $priority): void
+    {
+        $this->useProviderWithBatchSize('auto');
+        $events = $this->recordEvents();
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(LifecycleEvent::class, static function (): void {}, $priority);
+        $this->flushTwoAuthors();
+
+        $this->assertCount(2, $events);
+        foreach ($events as $event) {
+            $this->assertArrayHasKey('id', $event->getPayload(), 'A listener that runs after the auditor could read the id.');
+        }
+    }
+
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function provideAutoBatchSizeWritesOneByOneForALaterListenerCases(): iterable
+    {
+        yield 'after the auditor' => [AuditEventSubscriber::PRIORITY - 1];
+
+        yield 'at the priority of the auditor, registered after it' => [AuditEventSubscriber::PRIORITY];
+    }
+
+    public function testAutoBatchSizeWritesOneByOneWhenTheAuditorIsNotListed(): void
+    {
+        $this->useProviderWithBatchSize('auto');
+        $events = $this->recordEvents();
+        $dispatcher = $this->provider->getAuditor()->getEventDispatcher();
+        $subscribers = array_filter($dispatcher->getListeners(LifecycleEvent::class), static fn (mixed $listener): bool => $listener instanceof AuditEventSubscriber);
+        $this->assertCount(1, $subscribers);
+        $subscriber = reset($subscribers);
+        // a decorator, as the Symfony profiler wraps the listeners while it dispatches
+        $dispatcher->removeListener(LifecycleEvent::class, $subscriber);
+        $dispatcher->addListener(LifecycleEvent::class, static function (LifecycleEvent $event) use ($subscriber): void {
+            $subscriber($event);
+        }, AuditEventSubscriber::PRIORITY);
+        $this->flushTwoAuthors();
+
+        $this->assertCount(2, $events);
+        foreach ($events as $event) {
+            $this->assertArrayHasKey('id', $event->getPayload(), 'Nothing tells which listeners run after the auditor.');
+        }
+    }
+
+    public function testAutoBatchSizeWritesOneByOneForALaterStorageProvider(): void
+    {
+        $this->useProviderWithBatchSize('auto');
+        $events = $this->recordEvents();
+        $other = $this->createStub(ProviderInterface::class);
+        $other->method('supportsStorage')->willReturn(true);
+        $auditor = $this->provider->getAuditor();
+        $auditor->registerProvider($other);
+        $this->flushTwoAuthors();
+
+        $this->assertCount(2, $events);
+        foreach ($events as $event) {
+            $this->assertArrayHasKey('id', $event->getPayload(), 'A storage provider registered after this one could read the id.');
+        }
+
+        $auditor->disableStorage($other);
+        $events->exchangeArray([]);
+        $this->flushTwoAuthors();
+
+        $this->assertCount(2, $events);
+        foreach ($events as $event) {
+            $this->assertArrayNotHasKey('id', $event->getPayload(), 'A provider that does not store reads nothing.');
+        }
     }
 
     public function testTheBufferIsNoLongerUsedAfterAFailure(): void
@@ -359,6 +445,34 @@ final class BatchInsertTest extends TestCase
         $this->assertSame($this->lastAuditId(Author::class), $event->getPayload()['id'] ?? null);
     }
 
+    public function testARestoredBufferKeepsTheBatchSizeOfItsCommit(): void
+    {
+        $this->useProviderWithBatchSize('auto');
+        $outer = new AuditInsertBuffer();
+        $this->assertNull($this->provider->useInsertBuffer($outer));
+
+        // a listener added while the outer commit is processed, before a nested commit
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(LifecycleEvent::class, static function (): void {}, AuditEventSubscriber::PRIORITY - 1);
+        $inner = new AuditInsertBuffer();
+        $this->assertSame($outer, $this->provider->useInsertBuffer($inner));
+        $nested = $this->event('1');
+        $this->provider->persist($nested);
+        $this->assertCount(0, $inner);
+        $this->assertArrayHasKey('id', $nested->getPayload(), 'The nested commit sees the new listener.');
+
+        $this->assertSame($inner, $this->provider->useInsertBuffer($outer));
+        $this->provider->persist($this->event('2'));
+        $this->assertCount(1, $outer, 'The outer commit goes on with the batch size it started with.');
+
+        $this->assertSame($outer, $this->provider->useInsertBuffer(null));
+        $outer->flush();
+        $this->provider->useInsertBuffer($outer);
+        $next = $this->event('3');
+        $this->provider->persist($next);
+        $this->assertCount(0, $outer);
+        $this->assertArrayHasKey('id', $next->getPayload(), 'The next commit chooses again.');
+    }
+
     public function testResetNeitherWritesNorDeactivatesTheBuffer(): void
     {
         $buffer = new AuditInsertBuffer();
@@ -390,7 +504,7 @@ final class BatchInsertTest extends TestCase
         $this->provider->getAuditor()->getConfiguration()->setUserProvider(static fn (): User => new User('1', 'dark.vador'));
     }
 
-    private function useProviderWithBatchSize(int $batchSize): void
+    private function useProviderWithBatchSize(int|string $batchSize): void
     {
         $this->tearDownEntitySchemas();
         $this->tearDownAuditSchemas();
@@ -416,6 +530,30 @@ final class BatchInsertTest extends TestCase
         }, -2_000_000);
 
         return $ids;
+    }
+
+    /**
+     * Records the audit events, with a listener that runs before the auditor (it cannot read the ids).
+     *
+     * @return \ArrayObject<int, LifecycleEvent>
+     */
+    private function recordEvents(): \ArrayObject
+    {
+        /** @var \ArrayObject<int, LifecycleEvent> $events */
+        $events = new \ArrayObject();
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(LifecycleEvent::class, static function (LifecycleEvent $event) use ($events): void {
+            $events[] = $event;
+        });
+
+        return $events;
+    }
+
+    private function flushTwoAuthors(): void
+    {
+        $em = $this->entityManager();
+        $em->persist(new Author()->setFullname('John Doe')->setEmail('john@example.com'));
+        $em->persist(new Author()->setFullname('Jane Doe')->setEmail('jane@example.com'));
+        $em->flush();
     }
 
     /**

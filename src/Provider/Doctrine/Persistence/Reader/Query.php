@@ -20,6 +20,8 @@ use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Query\QueryBuilder;
 use Doctrine\DBAL\Result;
 
@@ -92,6 +94,13 @@ final class Query implements QueryInterface
 
     private const int WALK_MAX_BATCH = 20_000;
 
+    /**
+     * Rows iterate() reads per statement when it pages by keyset. MySQL and PostgreSQL send a whole result set to
+     * PHP before the first row is read: an export of 1,000,000 entries in one statement took 730 MB (MySQL) to 1 GB
+     * (PostgreSQL) of memory, about 5 MB by batches of 1,000, in the same time.
+     */
+    private const int ITERATE_BATCH = 1_000;
+
     private array $filters = [];
 
     /**
@@ -162,13 +171,48 @@ final class Query implements QueryInterface
      *
      * The 'created_at' field is a raw string — callers must convert it before calling Entry::fromArray().
      *
+     * When the order ends with the id (the default order of the reader does), the rows are read by batches of
+     * ITERATE_BATCH, each one starting after the last row of the previous batch, so that memory does not grow with
+     * the number of rows (on SQLite, MySQL, MariaDB and PostgreSQL). Each batch is a statement of its own: outside a
+     * transaction, rows written while the iteration runs are read when they sort after the last row read. Any other
+     * order is read in one statement.
+     *
      * @return \Generator<int, array<string, mixed>>
      */
     public function iterate(): \Generator
     {
-        $statement = $this->buildQueryBuilder(true)->executeQuery();
+        $keyset = $this->keysetColumns();
+        if (null === $keyset) {
+            yield from $this->buildQueryBuilder(true)->executeQuery()->iterateAssociative();
 
-        yield from $statement->iterateAssociative();
+            return;
+        }
+
+        $remaining = 0 < $this->limit ? $this->limit : PHP_INT_MAX;
+        $last = null;
+        $key = 0;
+        while (0 < $remaining) {
+            $batch = min(self::ITERATE_BATCH, $remaining);
+            $queryBuilder = $this->buildQueryBuilder(true)
+                ->setMaxResults($batch)
+                ->setFirstResult(null === $last ? $this->offset : 0)
+            ;
+            if (null !== $last) {
+                $this->afterRow($queryBuilder, $keyset, $last);
+            }
+
+            $rows = $queryBuilder->executeQuery()->fetchAllAssociative();
+            foreach ($rows as $row) {
+                yield $key++ => $row;
+            }
+
+            if (\count($rows) < $batch) {
+                return;
+            }
+
+            $remaining -= $batch;
+            $last = $rows[$batch - 1];
+        }
     }
 
     public function count(): int
@@ -194,6 +238,71 @@ final class Query implements QueryInterface
     public function transactions(int $limit, int $offset = 0): array
     {
         return self::transactionsOf([$this], $limit, $offset);
+    }
+
+    /**
+     * Returns the transactions that come after $after in the order of transactions(), most recent first: the next
+     * page of a list read by cursor ("older actions"), without offset. The walk starts at $after, so that a page is as
+     * fast at any depth as the first one (an offset beyond WALK_MAX_TRANSACTIONS groups the whole table: 6.2 s on
+     * MySQL 8.4 with 1,000,000 entries).
+     *
+     * The cursor stands where $after was listed: at its date (createdAt), then its transaction id (or its entry id, for
+     * an entry without transaction id). A transaction written or pruned since $after was read does not move it.
+     *
+     * @return list<TransactionSummary>
+     */
+    public function transactionsAfter(TransactionSummary $after, int $limit): array
+    {
+        if (1 > $limit) {
+            throw new InvalidArgumentException('The page size must be at least 1.');
+        }
+
+        if (null === $after->transactionId && null !== $after->table && $after->table !== $this->table) {
+            throw new InvalidArgumentException(\sprintf('The cursor is an entry of "%s", not of "%s".', $after->table, $this->table));
+        }
+
+        $cursor = [$this->rawDateOf($after), $after->transactionId ?? '', null === $after->transactionId ? ($after->entryId ?? 0) : 0];
+        if (!$this->isBeingMigrated()) {
+            $walked = $this->walkTransactionsAfter($cursor, $limit);
+            if (null !== $walked) {
+                return $walked;
+            }
+        }
+
+        $column = $this->transactionColumn();
+        $rows = $this->buildTransactionQueryBuilder()
+            ->select($this->transactionSelect().', MAX(at.created_at) AS last_at, COUNT(*) AS entries')
+            // entry_table grouped too: MySQL does not see that it depends on a grouped COALESCE() (table being migrated)
+            ->groupBy($column, $this->entryIdExpression(), $this->entryTableExpression())
+            // aggregates of the grouped expressions: neither MySQL nor PostgreSQL match the expressions themselves here
+            ->having(\sprintf(
+                "MAX(at.created_at) < :after_at OR (MAX(at.created_at) = :after_at AND (COALESCE(MAX(%1\$s), '') < :after_tx OR (COALESCE(MAX(%1\$s), '') = :after_tx AND COALESCE(MAX(%2\$s), 0) < :after_id)))",
+                $column,
+                $this->entryIdExpression(),
+            ))
+            ->setParameter('after_at', $cursor[0])
+            ->setParameter('after_tx', $cursor[1])
+            ->setParameter('after_id', $cursor[2], ParameterType::INTEGER)
+            ->orderBy('MAX(at.created_at)', 'DESC')
+            ->addOrderBy(\sprintf("COALESCE(MAX(%s), '')", $column), 'DESC')
+            ->addOrderBy('entry_id', 'DESC')
+            ->setMaxResults($limit)
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
+
+        return array_map(function (array $row): TransactionSummary {
+            $lastAt = $row['last_at'];
+            \assert(\is_string($lastAt));
+
+            return new TransactionSummary(
+                \is_scalar($row['tx'] ?? null) ? (string) $row['tx'] : null,
+                is_numeric($row['entry_id'] ?? null) ? (int) $row['entry_id'] : null,
+                \is_string($row['entry_table'] ?? null) ? $row['entry_table'] : null,
+                new \DateTimeImmutable($lastAt, $this->timezone),
+                is_numeric($row['entries']) ? (int) $row['entries'] : 0,
+            );
+        }, $rows);
     }
 
     /**
@@ -621,6 +730,89 @@ final class Query implements QueryInterface
         return $queryBuilder;
     }
 
+    /**
+     * Columns of the order of the query, when iterate() can page it by keyset: the order ends with the id (unique) and
+     * sorts on non-null columns only, on a platform of pagesByKeyset().
+     *
+     * @return null|non-empty-list<array{string, string, bool}> SQL expression, column, descending
+     */
+    private function keysetColumns(): ?array
+    {
+        if (self::ID !== array_key_last($this->orderBy) || !$this->pagesByKeyset()) {
+            return null;
+        }
+
+        $columns = [];
+        foreach ($this->orderBy as $field => $direction) {
+            $expression = match (true) {
+                self::ID === $field, self::CREATED_AT === $field => 'at.'.$field,
+                self::TRANSACTION_ID === $field && $this->nullTransactionIdAsEmpty => "COALESCE(at.transaction_id, '')",
+                default => null,
+            };
+            if (null === $expression) {
+                return null;
+            }
+
+            $columns[] = [$expression, $field, 'DESC' === $direction];
+        }
+
+        return $columns;
+    }
+
+    /**
+     * Keeps the rows that come after $row in the order of the query.
+     *
+     * @param non-empty-list<array{string, string, bool}> $keyset
+     * @param array<string, mixed>                        $row
+     */
+    private function afterRow(QueryBuilder $queryBuilder, array $keyset, array $row): void
+    {
+        $conditions = [];
+        foreach ($keyset as $index => [$expression, $field, $descending]) {
+            if (!\array_key_exists($field, $row)) {
+                throw new InvalidArgumentException(\sprintf('The rows of "%s" have no "%s" column to page by.', $this->table, $field));
+            }
+
+            $value = $row[$field];
+            if (self::ID === $field) {
+                $queryBuilder->setParameter('iterate_'.$index, is_numeric($value) ? (int) $value : 0, ParameterType::INTEGER);
+            } else {
+                $queryBuilder->setParameter('iterate_'.$index, \is_scalar($value) ? (string) $value : '');
+            }
+
+            $conditions[] = [\sprintf('%s %s :iterate_%d', $expression, $descending ? '<' : '>', $index), \sprintf('%s = :iterate_%d', $expression, $index)];
+        }
+
+        // a row comes after when it is past $row on a column and level with it on the columns before
+        $condition = array_pop($conditions)[0];
+        while ([] !== $conditions) {
+            [$past, $level] = array_pop($conditions);
+            $condition = \sprintf('%s OR (%s AND (%s))', $past, $level, $condition);
+        }
+
+        if (1 === \count($keyset)) {
+            $queryBuilder->andWhere($condition);
+
+            return;
+        }
+
+        [$expression, , $descending] = $keyset[0];
+
+        // the range on the first column alone first: PostgreSQL does not start an index scan from an OR
+        $queryBuilder->andWhere(\sprintf('%s %s :iterate_0 AND (%s)', $expression, $descending ? '<=' : '>=', $condition));
+    }
+
+    /**
+     * Platforms on which iterate() pages by keyset: they are tested, return the column names as they are written, and
+     * MySQL and PostgreSQL send a whole result set to PHP.
+     */
+    private function pagesByKeyset(): bool
+    {
+        $platform = $this->connection->getDatabasePlatform();
+
+        return $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform || $platform instanceof SQLitePlatform;
+    }
+
     private function hasFilters(): bool
     {
         return array_any([$this->filters, ...$this->constraints], static fn (array $group): bool => array_any($group, static fn (array $filters): bool => [] !== $filters));
@@ -907,6 +1099,155 @@ final class Query implements QueryInterface
             $batch = min($batch * 2, self::WALK_MAX_BATCH);
         }
 
+        return $this->summaries($found, $limit, $offset);
+    }
+
+    /**
+     * Walks the entries that come after the transaction $after (raw date of its most recent entry, transaction id or
+     * '', entry id or 0), most recent first, until $limit transactions are found. An entry of a transaction met first
+     * below the top of the walk belongs to a transaction listed before the cursor when the transaction has a more
+     * recent entry: each batch checks the most recent entry of the transactions it meets, on the transaction index.
+     * Null when the walk reads, or would read at the rate of the entries it keeps, more than WALK_MAX_ROWS entries.
+     *
+     * @param array{string, string, int} $after
+     *
+     * @return null|list<TransactionSummary>
+     */
+    private function walkTransactionsAfter(array $after, int $limit): ?array
+    {
+        $column = $this->transactionColumn();
+
+        /** @var array<string, array{?string, ?int, string}> $found transaction id or entry id => [transaction id, entry id, date] */
+        $found = [];
+
+        /** @var array<string, true> $skipped transactions listed before the cursor */
+        $skipped = [];
+        $last = [$after[0], PHP_INT_MAX];
+        $read = 0;
+        // entries of the transactions not listed before the cursor
+        $useful = 0;
+        $batch = self::WALK_FIRST_BATCH;
+        while (true) {
+            $rows = $this->buildTransactionQueryBuilder()
+                ->select(\sprintf('at.id, %s AS tx, at.created_at', $column))
+                // the range on created_at alone first: PostgreSQL does not start an index scan from an OR
+                ->andWhere('at.created_at <= :walk_at AND (at.created_at < :walk_at OR at.id < :walk_id)')
+                ->setParameter('walk_at', $last[0])
+                ->setParameter('walk_id', $last[1], ParameterType::INTEGER)
+                ->orderBy('at.created_at', 'DESC')
+                ->addOrderBy('at.id', 'DESC')
+                ->setMaxResults($batch)
+                ->executeQuery()
+                ->fetchAllNumeric()
+            ;
+
+            /** @var array<string, string> $met transactions met first in this batch => date of that entry */
+            $met = [];
+            foreach ($rows as $row) {
+                $createdAt = $row[2];
+                \assert(\is_string($createdAt));
+                $transactionId = \is_scalar($row[1]) ? (string) $row[1] : null;
+                $entryId = is_numeric($row[0]) ? (int) $row[0] : 0;
+                $last = [$createdAt, $entryId];
+                $key = null === $transactionId ? '#'.$entryId : '='.$transactionId;
+                if (isset($skipped[$key])) {
+                    continue;
+                }
+
+                ++$useful;
+                if (isset($found[$key])) {
+                    continue;
+                }
+
+                // the transactions of the cursor's instant listed up to the cursor
+                if ($createdAt === $after[0] && [$transactionId ?? '', null === $transactionId ? $entryId : 0] >= [$after[1], $after[2]]) {
+                    $skipped[$key] = true;
+
+                    continue;
+                }
+
+                $found[$key] = [$transactionId, null === $transactionId ? $entryId : null, $createdAt];
+                if (null !== $transactionId) {
+                    $met[$transactionId] = $createdAt;
+                }
+            }
+
+            // a transaction met below its most recent entry has been listed before the cursor
+            if ([] !== $met) {
+                $latest = [];
+                // by chunks: old SQLite versions bind at most 999 parameters
+                foreach (array_chunk(array_map(strval(...), array_keys($met)), 500) as $chunk) {
+                    $latest += $this->buildTransactionQueryBuilder()
+                        ->select(\sprintf('%s AS tx, MAX(at.created_at) AS last_at', $column))
+                        ->andWhere(\sprintf('%s IN (:walk_transactions)', $column))
+                        ->setParameter('walk_transactions', $chunk, ArrayParameterType::STRING)
+                        ->groupBy($column)
+                        ->executeQuery()
+                        ->fetchAllKeyValue()
+                    ;
+                }
+                foreach ($met as $transactionId => $createdAt) {
+                    if (($latest[$transactionId] ?? null) !== $createdAt) {
+                        unset($found['='.$transactionId]);
+                        $skipped['='.$transactionId] = true;
+                    }
+                }
+            }
+
+            $read += \count($rows);
+            if (\count($rows) < $batch) {
+                break;
+            }
+
+            // done once the instant of the last transaction of the page is read whole
+            $boundary = \count($found) >= $limit ? array_values($found)[$limit - 1][2] : null;
+            if (null !== $boundary && $last[0] !== $boundary) {
+                break;
+            }
+
+            if ($read >= self::WALK_MAX_ROWS || (null === $boundary && $useful * $limit > self::WALK_MAX_ROWS * \count($found))) {
+                return null;
+            }
+
+            $batch = min($batch * 2, self::WALK_MAX_BATCH);
+        }
+
+        return $this->summaries($found, $limit, 0);
+    }
+
+    /**
+     * Date of a transaction as the audit table stores it, so that the walk compares it with the stored dates as they
+     * are: SQLite compares them as strings, PostgreSQL trims the trailing zeros of their fractions.
+     */
+    private function rawDateOf(TransactionSummary $transaction): string
+    {
+        $date = $transaction->createdAt->setTimezone($this->timezone)->format('Y-m-d H:i:s.u');
+
+        // the most recent stored date up to that instant: the instant itself when an entry has it
+        $stored = $this->connection->createQueryBuilder()
+            ->select('at.created_at')
+            ->from($this->table, 'at')
+            ->where('at.created_at <= :cursor_at')
+            ->setParameter('cursor_at', $date)
+            ->orderBy('at.created_at', 'DESC')
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchOne()
+        ;
+
+        return \is_string($stored) && new \DateTimeImmutable($stored, $this->timezone)->format('Y-m-d H:i:s.u') === $date ? $stored : $date;
+    }
+
+    /**
+     * Sorts the transactions a walk found, keeps a page of them and counts their entries.
+     *
+     * @param array<string, array{?string, ?int, string}> $found
+     *
+     * @return list<TransactionSummary>
+     */
+    private function summaries(array $found, int $limit, int $offset): array
+    {
+        $column = $this->transactionColumn();
         $page = array_map(fn (array $transaction): array => [$transaction[0], $transaction[1], new \DateTimeImmutable($transaction[2], $this->timezone)], array_values($found));
         usort($page, static fn (array $a, array $b): int => [$b[2], $b[0] ?? '', $b[1] ?? 0] <=> [$a[2], $a[0] ?? '', $a[1] ?? 0]);
         $page = \array_slice($page, $offset, $limit);
