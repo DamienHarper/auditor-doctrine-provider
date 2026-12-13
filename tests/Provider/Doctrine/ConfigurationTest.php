@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Tests\Provider\Doctrine;
 
 use DH\Auditor\Attribute\Security;
+use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\AuditableButUnauditedEntity;
@@ -160,11 +161,28 @@ final class ConfigurationTest extends TestCase
         $this->assertSame(self::IGNORED, $configuration->getIgnoredColumns(), '"ignored_columns" are honored.');
     }
 
-    public function testBatchSizeIsDisabledByDefault(): void
+    public function testBatchSizeIsAutoByDefault(): void
     {
         $configuration = $this->createProviderConfiguration();
 
-        $this->assertSame(0, $configuration->getBatchSize(), '"batch_size" is 0 (one INSERT per audit entry) by default.');
+        $this->assertTrue($configuration->isBatchSizeAuto(), '"batch_size" is "auto" by default.');
+        $this->assertSame(Configuration::AUTO_BATCH_SIZE, $configuration->getBatchSize());
+    }
+
+    public function testAutoBatchSize(): void
+    {
+        $configuration = $this->createProviderConfiguration(['batch_size' => 'auto']);
+
+        $this->assertTrue($configuration->isBatchSizeAuto());
+        $this->assertSame(500, $configuration->getBatchSize());
+    }
+
+    public function testBatchSizeCanBeTurnedOff(): void
+    {
+        $configuration = $this->createProviderConfiguration(['batch_size' => 0]);
+
+        $this->assertFalse($configuration->isBatchSizeAuto());
+        $this->assertSame(0, $configuration->getBatchSize(), 'One INSERT per audit entry.');
     }
 
     public function testCustomBatchSize(): void
@@ -174,6 +192,7 @@ final class ConfigurationTest extends TestCase
         ]);
 
         $this->assertSame(500, $configuration->getBatchSize(), 'Custom "batch_size" is 500.');
+        $this->assertFalse($configuration->isBatchSizeAuto());
     }
 
     public function testNegativeBatchSizeIsRejected(): void

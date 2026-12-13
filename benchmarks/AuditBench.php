@@ -23,6 +23,10 @@ use PhpBench\Attributes as Bench;
  *
  * Adjust entity count:
  *   BENCH_N=200 vendor/bin/phpbench run benchmarks --report=default
+ *
+ * Each iteration starts with a warm-up flush (not measured) that loads the classes of the pipeline: without it, the
+ * class loading of a fresh process (about 10 ms) weighs on every iteration. The *WithoutAuditor subjects run the same
+ * flushes on an entity manager without auditor: the difference with their audited subject is the cost of auditing.
  */
 #[Bench\Iterations(5)]
 #[Bench\Revs(1)]
@@ -50,16 +54,23 @@ class AuditBench
         $this->setUpBase();
     }
 
+    public function setUpInsertWithoutAuditor(): void
+    {
+        $this->setUpBase(false);
+    }
+
     #[Bench\BeforeMethods(['setUpInsert'])]
     #[Bench\AfterMethods(['tearDownBase'])]
     public function benchInsert(): void
     {
-        for ($i = 0; $i < $this->n; ++$i) {
-            $author = new Author();
-            $author->setFullname("Author {$i}")->setEmail("author{$i}@bench.test");
-            $this->em->persist($author);
-        }
-        $this->em->flush();
+        $this->flushInsert();
+    }
+
+    #[Bench\BeforeMethods(['setUpInsertWithoutAuditor'])]
+    #[Bench\AfterMethods(['tearDownBase'])]
+    public function benchInsertWithoutAuditor(): void
+    {
+        $this->flushInsert();
     }
 
     // -------------------------------------------------------------------------
@@ -68,7 +79,17 @@ class AuditBench
 
     public function setUpUpdate(): void
     {
-        $this->setUpBase();
+        $this->prepareUpdate(true);
+    }
+
+    public function setUpUpdateWithoutAuditor(): void
+    {
+        $this->prepareUpdate(false);
+    }
+
+    private function prepareUpdate(bool $audited): void
+    {
+        $this->setUpBase($audited);
         $this->seedPosts();
         $this->em->flush();
     }
@@ -77,13 +98,14 @@ class AuditBench
     #[Bench\AfterMethods(['tearDownBase'])]
     public function benchUpdate(): void
     {
-        $now = new \DateTimeImmutable();
-        foreach ($this->posts as $i => $post) {
-            $post->setTitle("Updated Post {$i}")
-                 ->setBody("Updated body content for post number {$i}")
-                 ->setCreatedAt($now);
-        }
-        $this->em->flush();
+        $this->flushUpdate();
+    }
+
+    #[Bench\BeforeMethods(['setUpUpdateWithoutAuditor'])]
+    #[Bench\AfterMethods(['tearDownBase'])]
+    public function benchUpdateWithoutAuditor(): void
+    {
+        $this->flushUpdate();
     }
 
     // -------------------------------------------------------------------------
@@ -92,7 +114,17 @@ class AuditBench
 
     public function setUpRemove(): void
     {
-        $this->setUpBase();
+        $this->prepareRemove(true);
+    }
+
+    public function setUpRemoveWithoutAuditor(): void
+    {
+        $this->prepareRemove(false);
+    }
+
+    private function prepareRemove(bool $audited): void
+    {
+        $this->setUpBase($audited);
         $this->seedAuthors();   // Authors, not Posts — keep remove independent of update
         $this->em->flush();
     }
@@ -101,10 +133,14 @@ class AuditBench
     #[Bench\AfterMethods(['tearDownBase'])]
     public function benchRemove(): void
     {
-        foreach ($this->authors as $author) {
-            $this->em->remove($author);
-        }
-        $this->em->flush();
+        $this->flushRemove();
+    }
+
+    #[Bench\BeforeMethods(['setUpRemoveWithoutAuditor'])]
+    #[Bench\AfterMethods(['tearDownBase'])]
+    public function benchRemoveWithoutAuditor(): void
+    {
+        $this->flushRemove();
     }
 
     // -------------------------------------------------------------------------
@@ -113,7 +149,17 @@ class AuditBench
 
     public function setUpAssociate(): void
     {
-        $this->setUpBase();
+        $this->prepareAssociate(true);
+    }
+
+    public function setUpAssociateWithoutAuditor(): void
+    {
+        $this->prepareAssociate(false);
+    }
+
+    private function prepareAssociate(bool $audited): void
+    {
+        $this->setUpBase($audited);
         $this->seedPostsAndTags();
         $this->em->flush();
     }
@@ -122,11 +168,14 @@ class AuditBench
     #[Bench\AfterMethods(['tearDownBase'])]
     public function benchAssociate(): void
     {
-        $tagCount = \count($this->tags);
-        foreach ($this->posts as $i => $post) {
-            $post->addTag($this->tags[$i % $tagCount]);
-        }
-        $this->em->flush();
+        $this->flushAssociate();
+    }
+
+    #[Bench\BeforeMethods(['setUpAssociateWithoutAuditor'])]
+    #[Bench\AfterMethods(['tearDownBase'])]
+    public function benchAssociateWithoutAuditor(): void
+    {
+        $this->flushAssociate();
     }
 
     // -------------------------------------------------------------------------
@@ -205,22 +254,98 @@ class AuditBench
     }
 
     // -------------------------------------------------------------------------
+    //  Measured flushes, shared by the audited subjects and the subjects without auditor
+    // -------------------------------------------------------------------------
+
+    private function flushInsert(): void
+    {
+        for ($i = 0; $i < $this->n; ++$i) {
+            $author = new Author();
+            $author->setFullname("Author {$i}")->setEmail("author{$i}@bench.test");
+            $this->em->persist($author);
+        }
+        $this->em->flush();
+    }
+
+    private function flushUpdate(): void
+    {
+        $now = new \DateTimeImmutable();
+        foreach ($this->posts as $i => $post) {
+            $post->setTitle("Updated Post {$i}")
+                 ->setBody("Updated body content for post number {$i}")
+                 ->setCreatedAt($now);
+        }
+        $this->em->flush();
+    }
+
+    private function flushRemove(): void
+    {
+        foreach ($this->authors as $author) {
+            $this->em->remove($author);
+        }
+        $this->em->flush();
+    }
+
+    private function flushAssociate(): void
+    {
+        $tagCount = \count($this->tags);
+        foreach ($this->posts as $i => $post) {
+            $post->addTag($this->tags[$i % $tagCount]);
+        }
+        $this->em->flush();
+    }
+
+    // -------------------------------------------------------------------------
     //  Shared setup / teardown helpers
     // -------------------------------------------------------------------------
 
-    private function setUpBase(): void
+    /**
+     * @param bool $audited false builds the entity manager without auditor
+     */
+    private function setUpBase(bool $audited = true): void
     {
         $this->n       = max(1, (int) (getenv('BENCH_N') ?: 50));
         $this->authors = [];
         $this->posts   = [];
         $this->tags    = [];
 
-        $this->buildProvider();
-        $this->buildSchema();
+        $this->buildProvider($audited);
+        $this->buildSchema($audited);
+        $this->warmUp();
 
         // BENCH_SEED_ROWS=100000 writes into audit tables that already hold that many rows (index maintenance)
         $this->seedAuditRows(Author::class, max(0, (int) (getenv('BENCH_SEED_ROWS') ?: 0)));
         $this->seedAuditRows(Post::class, max(0, (int) (getenv('BENCH_SEED_ROWS') ?: 0)));
+    }
+
+    /**
+     * Inserts, updates, associates, dissociates and removes a few entities, then forgets them: the classes of the
+     * pipeline are loaded before the measured flush.
+     */
+    private function warmUp(): void
+    {
+        $author = new Author();
+        $author->setFullname('Warm-up')->setEmail('warm-up@bench.test');
+        $tag = new Tag();
+        $tag->setTitle('Warm-up');
+        $post = new Post();
+        $post->setTitle('Warm-up')->setBody('Warm-up')->setCreatedAt(new \DateTimeImmutable('2020-01-01'));
+        $this->em->persist($author);
+        $this->em->persist($tag);
+        $this->em->persist($post);
+        $this->em->flush();
+
+        $post->setTitle('Warmed up')->addTag($tag);
+        $this->em->flush();
+
+        $post->removeTag($tag);
+        $this->em->remove($author);
+        $this->em->flush();
+
+        $this->em->remove($post);
+        $this->em->remove($tag);
+        $this->em->flush();
+        $this->em->clear();
     }
 
     public function tearDownBase(): void

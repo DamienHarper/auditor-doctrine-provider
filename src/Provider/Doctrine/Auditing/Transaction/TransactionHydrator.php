@@ -13,6 +13,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\Transaction\TransactionHydratorTest;
 use DH\Auditor\Transaction\TransactionHydratorInterface;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Mapping\AssociationMapping;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\PersistentCollection;
 
@@ -29,6 +30,14 @@ final class TransactionHydrator implements TransactionHydratorInterface
     private array $inverseSideFields = [];
 
     private ?RootResolver $rootResolver = null;
+
+    /**
+     * Association mappings as arrays, built once per mapping: every change of an association shares one
+     * (copy-on-write) array instead of building its own copy.
+     *
+     * @var null|\WeakMap<AssociationMapping, array<string, mixed>>
+     */
+    private ?\WeakMap $mappingArrays = null;
 
     public function __construct(private DoctrineProvider $provider) {}
 
@@ -191,7 +200,7 @@ final class TransactionHydrator implements TransactionHydratorInterface
                     continue;
                 }
 
-                $mapping = $collectionMapping->toArray();
+                $mapping = $this->mappingArray($collectionMapping);
 
                 // The audit entry is written to the owner's audit table, so we only require
                 // the owner to be audited. Requiring the target to also be audited silently
@@ -238,7 +247,7 @@ final class TransactionHydrator implements TransactionHydratorInterface
                     continue;
                 }
 
-                $mapping = $collectionMapping->toArray();
+                $mapping = $this->mappingArray($collectionMapping);
 
                 /** @var object $entity */
                 foreach ($this->deletedCollectionElements($entityManager, $collection) as $entity) {
@@ -320,7 +329,7 @@ final class TransactionHydrator implements TransactionHydratorInterface
 
             foreach (array_intersect_key($changeset, $inverseSideFields) as $fieldName => [$old, $new]) {
                 $targetMeta = $entityManager->getClassMetadata($meta->getAssociationMapping($fieldName)->targetEntity);
-                $inverseMapping = $targetMeta->getAssociationMapping($inverseSideFields[$fieldName])->toArray();
+                $inverseMapping = $this->mappingArray($targetMeta->getAssociationMapping($inverseSideFields[$fieldName]));
 
                 // Dissociate from the old target when the association is removed or re-assigned.
                 if (null !== $old && $this->provider->isAudited($old)) {
@@ -378,7 +387,7 @@ final class TransactionHydrator implements TransactionHydratorInterface
                     continue;
                 }
 
-                $this->dissociate($transaction, $entityManager, $old, $entity, $targetMeta->getAssociationMapping($inversedBy)->toArray());
+                $this->dissociate($transaction, $entityManager, $old, $entity, $this->mappingArray($targetMeta->getAssociationMapping($inversedBy)));
             }
         }
     }
@@ -434,5 +443,15 @@ final class TransactionHydrator implements TransactionHydratorInterface
     private function isAuditedClassOrSubclass(ClassMetadata $meta): bool
     {
         return array_any([$meta->name, ...$meta->subClasses], fn (string $class): bool => $this->provider->isAudited($class));
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function mappingArray(AssociationMapping $mapping): array
+    {
+        $this->mappingArrays ??= new \WeakMap();
+
+        return $this->mappingArrays[$mapping] ??= $mapping->toArray();
     }
 }

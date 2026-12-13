@@ -6,6 +6,7 @@ namespace DH\Auditor\Provider\Doctrine;
 
 use DH\Auditor\Auditor;
 use DH\Auditor\Event\LifecycleEvent;
+use DH\Auditor\EventSubscriber\AuditEventSubscriber;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Exception\ProviderException;
 use DH\Auditor\Masking\MaskStrategy;
@@ -82,6 +83,19 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
      * buffered instead of being inserted one by one.
      */
     private ?AuditInsertBuffer $activeBuffer = null;
+
+    /**
+     * Batch size of the active buffer, chosen when the buffer is set (see Configuration::isBatchSizeAuto()).
+     */
+    private int $activeBatchSize = 0;
+
+    /**
+     * Buffers replaced by useInsertBuffer(), with their batch size, most recent last: a buffer restored once a nested
+     * commit is processed goes on with the size its first entries were written with.
+     *
+     * @var list<array{?AuditInsertBuffer, int}>
+     */
+    private array $replacedBuffers = [];
 
     /**
      * Root index rows already written for the current transaction id: an object with several entries in one
@@ -267,6 +281,17 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     public function useInsertBuffer(?AuditInsertBuffer $buffer): ?AuditInsertBuffer
     {
         $previous = $this->activeBuffer;
+        $last = array_key_last($this->replacedBuffers);
+        $replaced = null === $last ? null : $this->replacedBuffers[$last];
+        if (null !== $replaced && $replaced[0] === $buffer) {
+            // the buffer of a commit still being processed is restored
+            array_pop($this->replacedBuffers);
+            $this->activeBatchSize = $replaced[1];
+        } else {
+            $this->replacedBuffers[] = [$previous, $this->activeBatchSize];
+            $this->activeBatchSize = $buffer instanceof AuditInsertBuffer ? ($buffer->batchSize ?? $this->batchSize()) : 0;
+        }
+
         $this->activeBuffer = $buffer;
 
         return $previous;
@@ -282,7 +307,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
 
         \assert($this->configuration instanceof Configuration);   // helps PHPStan
         $buffer = $this->activeBuffer;
-        $batchSize = $buffer->batchSize ?? $this->configuration->getBatchSize();
+        $batchSize = $this->activeBatchSize;
         if ($batchSize > 0 && $buffer instanceof AuditInsertBuffer) {
             // written when the database transaction is committed: the id of the audit entry is not known yet
             try {
@@ -586,6 +611,55 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         $this->configuration->setEntities($merged);
 
         return $this;
+    }
+
+    /**
+     * Batch size of the audit entries of a transaction: the `batch_size` option, or with "auto", AUTO_BATCH_SIZE unless
+     * something could read the id of a persisted entry, which a buffered entry does not have.
+     */
+    private function batchSize(): int
+    {
+        \assert($this->configuration instanceof Configuration);   // helps PHPStan
+        if (!$this->configuration->isBatchSizeAuto()) {
+            return $this->configuration->getBatchSize();
+        }
+
+        return $this->canReadEntryIds() ? 0 : $this->configuration->getBatchSize();
+    }
+
+    /**
+     * Whether a LifecycleEvent listener runs after the auditor's subscriber, which persists the entries, or a storage
+     * provider persists them after this one: both get the payload once this provider has added the id to it. Listeners
+     * are compared by their position in the sorted list, so that one of the same priority added later counts too.
+     */
+    private function canReadEntryIds(): bool
+    {
+        $auditor = $this->getAuditor();
+        $subscriberSeen = false;
+        foreach ($auditor->getEventDispatcher()->getListeners(LifecycleEvent::class) as $listener) {
+            if ($subscriberSeen) {
+                return true;
+            }
+
+            $subscriberSeen = $listener instanceof AuditEventSubscriber || (\is_array($listener) && ($listener[0] ?? null) instanceof AuditEventSubscriber);
+        }
+
+        if (!$subscriberSeen) {
+            // the subscriber is not listed as such (a listener wrapped by a decorator, such as the TraceableEventDispatcher
+            // of the Symfony profiler while it dispatches): nothing tells when the other listeners run
+            return true;
+        }
+
+        $after = false;
+        foreach ($auditor->getProviders() as $provider) {
+            if ($provider === $this) {
+                $after = true;
+            } elseif ($after && $provider->supportsStorage() && $auditor->isStorageEnabled($provider)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
