@@ -385,7 +385,9 @@ before the entry is written, and has never seen the `id`. Code that reads `$even
   of your largest audit entry (as with `batch_size: 0`).
 - **A single row**: a statement of one row (the flush of a single entity, mostly) runs a single-row `INSERT` prepared
   once per connection and table and kept across transactions, as with `batch_size: 0`: on PostgreSQL, whose driver
-  prepares statements on the server, preparing a statement for every flush cost two more round trips (2.2.0).
+  prepares statements on the server, preparing a statement for every flush cost two more round trips (2.2.0). At most
+  100 such statements are kept (the least recently used is dropped first), and those of a connection closed or
+  reconnected since are dropped at the next audit write.
 - **No `id` in the payload**: the `LifecycleEvent` payload of a buffered audit entry has no `id` key, since the entry is
   not written yet when it is persisted. With `batch_size: 0`, the provider adds the `id` of the inserted row to the
   payload once the entry is written (on PostgreSQL, through `INSERT … RETURNING id`, in the same round trip).

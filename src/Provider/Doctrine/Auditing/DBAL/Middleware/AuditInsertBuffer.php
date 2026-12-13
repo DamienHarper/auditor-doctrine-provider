@@ -22,7 +22,9 @@ use Doctrine\DBAL\Statement;
  *
  * A statement of a single row (a flush of one entity, mostly) runs a single-row statement the buffer keeps prepared per
  * connection and table across transactions: on PostgreSQL, whose driver prepares statements on the server, preparing
- * and deallocating a statement for each flush costs more than the multi-row INSERT saves.
+ * and deallocating a statement for each flush costs more than the multi-row INSERT saves. A kept statement holds its
+ * native connection open: the statements of a connection closed or reconnected since are dropped by the next write
+ * (or DoctrineProvider::reset()), and at most MAX_ROW_STATEMENTS are kept, the least recently used dropped first.
  *
  * @internal
  *
@@ -87,6 +89,12 @@ final class AuditInsertBuffer implements \Countable
     private const int MAX_BYTES = 1_024 * 1_024;
 
     /**
+     * Single-row statements kept at most, so that the prepared statements of a server (MySQL's
+     * max_prepared_stmt_count is shared by all its connections) stay bounded whatever the number of audit tables.
+     */
+    private const int MAX_ROW_STATEMENTS = 100;
+
+    /**
      * Buffered rows grouped by connection and audit table, in the order of their first row.
      *
      * @var array<string, array{Connection, string, list<list<mixed>>, list<string>}>
@@ -99,7 +107,7 @@ final class AuditInsertBuffer implements \Countable
 
     /**
      * Single-row INSERT statements, with the native connection they were prepared on and their columns, by connection
-     * and table.
+     * and table, the most recently used last.
      *
      * @var array<string, array{Connection, object, list<string>, Statement}>
      */
@@ -212,6 +220,9 @@ final class AuditInsertBuffer implements \Countable
         $groups = $this->groups;
         $this->groups = [];
         $this->count = 0;
+        if ([] !== $this->rowStatements) {
+            $this->forgetStatementsOfClosedConnections();
+        }
 
         foreach ($groups as [$connection, $auditTable, $rows, $columns]) {
             $platform = $connection->getDatabasePlatform();
@@ -226,6 +237,9 @@ final class AuditInsertBuffer implements \Countable
                     }
 
                     $statement->executeStatement();
+                    foreach (array_keys($chunk[0]) as $index) {
+                        $statement->bindValue($index + 1, null);  // the kept statement does not keep the values alive
+                    }
 
                     continue;
                 }
@@ -252,22 +266,29 @@ final class AuditInsertBuffer implements \Countable
     private function rowStatement(Connection $connection, string $table, array $columns, string $placeholders): Statement
     {
         $key = spl_object_id($connection).'.'.$table;  // a cached statement keeps its connection: the id is not reused meanwhile
-        $native = $connection->getNativeConnection();
         $cached = $this->rowStatements[$key] ?? null;
-        if (null !== $cached && $cached[1] === $native && $cached[2] === $columns) {
+        unset($this->rowStatements[$key]);
+        if (null !== $cached && $cached[1] === $connection->getNativeConnection() && $cached[2] === $columns) {
+            $this->rowStatements[$key] = $cached;
+
             return $cached[3];
         }
 
-        $this->forgetStatementsOfClosedConnections();
         $statement = $connection->prepare(\sprintf('INSERT INTO %s (%s) VALUES %s', $table, implode(', ', $columns), $placeholders));
-        $this->rowStatements[$key] = [$connection, $native, $columns, $statement];
+        if (\count($this->rowStatements) >= self::MAX_ROW_STATEMENTS) {
+            unset($this->rowStatements[array_key_first($this->rowStatements)]);
+        }
+
+        // read once prepared: a primary/replica connection prepares on the primary
+        $this->rowStatements[$key] = [$connection, $connection->getNativeConnection(), $columns, $statement];
 
         return $statement;
     }
 
     /**
      * Drops the statements prepared on a native connection that their connection no longer uses (closed, or replaced
-     * by a reconnection): a statement keeps its native connection, and so the database connection, open.
+     * by a reconnection): a statement keeps its native connection, and so the database connection, open. A closed
+     * connection is not opened again.
      */
     private function forgetStatementsOfClosedConnections(): void
     {

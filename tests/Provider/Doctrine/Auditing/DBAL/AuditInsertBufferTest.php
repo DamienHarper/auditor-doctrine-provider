@@ -13,6 +13,7 @@ use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\DBAL\Statement;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -107,7 +108,7 @@ final class AuditInsertBufferTest extends TestCase
     /**
      * A kept statement holds its native connection, and so the database connection, open.
      */
-    public function testTheStatementsOfAClosedConnectionAreDroppedAtTheNextPrepare(): void
+    public function testTheStatementsOfAClosedConnectionAreDroppedAtTheNextWrite(): void
     {
         $path = tempnam(sys_get_temp_dir(), 'auditor');
         $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $path]);
@@ -132,7 +133,7 @@ final class AuditInsertBufferTest extends TestCase
         }
     }
 
-    public function testTheStatementsOfAReplacedNativeConnectionAreDroppedAtTheNextPrepare(): void
+    public function testTheStatementsOfAReplacedNativeConnectionAreDroppedAtTheNextWrite(): void
     {
         $path = tempnam(sys_get_temp_dir(), 'auditor');
         $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $path]);
@@ -155,6 +156,39 @@ final class AuditInsertBufferTest extends TestCase
             $connection->close();
             unlink($path);
         }
+    }
+
+    public function testTheLeastRecentlyUsedStatementIsDroppedPastAHundred(): void
+    {
+        $prepared = new \ArrayObject();
+        $connection = $this->preparingConnection($prepared, new \ArrayObject());
+        $buffer = new AuditInsertBuffer();
+        $write = static function (string $table) use ($buffer, $connection): void {
+            $buffer->add($connection, $table, ['1'], 100, ['object_id']);
+            $buffer->flush();
+        };
+
+        for ($i = 0; $i < 100; ++$i) {
+            $write('t'.$i.'_audit');
+        }
+
+        $write('t0_audit');   // used again: t1 is now the least recently used
+        $write('t100_audit'); // drops t1
+        $write('t0_audit');
+        $this->assertCount(101, $prepared);
+
+        $write('t1_audit');
+        $this->assertCount(102, $prepared, 'The statement of t1 was dropped.');
+    }
+
+    public function testAKeptStatementDoesNotKeepTheValuesOfItsLastRow(): void
+    {
+        $bound = new \ArrayObject();
+        $buffer = new AuditInsertBuffer();
+        $buffer->add($this->preparingConnection(new \ArrayObject(), $bound), 'author_audit', $this->row('1'), 100);
+        $buffer->flush();
+
+        $this->assertSame(array_fill(1, \count(AuditInsertBuffer::COLUMNS), null), $bound->getArrayCopy());
     }
 
     public function testAStatementIsPreparedAgainForOtherColumns(): void
@@ -473,6 +507,7 @@ final class AuditInsertBufferTest extends TestCase
         $connection = $this->createStub(Connection::class);
         $connection->method('getDatabasePlatform')->willReturn($platform);
         $connection->method('getNativeConnection')->willReturn(new \stdClass());
+        $connection->method('isConnected')->willReturn(true);
         $connection->method('executeStatement')->willReturnCallback(static function (string $sql, array $params) use ($statements): int {
             $statements[] = [$sql, array_values($params)];
 
@@ -489,6 +524,31 @@ final class AuditInsertBufferTest extends TestCase
                 $values->exchangeArray([]);
 
                 return 1;
+            });
+
+            return $statement;
+        });
+
+        return $connection;
+    }
+
+    /**
+     * A connection on SQLite that records the SQL of the statements it prepares, and the values last bound to them.
+     *
+     * @param \ArrayObject<int, string> $prepared
+     * @param \ArrayObject<int, mixed>  $bound    by position
+     */
+    private function preparingConnection(\ArrayObject $prepared, \ArrayObject $bound): Connection
+    {
+        $connection = $this->createStub(Connection::class);
+        $connection->method('getDatabasePlatform')->willReturn(new SQLitePlatform());
+        $connection->method('getNativeConnection')->willReturn(new \stdClass());
+        $connection->method('isConnected')->willReturn(true);
+        $connection->method('prepare')->willReturnCallback(function (string $sql) use ($prepared, $bound): Statement {
+            $prepared[] = $sql;
+            $statement = $this->createStub(Statement::class);
+            $statement->method('bindValue')->willReturnCallback(static function (int $position, mixed $value) use ($bound): void {
+                $bound[$position] = $value;
             });
 
             return $statement;
