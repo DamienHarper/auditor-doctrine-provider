@@ -1,0 +1,413 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine;
+
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\StatementLog;
+use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
+use Doctrine\ORM\EntityManagerInterface;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Statements the auditing adds to a flush, per scenario and batch size: a guard against performance regressions.
+ *
+ * The counts are exact, on every platform: a change that adds a statement (a prepare() per entry, a read per entity)
+ * fails here before any benchmark shows it, and a change that removes one updates the expectation. Only the statements
+ * of the auditing are counted: those on the audit tables, and the reads (the scenarios read nothing themselves).
+ *
+ * @internal
+ */
+#[Small]
+final class StatementCountTest extends TestCase
+{
+    use SchemaSetupTrait;
+
+    private const int CHANGES = 3;
+
+    private int|string $batchSize = 0;
+
+    /**
+     * @var array<class-string, array<string, mixed>>
+     */
+    private array $entities = [];
+
+    private ?StatementLog $log = null;
+
+    protected function tearDown(): void
+    {
+        StatementLog::detach($this->nativeConnection());
+        $this->tearDownEntitySchemas();
+        $this->tearDownAuditSchemas();
+    }
+
+    /**
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideOneInsertCases')]
+    public function testOneInsert(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize);
+
+        $this->flushAuthors(1);
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideOneInsertCases(): iterable
+    {
+        $expected = ['INSERT author_audit' => self::statements(1, 1)];
+
+        yield 'batch_size 0' => [0, $expected];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, $expected];
+
+        yield 'batch_size 2' => [2, $expected];
+    }
+
+    /**
+     * One flush per entity, each in its own database transaction: the INSERT statement of the audit table is prepared
+     * once and executed for every flush.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideOneInsertPerFlushCases')]
+    public function testOneInsertPerFlush(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize);
+
+        for ($i = 1; $i <= self::CHANGES; ++$i) {
+            $this->flushAuthors(1);
+        }
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideOneInsertPerFlushCases(): iterable
+    {
+        $expected = ['INSERT author_audit' => self::statements(1, self::CHANGES)];
+
+        yield 'batch_size 0' => [0, $expected];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, $expected];
+
+        yield 'batch_size 2' => [2, $expected];
+    }
+
+    /**
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideInsertsInOneFlushCases')]
+    public function testInsertsInOneFlush(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize);
+
+        $this->flushAuthors(self::CHANGES);
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideInsertsInOneFlushCases(): iterable
+    {
+        // one statement per entry
+        yield 'batch_size 0' => [0, ['INSERT author_audit' => self::statements(1, self::CHANGES)]];
+
+        // one multi-row statement
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, ['INSERT author_audit' => self::statements(1, 1)]];
+
+        // two rows once the batch is full, the last one at the commit
+        yield 'batch_size 2' => [2, ['INSERT author_audit' => self::statements(2, 2)]];
+    }
+
+    /**
+     * Several flushes in one database transaction: the entries are written at its commit.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideInsertsInOneFlushCases')]
+    public function testFlushesInOneTransaction(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize);
+
+        $this->entityManager()->wrapInTransaction(function (): void {
+            for ($i = 1; $i <= self::CHANGES; ++$i) {
+                $this->flushAuthors(1);
+            }
+        });
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideChangesOfSeededEntitiesCases')]
+    public function testUpdatesInOneFlush(int|string $batchSize, array $expected): void
+    {
+        $authors = $this->seedAuthors($batchSize);
+
+        foreach ($authors as $author) {
+            $author->setFullname($author->getFullname().' Doe');
+        }
+
+        $this->entityManager()->flush();
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideChangesOfSeededEntitiesCases')]
+    public function testRemovalsInOneFlush(int|string $batchSize, array $expected): void
+    {
+        $authors = $this->seedAuthors($batchSize);
+
+        foreach ($authors as $author) {
+            $this->entityManager()->remove($author);
+        }
+
+        $this->entityManager()->flush();
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideChangesOfSeededEntitiesCases(): iterable
+    {
+        // the statement prepared for the entries of the seeding flush is reused
+        yield 'batch_size 0' => [0, ['INSERT author_audit' => self::statements(0, self::CHANGES)]];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, ['INSERT author_audit' => self::statements(1, 1)]];
+
+        yield 'batch_size 2' => [2, ['INSERT author_audit' => self::statements(2, 2)]];
+    }
+
+    /**
+     * An association is recorded on both sides.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideAssociationsInOneFlushCases')]
+    public function testAssociationsInOneFlush(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize);
+        $em = $this->entityManager();
+        $post = new Post()->setTitle('Post')->setBody('Body')->setCreatedAt(new \DateTimeImmutable('2020-01-17 22:17:34'));
+        $tags = [];
+        for ($i = 1; $i <= self::CHANGES; ++$i) {
+            $tags[] = new Tag()->setTitle('tag'.$i);
+        }
+
+        foreach ([$post, ...$tags] as $entity) {
+            $em->persist($entity);
+        }
+
+        $em->flush();
+        $this->record();
+
+        foreach ($tags as $tag) {
+            $post->addTag($tag);
+        }
+
+        $em->flush();
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideAssociationsInOneFlushCases(): iterable
+    {
+        // the statements prepared for the entries of the seeding flush are reused
+        yield 'batch_size 0' => [0, [
+            'INSERT post_audit' => self::statements(0, self::CHANGES),
+            'INSERT tag_audit' => self::statements(0, self::CHANGES),
+        ]];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, [
+            'INSERT post_audit' => self::statements(1, 1),
+            'INSERT tag_audit' => self::statements(1, 1),
+        ]];
+
+        yield 'batch_size 2' => [2, [
+            'INSERT post_audit' => self::statements(2, 2),
+            'INSERT tag_audit' => self::statements(2, 2),
+        ]];
+    }
+
+    /**
+     * Each entry of an entity with roots adds a row to the root index (the post records the association of each
+     * comment).
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideInsertsWithRootsInOneFlushCases')]
+    public function testInsertsWithRootsInOneFlush(int|string $batchSize, array $expected): void
+    {
+        $this->entities = [Comment::class => ['enabled' => true, 'roots' => ['post']]];
+        $this->useBatchSize($batchSize);
+        $em = $this->entityManager();
+        $post = new Post()->setTitle('Post')->setBody('Body')->setCreatedAt(new \DateTimeImmutable('2020-01-17 22:17:34'));
+        $em->persist($post);
+        $em->flush();
+        $this->record();
+
+        for ($i = 1; $i <= self::CHANGES; ++$i) {
+            $comment = new Comment()->setBody('Comment '.$i)->setAuthor('Author '.$i)->setCreatedAt(new \DateTimeImmutable('2020-01-17 22:17:34'));
+            $em->persist($comment->setPost($post));
+        }
+
+        $em->flush();
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideInsertsWithRootsInOneFlushCases(): iterable
+    {
+        yield 'batch_size 0' => [0, [
+            'INSERT audit_root' => self::statements(1, self::CHANGES),
+            'INSERT comment_audit' => self::statements(1, self::CHANGES),
+            'INSERT post_audit' => self::statements(0, self::CHANGES),
+        ]];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, [
+            'INSERT audit_root' => self::statements(1, 1),
+            'INSERT comment_audit' => self::statements(1, 1),
+            'INSERT post_audit' => self::statements(1, 1),
+        ]];
+
+        // an entry and its root row fill the batch: each of the three early flushes writes one row per table
+        yield 'batch_size 2' => [2, [
+            'INSERT audit_root' => self::statements(self::CHANGES, self::CHANGES),
+            'INSERT comment_audit' => self::statements(self::CHANGES, self::CHANGES),
+            'INSERT post_audit' => self::statements(2, 2),
+        ]];
+    }
+
+    /**
+     * @return array{prepared: int, executed: int}
+     */
+    private static function statements(int $prepared, int $executed): array
+    {
+        return ['prepared' => $prepared, 'executed' => $executed];
+    }
+
+    /**
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    private function assertStatements(array $expected): void
+    {
+        \assert($this->log instanceof StatementLog);
+        ksort($expected);
+        $this->assertSame($expected, $this->log->counts(
+            static fn (string $verb, string $table): bool => 'SELECT' === $verb || str_ends_with($table, '_audit') || 'audit_root' === $table
+        ));
+    }
+
+    /**
+     * A provider with this batch size and its schema, then the statements counted from now on (record() starts again).
+     */
+    private function useBatchSize(int|string $batchSize): void
+    {
+        $this->tearDownEntitySchemas();
+        $this->tearDownAuditSchemas();
+
+        $this->batchSize = $batchSize;
+        $this->createAndInitDoctrineProvider();
+        $this->configureEntities();
+        $this->setupEntitySchemas();
+        $this->setupAuditSchemas();
+
+        // attached before anything is prepared, record() or not: a statement keeps the class it was prepared with
+        $this->log = StatementLog::attach($this->nativeConnection());
+    }
+
+    /**
+     * Counts the statements from now on.
+     */
+    private function record(): void
+    {
+        \assert($this->log instanceof StatementLog);
+        $this->log->clear();
+    }
+
+    /**
+     * @return list<Author>
+     */
+    private function seedAuthors(int|string $batchSize): array
+    {
+        $this->useBatchSize($batchSize);
+        $authors = $this->flushAuthors(self::CHANGES);
+        $this->record();
+
+        return $authors;
+    }
+
+    /**
+     * @return list<Author>
+     */
+    private function flushAuthors(int $count): array
+    {
+        $em = $this->entityManager();
+        $authors = [];
+        for ($i = 1; $i <= $count; ++$i) {
+            $authors[] = $author = new Author()->setFullname('Author '.$i)->setEmail('author'.$i.'@example.com');
+            $em->persist($author);
+        }
+
+        $em->flush();
+
+        return $authors;
+    }
+
+    private function configureEntities(): void
+    {
+        $this->provider->getConfiguration()->setEntities($this->entities + [
+            Author::class => ['enabled' => true],
+            Post::class => ['enabled' => true],
+            Comment::class => ['enabled' => true],
+            Tag::class => ['enabled' => true],
+        ]);
+    }
+
+    private function createAndInitDoctrineProvider(): void
+    {
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration(['batch_size' => $this->batchSize]));
+    }
+
+    private function entityManager(): EntityManagerInterface
+    {
+        return $this->provider->getAuditingServiceForEntity(Author::class)->getEntityManager();
+    }
+
+    private function nativeConnection(): \PDO
+    {
+        $native = $this->entityManager()->getConnection()->getNativeConnection();
+        \assert($native instanceof \PDO);
+
+        return $native;
+    }
+}
