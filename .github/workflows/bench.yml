@@ -17,6 +17,7 @@ on:
       - 'benchmarks/**'
       - 'composer.json'
       - 'phpbench.json'
+      - 'tests/Provider/Doctrine/Fixtures/Entity/Standard/Blog/**'
       - '.github/workflows/bench.yml'
   workflow_dispatch:
     inputs:
@@ -146,9 +147,10 @@ jobs:
           BASE_REQUIRES: ${{ github.event_name == 'workflow_dispatch' && inputs.base_requires || '' }}
         run: |
           git -C head worktree add --detach ../base "$BASE"
-          # the same benchmarks, configuration and dependencies on both sides: only the code under test differs
-          for path in benchmarks phpbench.json composer.json; do
+          # the same benchmarks, fixtures, configuration and dependencies on both sides: only the code under test differs
+          for path in benchmarks tests/Provider/Doctrine/Fixtures/Entity/Standard/Blog phpbench.json composer.json; do
             rm -rf "base/$path"
+            mkdir -p "base/$(dirname "$path")"
             cp -R "head/$path" "base/$path"
           done
           if [ -n "$BASE_REQUIRES" ]; then
@@ -233,6 +235,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Download the reports
+        continue-on-error: true # no report when every benchmark job failed: the comment says so
         uses: actions/download-artifact@v8.0.2
         with:
           pattern: bench-report-*
