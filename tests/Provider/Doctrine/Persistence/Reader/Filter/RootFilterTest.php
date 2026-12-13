@@ -26,9 +26,9 @@ use PHPUnit\Framework\TestCase;
 final class RootFilterTest extends TestCase
 {
     #[DataProvider('provideSqlComparesRowValuesCases')]
-    public function testSqlComparesRowValues(AbstractPlatform $platform): void
+    public function testSqlComparesRowValues(AbstractPlatform $platform, string $serverVersion = '3.46.1'): void
     {
-        $query = new Query('post_audit', $this->connection($platform), 'UTC')->setRootIndexTable('audit_root');
+        $query = new Query('post_audit', $this->connection($platform, $serverVersion), 'UTC')->setRootIndexTable('audit_root');
         $filter = new RootFilter('App\Author', 7, ['author']);
 
         $this->assertSame(Query::ROOT, $filter->getName());
@@ -45,11 +45,13 @@ final class RootFilterTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{AbstractPlatform}>
+     * @return iterable<string, array{0: AbstractPlatform, 1?: string}>
      */
     public static function provideSqlComparesRowValuesCases(): iterable
     {
         yield 'SQLite' => [new SQLitePlatform()];
+
+        yield 'SQLite 3.15' => [new SQLitePlatform(), '3.15.0'];
 
         yield 'MySQL' => [new MySQLPlatform()];
 
@@ -58,9 +60,10 @@ final class RootFilterTest extends TestCase
         yield 'PostgreSQL' => [new PostgreSQLPlatform()];
     }
 
-    public function testSqlFallsBackToExistsElsewhere(): void
+    #[DataProvider('provideSqlFallsBackToExistsElsewhereCases')]
+    public function testSqlFallsBackToExistsElsewhere(AbstractPlatform $platform, string $serverVersion): void
     {
-        $query = new Query('post_audit', $this->connection(new SQLServerPlatform()), 'UTC')->setRootIndexTable('audit_root');
+        $query = new Query('post_audit', $this->connection($platform, $serverVersion), 'UTC')->setRootIndexTable('audit_root');
         $filter = new RootFilter('App\Author', 7);
 
         $data = $filter->getSQLForQuery($query);
@@ -71,6 +74,16 @@ final class RootFilterTest extends TestCase
         $this->assertSame(['App\Author', '7', 'post_audit'], array_values($data['params']));
 
         $this->assertRootPathSql($filter->getRootPathSQL($query)['sql']);
+    }
+
+    /**
+     * @return iterable<string, array{AbstractPlatform, string}>
+     */
+    public static function provideSqlFallsBackToExistsElsewhereCases(): iterable
+    {
+        yield 'SQL Server' => [new SQLServerPlatform(), '16.0'];
+
+        yield 'SQLite before 3.15' => [new SQLitePlatform(), '3.14.2'];
     }
 
     public function testTheRootIndexTableMustBeSet(): void
@@ -96,10 +109,11 @@ final class RootFilterTest extends TestCase
         );
     }
 
-    private function connection(AbstractPlatform $platform): Connection
+    private function connection(AbstractPlatform $platform, string $serverVersion): Connection
     {
         $connection = $this->createStub(Connection::class);
         $connection->method('getDatabasePlatform')->willReturn($platform);
+        $connection->method('getServerVersion')->willReturn($serverVersion);
 
         return $connection;
     }

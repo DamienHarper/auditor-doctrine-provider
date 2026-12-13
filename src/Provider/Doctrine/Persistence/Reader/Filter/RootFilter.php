@@ -22,6 +22,11 @@ use Doctrine\DBAL\Platforms\SQLitePlatform;
 final readonly class RootFilter implements QueryAwareFilterInterface
 {
     /**
+     * First SQLite version that compares row values: older ones get the EXISTS form.
+     */
+    private const string SQLITE_ROW_VALUES_VERSION = '3.15.0';
+
+    /**
      * @param list<string> $paths root paths to keep, all when empty
      */
     public function __construct(
@@ -84,13 +89,17 @@ final readonly class RootFilter implements QueryAwareFilterInterface
     }
 
     /**
-     * Whether the platform compares row values with IN: (a, b) IN (SELECT x, y …).
+     * Whether the platform compares row values with IN: (a, b) IN (SELECT x, y …), which SQLite does from 3.15.
      */
     private function supportsRowValues(Query $query): bool
     {
-        $platform = $query->getConnection()->getDatabasePlatform();
+        $connection = $query->getConnection();
+        $platform = $connection->getDatabasePlatform();
+        if ($platform instanceof SQLitePlatform) {
+            return version_compare($connection->getServerVersion(), self::SQLITE_ROW_VALUES_VERSION, '>=');
+        }
 
-        return $platform instanceof SQLitePlatform || $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform;
+        return $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform;
     }
 
     private function hash(): string

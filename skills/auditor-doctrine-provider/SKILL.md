@@ -88,7 +88,7 @@ $auditor->registerProvider($provider);
 | `ignored_columns` | `[]` | PHP **property** names never audited, all entities |
 | `entities` | `[]` | `FQCN => options` (below) |
 | `storage_mapper` | `null` | Callable (or invokable class name) `fn (string $entity, array $storageServices): StorageService` |
-| `batch_size` | `0` | > 0: multi-row INSERTs at commit (faster; payload then has no `id`) |
+| `batch_size` | `'auto'` | Multi-row INSERTs at commit by 500 unless a later `LifecycleEvent` listener or storage provider could read the `id`; `0` = one INSERT per entry; > 0 = that batch size (payload then has no `id`) |
 | `full_snapshot_on_remove` | `false` | `remove` entries record every audited field's last value |
 | `skip_disabled_entities` | `false` | No audit table for entities disabled by configuration |
 | `compression` | `false` | `JSON COMPRESSED` diffs/extra_data on MariaDB only |
@@ -252,7 +252,8 @@ $byEntity = $reader->getAuditsByTransactionId($ulid);   // [FQCN => list<Entry>]
 - `createQuery()` throws `AccessDeniedException` when the core `role_checker` denies the `view` role, and
   `InvalidArgumentException` for a non-audited entity. Single table inheritance: `'strict' => true` (default) keeps
   only the queried class.
-- `Query::iterate()` streams raw rows (`created_at` is a string) for large exports.
+- `Query::iterate()` streams raw rows (`created_at` is a string) for large exports, by batches of 1,000 (keyset on
+  SQLite, MySQL/MariaDB and PostgreSQL when the order ends with `id`, memory stays flat).
 
 ### Pages of transactions (actions)
 
@@ -277,7 +278,9 @@ $entries = $query->transactionEntries($ids);                    // same filters,
   (one query per table; a transaction that wrote in several tables counts once, twice across two connections).
 - Histories: `RootQuery::fetchTransactions($limit, after: $cursor)` returns a `RootPage` of exactly `$limit` whole
   actions (except the last page); `RootQuery::countTransactions()` counts them.
-- Without a selective filter, deep pages and `countTransactions()` cost a pass over the table.
+- Deep pages: `$query->transactionsAfter($lastSummaryOfThePage, 25)` returns the next page from a cursor (the last
+  `TransactionSummary` shown) at the cost of the page, not of the offset.
+- Without a selective filter, offset pages far from the top and `countTransactions()` cost a pass over the table.
 - Activity graph: `$query->countTransactionsByDay()` returns `['Y-m-d' => count]` (days of `created_at` as stored,
   ascending, days without any left out; a transaction spanning midnight counts on each of its days).
 
@@ -343,6 +346,8 @@ them best effort and logs failures to `$provider->setLogger($psrLogger)`.
 - Calling `json_decode()` on `$entry->extraData`, or reading `$entry->transactionHash` (removed in auditor 5.0, required by 2.x).
 - `new NullFilter(Query::JSON)`: there is no `json` column.
 - Reading `$payload['id']` in a `LifecycleEvent` listener with `batch_size > 0`: buffered entries have no id yet.
+  With `'auto'`, register the listener with a priority below `AuditEventSubscriber::PRIORITY` (or add it after the
+  auditor's subscriber at the same priority) so that the provider sees it and writes one by one.
 - Running `doctrine:schema:update --force` on 1.x audit tables before `audit:schema:migrate`: data loss.
 - Expecting the `extra_data_provider` to be called per entry: it is called once per flush; use a `LifecycleEvent`
   listener (`$event->entity`) for per-entity data.

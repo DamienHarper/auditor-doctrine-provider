@@ -13,7 +13,7 @@ of magnitude and to compare configurations, and measure your own workload before
 
 ## 📊 Summary
 
-- **2.0 with `batch_size: 0`** (the default) costs about the same as 1.2.1: from 10 % faster to 2 % slower on SQLite,
+- **2.0 with `batch_size: 0`** (the default until 2.1) costs about the same as 1.2.1: from 10 % faster to 2 % slower on SQLite,
   within ±3 % on PostgreSQL from 500 entities per flush. On MySQL, and with 50 entities per flush, the differences in
   either direction stay within the dispersion of the measurements.
 - **2.0 with `batch_size: 500`** writes the audit entries of a flush with multi-row `INSERT` statements. With 500 or
