@@ -104,6 +104,72 @@ final class AuditInsertBufferTest extends TestCase
         }
     }
 
+    /**
+     * A kept statement holds its native connection, and so the database connection, open.
+     */
+    public function testTheStatementsOfAClosedConnectionAreDroppedAtTheNextPrepare(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'auditor');
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $path]);
+
+        try {
+            $this->createAuditTable('author_audit', $connection);
+            $buffer = new AuditInsertBuffer();
+            $buffer->add($connection, 'author_audit', $this->row('1'), 100);
+            $buffer->flush();
+            $native = \WeakReference::create($connection->getNativeConnection());
+            $connection->close();
+
+            $buffer->add($this->connection, 'author_audit', $this->row('2'), 100);
+            $buffer->flush();
+            gc_collect_cycles();
+
+            $this->assertNull($native->get(), 'The native connection is released.');
+            $this->assertFalse($connection->isConnected(), 'The closed connection is not opened again.');
+        } finally {
+            $connection->close();
+            unlink($path);
+        }
+    }
+
+    public function testTheStatementsOfAReplacedNativeConnectionAreDroppedAtTheNextPrepare(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'auditor');
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $path]);
+
+        try {
+            $this->createAuditTable('author_audit', $connection);
+            $buffer = new AuditInsertBuffer();
+            $buffer->add($connection, 'author_audit', $this->row('1'), 100);
+            $buffer->flush();
+            $native = \WeakReference::create($connection->getNativeConnection());
+            $connection->close();
+            $connection->executeQuery('SELECT 1'); // reconnects
+
+            $buffer->add($this->connection, 'author_audit', $this->row('2'), 100);
+            $buffer->flush();
+            gc_collect_cycles();
+
+            $this->assertNull($native->get(), 'The previous native connection is released.');
+        } finally {
+            $connection->close();
+            unlink($path);
+        }
+    }
+
+    public function testAStatementIsPreparedAgainForOtherColumns(): void
+    {
+        $buffer = new AuditInsertBuffer();
+        $buffer->add($this->connection, 'author_audit', $this->row('1'), 100);
+        $buffer->flush();
+        $columns = array_values(array_diff(AuditInsertBuffer::COLUMNS, ['extra_data']));
+        $buffer->add($this->connection, 'author_audit', array_values(array_diff_key($this->row('2'), [6 => null])), 100, $columns);
+        $buffer->flush();
+
+        $this->assertCount(2, $this->logger->statementsStartingWith('INSERT'));
+        $this->assertSame(['1', '2'], $this->objectIds('author_audit'));
+    }
+
     public function testForgottenStatementsArePreparedAgain(): void
     {
         $buffer = new AuditInsertBuffer();
