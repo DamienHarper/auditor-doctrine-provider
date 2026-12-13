@@ -353,7 +353,7 @@ final class StatementCountTest extends TestCase
      */
     private function assertStatements(array $expected): void
     {
-        \assert($this->log instanceof StatementLog);
+        $this->assertInstanceOf(StatementLog::class, $this->log);
         ksort($expected);
         $this->assertSame($expected, $this->log->counts(
             static fn (string $verb, string $table): bool => 'SELECT' === $verb || str_ends_with($table, '_audit') || 'audit_root' === $table
@@ -385,7 +385,7 @@ final class StatementCountTest extends TestCase
      */
     private function record(): void
     {
-        \assert($this->log instanceof StatementLog);
+        $this->assertInstanceOf(StatementLog::class, $this->log);
         $this->log->clear();
     }
 
@@ -441,7 +441,7 @@ final class StatementCountTest extends TestCase
     private function nativeConnection(): \PDO
     {
         $native = $this->entityManager()->getConnection()->getNativeConnection();
-        \assert($native instanceof \PDO);
+        $this->assertInstanceOf(\PDO::class, $native);
 
         return $native;
     }

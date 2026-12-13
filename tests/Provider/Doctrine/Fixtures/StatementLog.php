@@ -51,7 +51,7 @@ final class StatementLog
     /**
      * Statements by key ("INSERT posts_audit", "SELECT tags"…), sorted by key.
      *
-     * @param \Closure(string $verb, string $table): bool|null $filter keeps the keys it accepts
+     * @param null|\Closure(string $verb, string $table): bool $filter keeps the keys it accepts
      *
      * @return array<string, array{prepared: int, executed: int}>
      */
@@ -60,7 +60,7 @@ final class StatementLog
         $counts = [];
         foreach ($this->statements as $key => $count) {
             [$verb, $table] = explode(' ', $key, 2);
-            if (null === $filter || $filter($verb, $table)) {
+            if (!$filter instanceof \Closure || $filter($verb, $table)) {
                 $counts[$key] = $count;
             }
         }
