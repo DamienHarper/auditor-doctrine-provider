@@ -57,7 +57,7 @@ Each triggers an `E_USER_DEPRECATED` and will throw or be removed in 3.0:
 
 ## ⬆️ Upgrading to 2.2
 
-2.2 needs no schema change: update the packages, then check the points below.
+2.2 needs `damienharper/auditor` 5.2 and no schema change: update the packages, then check the points below.
 
 ### Behaviour changes
 
@@ -71,11 +71,18 @@ Each triggers an `E_USER_DEPRECATED` and will throw or be removed in 3.0:
   (the default order does), on SQLite, MySQL, MariaDB and PostgreSQL: rows written while the iteration runs can be read
   too; run it in a `REPEATABLE READ` transaction for a fixed view (see
   [Executing a Query](../querying/index.md#-executing-a-query)).
+- **`ReaderInterface`** extends the core `AuditStatisticsInterface`: a class that implements it must add `count()` and
+  `countActionsByDay()` (the `Reader` does).
 
 ### New
 
-`Query::transactionsAfter()` reads the page of transactions after a `TransactionSummary`, at the cost of the page
-instead of the offset (see [Pages of transactions](../querying/index.md#pages-of-transactions)).
+- `Query::transactionsAfter()` reads the page of transactions after a `TransactionSummary`, at the cost of the page
+  instead of the offset (see [Pages of transactions](../querying/index.md#pages-of-transactions)).
+- `Reader::find()` reads the criteria of auditor 5.2: `origins`, `anonymous`, `impersonated` / `impersonatorId`,
+  `fieldValues` and `extraData`; `Reader::count()` and `Reader::countActionsByDay()` count the entries and the actions
+  with the same criteria (see [Provider-agnostic reading](../querying/index.md#-provider-agnostic-reading-find)).
+- `FieldValueFilter` keeps the entries that changed a field from or to a value (see
+  [FieldValueFilter](../querying/filters.md#-fieldvaluefilter)).
 
 ## 📋 Version Support
 
