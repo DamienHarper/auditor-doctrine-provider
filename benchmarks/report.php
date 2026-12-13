@@ -9,7 +9,7 @@ declare(strict_types=1);
  *
  * Per subject: the median time of its iterations in each run, the difference, and the noise (the larger relative
  * standard deviation of the two runs). A subject is flagged when it is slower by more than the threshold and by more
- * than twice the noise. The subjects *WithoutAuditor do not run the code of the package: their difference is the noise
+ * than the noise. The subjects *WithoutAuditor do not run the code of the package: their difference is the noise
  * of the machine between the two runs, they are never flagged. The exit code is always 0: the report informs, it does
  * not block.
  */
@@ -107,12 +107,12 @@ foreach ($head as $key => $times) {
     $diff = 0.0 === $before ? 0.0 : 100 * ($after - $before) / $before;
     $noise = max(rstdev($base[$key]), rstdev($times));
     $reference = str_ends_with($key, 'WithoutAuditor') || str_contains($key, 'WithoutAuditor ');
-    $slower = !$reference && $diff > $threshold && $diff > 2 * $noise;
+    $slower = !$reference && $diff > $threshold && $diff > $noise;
     $flagged += (int) $slower;
     $verdict = match (true) {
         $reference => 'noise reference',
         $slower => '⚠️ slower',
-        $diff < -$threshold && -$diff > 2 * $noise => 'faster',
+        $diff < -$threshold && -$diff > $noise => 'faster',
         default => '',
     };
     $rows[] = sprintf('| %s | %s | %s | %+.1f %% | ±%.1f %% | %s |', $key, duration($before), duration($after), $diff, $noise, $verdict);

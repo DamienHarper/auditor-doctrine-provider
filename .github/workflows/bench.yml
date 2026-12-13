@@ -251,7 +251,7 @@ jobs:
             echo "$marker"
             echo "## Benchmarks"
             echo
-            echo "Median time per subject, base branch and pull request run back to back on the same runner. \`⚠️ slower\`: slower by more than ${BENCH_THRESHOLD} % and twice the noise. The \`*WithoutAuditor\` subjects do not run the code of the package: their difference is the noise of the runner. A flagged subject is measured again locally before anything is concluded (\`composer bench:baseline\` / \`bench:compare\`). [Run]($RUN_URL)"
+            echo "Median time per subject, base branch and pull request run back to back on the same runner. \`⚠️ slower\`: slower by more than ${BENCH_THRESHOLD} % and than the noise. The \`*WithoutAuditor\` subjects do not run the code of the package: their difference is the noise of the runner. A flagged subject is measured again locally before anything is concluded (\`composer bench:baseline\` / \`bench:compare\`). [Run]($RUN_URL)"
             echo
             cat reports/*.md 2>/dev/null || echo "No report: see the run."
           } > comment.md
