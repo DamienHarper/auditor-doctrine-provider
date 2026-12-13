@@ -20,6 +20,8 @@ use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Query\QueryBuilder;
 use Doctrine\DBAL\Result;
 
@@ -92,6 +94,13 @@ final class Query implements QueryInterface
 
     private const int WALK_MAX_BATCH = 20_000;
 
+    /**
+     * Rows iterate() reads per statement when it pages by keyset. MySQL and PostgreSQL send a whole result set to
+     * PHP before the first row is read: an export of 1,000,000 entries in one statement took 730 MB (MySQL) to 1 GB
+     * (PostgreSQL) of memory, about 5 MB by batches of 1,000, in the same time.
+     */
+    private const int ITERATE_BATCH = 1_000;
+
     private array $filters = [];
 
     /**
@@ -162,13 +171,48 @@ final class Query implements QueryInterface
      *
      * The 'created_at' field is a raw string — callers must convert it before calling Entry::fromArray().
      *
+     * When the order ends with the id (the default order of the reader does), the rows are read by batches of
+     * ITERATE_BATCH, each one starting after the last row of the previous batch, so that memory does not grow with
+     * the number of rows (on SQLite, MySQL, MariaDB and PostgreSQL). Each batch is a statement of its own: outside a
+     * transaction, rows written while the iteration runs are read when they sort after the last row read. Any other
+     * order is read in one statement.
+     *
      * @return \Generator<int, array<string, mixed>>
      */
     public function iterate(): \Generator
     {
-        $statement = $this->buildQueryBuilder(true)->executeQuery();
+        $keyset = $this->keysetColumns();
+        if (null === $keyset) {
+            yield from $this->buildQueryBuilder(true)->executeQuery()->iterateAssociative();
 
-        yield from $statement->iterateAssociative();
+            return;
+        }
+
+        $remaining = 0 < $this->limit ? $this->limit : PHP_INT_MAX;
+        $last = null;
+        $key = 0;
+        while (0 < $remaining) {
+            $batch = min(self::ITERATE_BATCH, $remaining);
+            $queryBuilder = $this->buildQueryBuilder(true)
+                ->setMaxResults($batch)
+                ->setFirstResult(null === $last ? $this->offset : 0)
+            ;
+            if (null !== $last) {
+                $this->afterRow($queryBuilder, $keyset, $last);
+            }
+
+            $rows = $queryBuilder->executeQuery()->fetchAllAssociative();
+            foreach ($rows as $row) {
+                yield $key++ => $row;
+            }
+
+            if (\count($rows) < $batch) {
+                return;
+            }
+
+            $remaining -= $batch;
+            $last = $rows[$batch - 1];
+        }
     }
 
     public function count(): int
@@ -619,6 +663,89 @@ final class Query implements QueryInterface
         }
 
         return $queryBuilder;
+    }
+
+    /**
+     * Columns of the order of the query, when iterate() can page it by keyset: the order ends with the id (unique) and
+     * sorts on non-null columns only, on a platform of pagesByKeyset().
+     *
+     * @return null|non-empty-list<array{string, string, bool}> SQL expression, column, descending
+     */
+    private function keysetColumns(): ?array
+    {
+        if (self::ID !== array_key_last($this->orderBy) || !$this->pagesByKeyset()) {
+            return null;
+        }
+
+        $columns = [];
+        foreach ($this->orderBy as $field => $direction) {
+            $expression = match (true) {
+                self::ID === $field, self::CREATED_AT === $field => 'at.'.$field,
+                self::TRANSACTION_ID === $field && $this->nullTransactionIdAsEmpty => "COALESCE(at.transaction_id, '')",
+                default => null,
+            };
+            if (null === $expression) {
+                return null;
+            }
+
+            $columns[] = [$expression, $field, 'DESC' === $direction];
+        }
+
+        return $columns;
+    }
+
+    /**
+     * Keeps the rows that come after $row in the order of the query.
+     *
+     * @param non-empty-list<array{string, string, bool}> $keyset
+     * @param array<string, mixed>                        $row
+     */
+    private function afterRow(QueryBuilder $queryBuilder, array $keyset, array $row): void
+    {
+        $conditions = [];
+        foreach ($keyset as $index => [$expression, $field, $descending]) {
+            if (!\array_key_exists($field, $row)) {
+                throw new InvalidArgumentException(\sprintf('The rows of "%s" have no "%s" column to page by.', $this->table, $field));
+            }
+
+            $value = $row[$field];
+            if (self::ID === $field) {
+                $queryBuilder->setParameter('iterate_'.$index, is_numeric($value) ? (int) $value : 0, ParameterType::INTEGER);
+            } else {
+                $queryBuilder->setParameter('iterate_'.$index, \is_scalar($value) ? (string) $value : '');
+            }
+
+            $conditions[] = [\sprintf('%s %s :iterate_%d', $expression, $descending ? '<' : '>', $index), \sprintf('%s = :iterate_%d', $expression, $index)];
+        }
+
+        // a row comes after when it is past $row on a column and level with it on the columns before
+        $condition = array_pop($conditions)[0];
+        while ([] !== $conditions) {
+            [$past, $level] = array_pop($conditions);
+            $condition = \sprintf('%s OR (%s AND (%s))', $past, $level, $condition);
+        }
+
+        if (1 === \count($keyset)) {
+            $queryBuilder->andWhere($condition);
+
+            return;
+        }
+
+        [$expression, , $descending] = $keyset[0];
+
+        // the range on the first column alone first: PostgreSQL does not start an index scan from an OR
+        $queryBuilder->andWhere(\sprintf('%s %s :iterate_0 AND (%s)', $expression, $descending ? '<=' : '>=', $condition));
+    }
+
+    /**
+     * Platforms on which iterate() pages by keyset: they are tested, return the column names as they are written, and
+     * MySQL and PostgreSQL send a whole result set to PHP.
+     */
+    private function pagesByKeyset(): bool
+    {
+        $platform = $this->connection->getDatabasePlatform();
+
+        return $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform || $platform instanceof SQLitePlatform;
     }
 
     private function hasFilters(): bool

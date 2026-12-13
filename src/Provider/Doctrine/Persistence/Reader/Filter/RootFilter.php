@@ -7,6 +7,9 @@ namespace DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Query;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Reader\Filter\RootFilterTest;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 
 /**
  * Keeps the audit entries indexed under an audit root (see #[AuditRoot]), optionally through some paths only.
@@ -58,7 +61,15 @@ final readonly class RootFilter implements QueryAwareFilterInterface
 
     public function getSQLForQuery(Query $query): array
     {
-        return $this->subquery($query, 'EXISTS (SELECT 1', 'root_'.$this->hash(), ')');
+        $param = 'root_'.$this->hash();
+
+        if (!$this->supportsRowValues($query)) {
+            return $this->subquery($query, 'EXISTS (SELECT 1', $param, ' AND r.object_id = at.object_id AND r.transaction_id = at.transaction_id)');
+        }
+
+        // An uncorrelated subquery: the database reads the index of the root once, instead of once per audit row
+        // (SQLite ran the EXISTS form for each row of the audit table).
+        return $this->subquery($query, '(at.object_id, at.transaction_id) IN (SELECT r.object_id, r.transaction_id', $param, ')');
     }
 
     /**
@@ -69,7 +80,17 @@ final readonly class RootFilter implements QueryAwareFilterInterface
      */
     public function getRootPathSQL(Query $query): array
     {
-        return $this->subquery($query, '(SELECT MIN(r.root_path)', 'root_path_'.$this->hash(), ')');
+        return $this->subquery($query, '(SELECT MIN(r.root_path)', 'root_path_'.$this->hash(), ' AND r.object_id = at.object_id AND r.transaction_id = at.transaction_id)');
+    }
+
+    /**
+     * Whether the platform compares row values with IN: (a, b) IN (SELECT x, y …).
+     */
+    private function supportsRowValues(Query $query): bool
+    {
+        $platform = $query->getConnection()->getDatabasePlatform();
+
+        return $platform instanceof SQLitePlatform || $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform;
     }
 
     private function hash(): string
@@ -84,7 +105,7 @@ final readonly class RootFilter implements QueryAwareFilterInterface
     private function subquery(Query $query, string $select, string $param, string $end): array
     {
         $sql = \sprintf(
-            '%1$s FROM %2$s r WHERE r.root_class = :%3$s_class AND r.root_id = :%3$s_id AND r.audit_table = :%3$s_table AND r.object_id = at.object_id AND r.transaction_id = at.transaction_id%4$s%5$s',
+            '%1$s FROM %2$s r WHERE r.root_class = :%3$s_class AND r.root_id = :%3$s_id AND r.audit_table = :%3$s_table%4$s%5$s',
             $select,
             $query->getRootIndexTable(),
             $param,

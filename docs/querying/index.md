@@ -77,7 +77,19 @@ $entries = $query->execute();
 
 // Returns the total count (ignoring pagination)
 $total = $query->count();
+
+// Yields the raw rows one at a time (created_at is a string), for exports and other large reads
+foreach ($query->iterate() as $row) {
+    // ...
+}
 ```
+
+`iterate()` keeps memory flat whatever the number of rows: when the order of the query ends with the id (the default
+order, `created_at` then `id`, does), it reads the rows by batches of 1,000, each one starting after the last row of the
+previous one (on SQLite, MySQL, MariaDB and PostgreSQL). Another order, or another platform, is read in one statement,
+which MySQL and PostgreSQL send whole to PHP. Since each batch is a statement of its own, rows written while the
+iteration runs are read too when they sort after the last row read; run it in a `REPEATABLE READ` transaction for a
+fixed view.
 
 ## 📃 Pagination
 

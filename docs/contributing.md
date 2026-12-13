@@ -204,7 +204,7 @@ Benchmark files live in `benchmarks/`:
 
 ```
 benchmarks/
-├── AuditBench.php       # flush pipeline — 6 scenarios
+├── AuditBench.php       # flush pipeline — 6 scenarios, 4 of them also without auditor
 ├── ReadBench.php        # Reader / Query — history, first and deep pages, count, transaction
 ├── SnapshotBench.php    # audit:snapshot (Snapshotter)
 ├── BenchSetupTrait.php  # shared provider, entity manager, schema and audit rows seeding
@@ -241,12 +241,14 @@ BENCH_N=1000 XDEBUG_MODE=off composer bench:html
 > [!TIP]
 > Pass `XDEBUG_MODE=off` to disable the xdebug overhead and get production-representative timings.
 
-Two more environment variables shape the measured setup:
+More environment variables shape the measured setup:
 
 - `BENCH_DATABASE_URL` runs the benchmarks on a database server instead of an in-memory SQLite database, e.g. `pdo-mysql://auditor:password@127.0.0.1:3361/auditor` or `pdo-pgsql://postgres:password@127.0.0.1:5433/auditor`. Every table of that database is dropped first: use a disposable one.
 - `BENCH_BATCH_SIZE` sets the `batch_size` provider option (default: `0`, one `INSERT` per audit entry).
 - `BENCH_SEED_ROWS` fills the audit tables of `AuditBench` with that many rows before the measured flush (default: `0`): index maintenance only shows on large tables.
 - `BENCH_READ_ROWS` (default: `50000`) and `BENCH_EXTRA_TABLES` (default: `200`) size the audit table and the database of `ReadBench`. `SnapshotBench` snapshots `BENCH_N` posts (default: `2000`).
+
+Each `AuditBench` iteration runs a warm-up flush before the measured one, so that the class loading of a fresh process (about 10 ms) does not weigh on the result. `benchInsert`, `benchUpdate`, `benchRemove` and `benchAssociate` have a `…WithoutAuditor` twin, which runs the same flush on an entity manager without auditor: the difference between the two is the cost of auditing. A baseline taken before the warm-up existed carries that class loading: take it again with the current `benchmarks/` directory (see below) before comparing.
 
 To compare with a branch that does not have a benchmark yet, copy the `benchmarks/` directory into a checkout of that branch and take the baseline there.
 

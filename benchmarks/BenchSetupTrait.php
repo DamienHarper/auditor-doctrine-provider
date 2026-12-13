@@ -38,8 +38,18 @@ trait BenchSetupTrait
 
     private DoctrineProvider $provider;
 
-    private function buildProvider(): void
+    /**
+     * @param bool $audited false builds the entity manager alone, without auditor (no provider, no DBAL middleware)
+     */
+    private function buildProvider(bool $audited = true): void
     {
+        if (!$audited) {
+            unset($this->provider);
+            $this->em = $this->buildEntityManager(false);
+
+            return;
+        }
+
         $auditorConfig = new AuditorConfiguration(['timezone' => 'UTC', 'enabled' => true]);
         $auditor       = new Auditor($auditorConfig, new EventDispatcher());
 
@@ -73,7 +83,7 @@ trait BenchSetupTrait
         ]);
     }
 
-    private function buildEntityManager(): EntityManagerInterface
+    private function buildEntityManager(bool $audited = true): EntityManagerInterface
     {
         $paths = [
             __DIR__.'/../src/Provider/Doctrine/Auditing/Attribute',
@@ -85,7 +95,9 @@ trait BenchSetupTrait
         $ormConfig->enableNativeLazyObjects(true);
 
         $dbalConfig = new DBALConfiguration();
-        $dbalConfig->setMiddlewares([new AuditorMiddleware()]);
+        if ($audited) {
+            $dbalConfig->setMiddlewares([new AuditorMiddleware()]);
+        }
 
         // BENCH_DATABASE_URL targets a real server (e.g. "pdo-mysql://auditor:password@127.0.0.1:3361/auditor");
         // without it, the benchmark runs on an in-memory SQLite database.
@@ -103,7 +115,7 @@ trait BenchSetupTrait
         return $em;
     }
 
-    private function buildSchema(): void
+    private function buildSchema(bool $audited = true): void
     {
         // A real server keeps the tables of the previous iteration: start from an empty database.
         $connection = $this->em->getConnection();
@@ -115,6 +127,10 @@ trait BenchSetupTrait
         $classes    = $this->em->getMetadataFactory()->getAllMetadata();
         $schemaTool->createSchema($classes);
 
+        if (!$audited) {
+            return;
+        }
+
         $schemaManager = new SchemaManager($this->provider);
         $schemaManager->updateAuditSchema();
     }
@@ -125,7 +141,7 @@ trait BenchSetupTrait
      */
     private function seedAuditRows(string $entity, int $rows): void
     {
-        if ($rows <= 0) {
+        if ($rows <= 0 || !isset($this->provider)) {
             return;
         }
 
