@@ -1,5 +1,5 @@
 ---
-description: Measured cost of auditing a Doctrine flush in 1.x and 2.0, with and without batch INSERT, on SQLite, MySQL and PostgreSQL, and duration of the v2 migration.
+description: Measured cost of auditing a Doctrine flush in 1.x, 2.0 and 2.2, with and without batch INSERT, on SQLite, MySQL and PostgreSQL, cost of large reads, and duration of the v2 migration.
 ---
 
 # Performance
@@ -13,6 +13,9 @@ of magnitude and to compare configurations, and measure your own workload before
 
 ## 📊 Summary
 
+- **2.2** writes the audit entries of a flush in batches by default (`batch_size: 'auto'`): a flush of 500 entities
+  is 33 to 51 % faster on MySQL and PostgreSQL, 8 to 18 % on SQLite. Exports and deep pages of transactions no
+  longer depend on the size of the table: see [2.2](#-22-buffered-writes-and-large-histories).
 - **2.0 with `batch_size: 0`** (the default until 2.1) costs about the same as 1.2.1: from 10 % faster to 2 % slower on SQLite,
   within ±3 % on PostgreSQL from 500 entities per flush. On MySQL, and with 50 entities per flush, the differences in
   either direction stay within the dispersion of the measurements.
@@ -26,6 +29,71 @@ of magnitude and to compare configurations, and measure your own workload before
   **5 minutes on MySQL** and **3 minutes on PostgreSQL**; the audit tables of an application (67 tables, 284,539 rows)
   take **1 minute on MySQL**, 56 % less than before the ULID lookups were narrowed and the diffs written in batches.
   See [Schema v2 migration](#-schema-v2-migration).
+
+## ⚡ 2.2: buffered writes and large histories
+
+2.2 writes the audit entries in batches by default and reads large histories without loading them whole. Measured on
+the branch against 2.1, back to back:
+
+### Writes
+
+One flush of 500 entities, median of 7 flushes in milliseconds (PHP 8.4 CLI, OPcache on, Xdebug off; MySQL 8.4 and
+PostgreSQL 17 in Docker on `127.0.0.1`, SQLite in memory). "Without auditing" is the same flush with the provider
+disabled; 2.1 is its default, `batch_size: 0`; 2.2 is its default, `batch_size: 'auto'`.
+
+| Flush of 500 entities | Without auditing | 2.1 | 2.2 | Change |
+|---|---:|---:|---:|---:|
+| SQLite, `insert` | 7.4 | 16.1 | 14.2 | -12 % |
+| SQLite, `update` | 11.0 | 21.9 | 20.2 | -8 % |
+| SQLite, `remove` | 7.7 | 16.2 | 13.8 | -15 % |
+| SQLite, `associate` | 11.6 | 32.2 | 26.3 | -18 % |
+| MySQL, `insert` | 40.7 | 102.5 | 59.1 | -42 % |
+| MySQL, `update` | 53.0 | 125.6 | 84.2 | -33 % |
+| MySQL, `remove` | 38.0 | 93.8 | 52.3 | -44 % |
+| MySQL, `associate` | 40.3 | 162.1 | 89.7 | -45 % |
+| PostgreSQL, `insert` | 58.4 | 120.4 | 79.1 | -34 % |
+| PostgreSQL, `update` | 52.1 | 114.9 | 72.5 | -37 % |
+| PostgreSQL, `remove` | 46.7 | 102.2 | 62.2 | -39 % |
+| PostgreSQL, `associate` | 47.2 | 165.0 | 80.8 | -51 % |
+
+- **`batch_size: 'auto'`** writes the entries of a flush with one multi-row `INSERT` per 500 rows instead of one
+  `INSERT` each (500 statements → 1 for 500 entities): the cost of auditing a flush drops by a third to a half on a
+  database server. It falls back to one `INSERT` per entry when a `LifecycleEvent` listener runs after the auditor's
+  subscriber, so that such a listener can still read the id of each entry (see [batch INSERT](configuration.md#-batch-insert)).
+- **Large removals**: a flush that removes 20,000 entities took 2,969 ms with 2.1 and 629 ms with 2.2 (SQLite,
+  `batch_size: 0`): the summary of each removed entity was looked up in a list of all of them.
+- **Associations**: the mapping of an association is no longer copied in each of its entries: 500 associations peak
+  at 466 KB instead of 2.3 MB with `batch_size: 0` (with `'auto'`, the buffered rows bring it to 1 to 2.5 MB until
+  they are written).
+
+### Reads
+
+An audit table of 1,000,000 entries (`post_audit`, 5 entries per transaction, 100,000 in `author_audit`, root index
+filled) on MySQL 8.4 and PostgreSQL 17, of 200,000 entries on SQLite (file); median of 5 runs in milliseconds, same
+machine and settings as above.
+
+| Read | 2.1 | 2.2 |
+|---|---:|---:|
+| `Query::iterate()`, first 10,000 rows, MySQL | 4,434 ms, 695 MB | 41 ms, 4 MB |
+| `Query::iterate()`, first 10,000 rows, PostgreSQL | 3,820 ms | 45 ms |
+| Export of the whole table, MySQL | 5.1 s, 698 MB more RSS | 4.5 s, 6 MB more RSS |
+| Export of the whole table, PostgreSQL | 4.4 s, 995 MB more RSS | 4.8 s, 6 MB more RSS |
+| 20 transactions after the 10,000 most recent, MySQL | 6,035 ms (offset) | 5.6 ms (`transactionsAfter()`) |
+| 20 transactions after the 10,000 most recent, PostgreSQL | 583 ms (offset) | 4.1 ms (`transactionsAfter()`) |
+| 20 transactions after the 10,000 most recent, SQLite | 130 ms (offset) | 1.1 ms (`transactionsAfter()`) |
+| History of a root, first page, SQLite | 403 ms | 0.8 ms |
+| History of a root, first page, MySQL / PostgreSQL | 5.3 / 3.9 ms | 5.7 / 3.9 ms |
+
+- **`Query::iterate()`** reads the rows by batches of 1,000, each one starting after the last row of the previous one,
+  when the order of the query ends with the id (the default order does), instead of one statement: memory no longer
+  grows with the table, and the first rows come at once. MySQL and PostgreSQL used to send the whole result to PHP
+  (on PostgreSQL, libpq holds it outside of `memory_get_peak_usage()`, in the RSS of the process). See
+  [Executing a Query](../../querying/index.md#-executing-a-query) for the rows written while the iteration runs.
+- **`Query::transactionsAfter()`** reads the transactions that follow one of a previous page, without offset: a page
+  costs the same at any depth (see [Pagination](../../querying/index.md#-pagination)). `transactions()` with an offset still reads all the transactions before it.
+- **Root histories** test the root index with a row `IN` instead of a correlated `EXISTS` on SQLite (3.15 or later),
+  MySQL, MariaDB and PostgreSQL. SQLite ran the `EXISTS` once per audit row; on MySQL and PostgreSQL the two forms
+  cost the same (differences within the dispersion).
 
 ## 🚀 Before the 2.0 release: write, read and snapshot
 
