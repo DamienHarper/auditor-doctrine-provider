@@ -18,6 +18,7 @@ Filters allow you to restrict the results returned by a `Query`. They can be add
 | `NullFilter`       | `NullFilter`      | Filter for NULL / NOT NULL values              |
 | `JsonFilter`       | `JsonFilter`      | Filter by a value inside a JSON column, typically `extra_data` |
 | `ChangedFieldFilter` | `ChangedFieldFilter` | Entries whose diff touches a given field (or one of several) |
+| `FieldValueFilter` | `FieldValueFilter` | Entries that changed a field from or to a value |
 | `BlameOriginFilter` | `BlameOriginFilter` | Entries made from some origins: web request, console, worker, system |
 | `ImpersonatorFilter` | `ImpersonatorFilter` | Entries made while a user impersonated another one, optionally by a given impersonator |
 | `RootFilter`       | `RootFilter`      | Entries indexed under an audit root (see [Histories](history.md)) |
@@ -240,6 +241,25 @@ The field name must be a Doctrine field name (letters, digits and underscores, d
 
 > [!TIP]
 > The predicate cannot use an index: the database reads the `diffs` of every row left by the other filters. Combine it with `object_id` or a date range on large audit tables.
+
+## 🔎 FieldValueFilter
+
+Keeps the entries (schema v2) that changed a field from or to a value: the old or new value of the field in the
+`changes` of the diff, read as text, is compared with the value as JSON writes it (`42` and `"42"` match the number
+and the string, `true` the boolean and `1`, the raw value of a boolean column). The raw value of a `#[DiffLabel]` field and the id of a to-one association are
+compared too; a `#[Mask]` field only matches its masked value. It needs native JSON support.
+
+```php
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\FieldValueFilter;
+use DH\Auditor\Reader\ValueSide;
+
+$query->addFilter(new FieldValueFilter('status', 'cancelled'));            // changed to "cancelled"
+$query->addFilter(new FieldValueFilter('total', 0, ValueSide::Old));       // changed from 0
+$query->addFilter(new FieldValueFilter('author', 12));                     // associated with author #12
+$query->addFilter(new FieldValueFilter('address.street', 'Main street'));  // a field of an embeddable
+```
+
+It is what the `fieldValues` criterion of `Reader::find()` uses. Several filters must all match.
 
 ## 🧭 BlameOriginFilter
 

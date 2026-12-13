@@ -21,10 +21,14 @@ use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\BlameOriginFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ChangedFieldFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\CreatedAtFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ExcludedObjectFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\FieldValueFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\ImpersonatorFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\JsonFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\NullFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\RootFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\SimpleFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\TransactionIdFilter;
+use DH\Auditor\Reader\EntryCount;
 use DH\Auditor\Reader\EntryCriteria;
 use DH\Auditor\Reader\EntryPage;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Reader\ReaderFindTest;
@@ -89,68 +93,47 @@ final readonly class Reader implements ReaderInterface
      * A page of the entries matching $criteria, across audit tables, most recent first (see AuditReaderInterface).
      *
      * An entity of a single table inheritance hierarchy reads its own entries only. The "changedFields" criterion
-     * needs a platform that supports JSON search. Dates are compared to the microsecond.
+     * needs a platform that supports JSON search, like the criteria on the impersonator, the values of the fields
+     * and the extra data. Dates are compared to the microsecond.
      */
     public function find(EntryCriteria $criteria, int $limit = self::PAGE_SIZE, ?string $after = null): EntryPage
     {
-        /** @var Configuration $configuration */
-        $configuration = $this->provider->getConfiguration();
-        $entities = null === $criteria->entities ? null : array_values(array_unique($criteria->entities));
-        foreach ($entities ?? [] as $entity) {
-            if (!\array_key_exists($entity, $configuration->getEntities())) {
-                throw new InvalidArgumentException(\sprintf('Entity %s is not audited.', $entity));
-            }
-
-            $this->checkRoles($entity, Security::VIEW_SCOPE);
-        }
-
-        // only the entities the current user can read: a root history would read the others too
-        $entities ??= $this->getReadableEntities();
-        $options = [
-            'type' => [] === $criteria->types ? null : $criteria->types,
-            'blame_id' => [] === $criteria->blameIds ? null : $criteria->blameIds,
-            'changed_field' => [] === $criteria->changedFields ? null : $criteria->changedFields,
-        ];
-
-        if (null !== $criteria->rootClass && null !== $criteria->rootId) {
-            $rootClass = $this->rootEntityName($criteria->rootClass);
-            foreach ($entities as $entity) {
-                // the tables the history reads: the root's own (without root paths) and those of the entities with roots
-                if (([] === $criteria->rootPaths && $this->rootEntityName($entity) === $rootClass) || $configuration->hasRoots($entity)) {
-                    $this->checkSchemaV2($entity, $this->buildQuery($entity, ['page' => null, 'page_size' => null], false));
-                }
-            }
-
-            $query = $this->createRootQuery($criteria->rootClass, $criteria->rootId, [
-                'include' => $entities,
-                'paths' => $criteria->rootPaths,
-            ] + $options);
-        } else {
-            $sources = [];
-            foreach ($entities as $entity) {
-                $query = $this->buildQuery($entity, [
-                    'object_id' => $criteria->objectId,
-                    'page' => null,
-                    'page_size' => null,
-                ] + $options, true);
-                $this->checkSchemaV2($entity, $query);
-                $sources[] = ['entity' => $entity, 'query' => $query];
-            }
-
-            $query = new RootQuery('', '', $sources);
-        }
-
-        if (null !== $criteria->transactionId) {
-            $query->addFilter(new TransactionIdFilter($criteria->transactionId));
-        }
-
-        if ($criteria->since instanceof \DateTimeImmutable || $criteria->until instanceof \DateTimeImmutable) {
-            $query->addFilter(new CreatedAtFilter($criteria->since, $criteria->until));
-        }
-
-        $page = $query->fetch($limit, $after);
+        $page = $this->criteriaQuery($criteria)->fetch($limit, $after);
 
         return new EntryPage($page->entries, $page->hasMore ? $page->lastCursor : null);
+    }
+
+    /**
+     * Number of entries and of actions matching $criteria (see AuditStatisticsInterface): an action that wrote in the
+     * audit tables of several entities is counted once (twice when these tables are stored on two connections).
+     */
+    public function count(EntryCriteria $criteria): EntryCount
+    {
+        $query = $this->criteriaQuery($criteria);
+        // the actions first: what is written in the meantime only adds entries
+        $actions = $query->countTransactions();
+        $entities = $query->countByEntity();
+        $entries = array_sum(array_column($entities, 'entries'));
+        // the entities named but not read (a history of a root reads the entities with roots only) count nothing
+        foreach ($criteria->entities ?? [] as $entity) {
+            $entities[$entity] ??= ['entries' => 0, 'actions' => 0];
+        }
+
+        ksort($entities);
+
+        // entries deleted in the meantime (retention) cannot leave more actions than entries
+        return new EntryCount($entries, min($actions, $entries), $entities);
+    }
+
+    /**
+     * Number of actions matching $criteria by day of their entries (see AuditStatisticsInterface): days as stored, in
+     * the timezone of the auditor.
+     *
+     * @return array<string, int>
+     */
+    public function countActionsByDay(EntryCriteria $criteria): array
+    {
+        return $this->criteriaQuery($criteria)->countTransactionsByDay();
     }
 
     /**
@@ -441,6 +424,86 @@ final readonly class Reader implements ReaderInterface
         // Direct string concatenation of prefix + tableName + suffix breaks when tableName
         // contains quotes, producing e.g. `"user"_audit` instead of `"user_audit"`.
         return $configuration->getEntities()[$entity]['computed_audit_table_name'];
+    }
+
+    /**
+     * The query of the entries matching $criteria, across the audit tables, with the access rules applied.
+     */
+    private function criteriaQuery(EntryCriteria $criteria): RootQuery
+    {
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+        $entities = null === $criteria->entities ? null : array_values(array_unique($criteria->entities));
+        foreach ($entities ?? [] as $entity) {
+            if (!\array_key_exists($entity, $configuration->getEntities())) {
+                throw new InvalidArgumentException(\sprintf('Entity %s is not audited.', $entity));
+            }
+
+            $this->checkRoles($entity, Security::VIEW_SCOPE);
+        }
+
+        // only the entities the current user can read: a root history would read the others too
+        $entities ??= $this->getReadableEntities();
+        $options = [
+            'type' => [] === $criteria->types ? null : $criteria->types,
+            'blame_id' => [] === $criteria->blameIds ? null : $criteria->blameIds,
+            'changed_field' => [] === $criteria->changedFields ? null : $criteria->changedFields,
+            'blame_origin' => [] === $criteria->origins ? null : $criteria->origins,
+        ];
+
+        if (null !== $criteria->rootClass && null !== $criteria->rootId) {
+            $rootClass = $this->rootEntityName($criteria->rootClass);
+            foreach ($entities as $entity) {
+                // the tables the history reads: the root's own (without root paths) and those of the entities with roots
+                if (([] === $criteria->rootPaths && $this->rootEntityName($entity) === $rootClass) || $configuration->hasRoots($entity)) {
+                    $this->checkSchemaV2($entity, $this->buildQuery($entity, ['page' => null, 'page_size' => null], false));
+                }
+            }
+
+            $query = $this->createRootQuery($criteria->rootClass, $criteria->rootId, [
+                'include' => $entities,
+                'paths' => $criteria->rootPaths,
+            ] + $options);
+        } else {
+            $sources = [];
+            foreach ($entities as $entity) {
+                $query = $this->buildQuery($entity, [
+                    'object_id' => $criteria->objectId,
+                    'page' => null,
+                    'page_size' => null,
+                ] + $options, true);
+                $this->checkSchemaV2($entity, $query);
+                $sources[] = ['entity' => $entity, 'query' => $query];
+            }
+
+            $query = new RootQuery('', '', $sources);
+        }
+
+        if (null !== $criteria->transactionId) {
+            $query->addFilter(new TransactionIdFilter($criteria->transactionId));
+        }
+
+        if ($criteria->since instanceof \DateTimeImmutable || $criteria->until instanceof \DateTimeImmutable) {
+            $query->addFilter(new CreatedAtFilter($criteria->since, $criteria->until));
+        }
+
+        if ($criteria->anonymous) {
+            $query->addFilter(new NullFilter(Query::USER_ID));
+        }
+
+        if ($criteria->isImpersonation()) {
+            $query->addFilter(new ImpersonatorFilter($criteria->impersonatorId));
+        }
+
+        foreach ($criteria->fieldValues as $fieldValue) {
+            $query->addFilter(new FieldValueFilter($fieldValue->field, $fieldValue->value, $fieldValue->side));
+        }
+
+        foreach ($criteria->extraData as $path => $value) {
+            $query->addFilter(new JsonFilter('extra_data', $path, $value, '=', true));
+        }
+
+        return $query;
     }
 
     private function buildQuery(string $entity, array $options, bool $checkRoles): Query
