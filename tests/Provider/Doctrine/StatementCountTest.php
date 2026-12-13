@@ -108,6 +108,36 @@ final class StatementCountTest extends TestCase
     }
 
     /**
+     * A long-running process resets the provider between messages: the statements kept across transactions, which may
+     * reference a stale connection, are prepared again.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideAResetPreparesTheStatementsAgainCases')]
+    public function testAResetPreparesTheStatementsAgain(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize);
+
+        $this->flushAuthors(1);
+        $this->provider->reset();
+        $this->flushAuthors(1);
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideAResetPreparesTheStatementsAgainCases(): iterable
+    {
+        $expected = ['INSERT author_audit' => self::statements(2, 2)];
+
+        yield 'batch_size 0' => [0, $expected];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, $expected];
+    }
+
+    /**
      * @param array<string, array{prepared: int, executed: int}> $expected
      */
     #[DataProvider('provideInsertsInOneFlushCases')]
@@ -131,7 +161,7 @@ final class StatementCountTest extends TestCase
         // one multi-row statement
         yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, ['INSERT author_audit' => self::statements(1, 1)]];
 
-        // two rows once the batch is full, the last one at the commit
+        // two rows once the batch is full, the last one at the commit by the single-row statement
         yield 'batch_size 2' => [2, ['INSERT author_audit' => self::statements(2, 2)]];
     }
 
@@ -198,7 +228,8 @@ final class StatementCountTest extends TestCase
 
         yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, ['INSERT author_audit' => self::statements(1, 1)]];
 
-        yield 'batch_size 2' => [2, ['INSERT author_audit' => self::statements(2, 2)]];
+        // two rows once the batch is full, the last one by the single-row statement of the seeding flush
+        yield 'batch_size 2' => [2, ['INSERT author_audit' => self::statements(1, 2)]];
     }
 
     /**
@@ -249,9 +280,10 @@ final class StatementCountTest extends TestCase
             'INSERT tag_audit' => self::statements(1, 1),
         ]];
 
+        // two rows once the batch is full, the last one by the single-row statement of the seeding flush
         yield 'batch_size 2' => [2, [
-            'INSERT post_audit' => self::statements(2, 2),
-            'INSERT tag_audit' => self::statements(2, 2),
+            'INSERT post_audit' => self::statements(1, 2),
+            'INSERT tag_audit' => self::statements(1, 2),
         ]];
     }
 
@@ -299,11 +331,12 @@ final class StatementCountTest extends TestCase
             'INSERT post_audit' => self::statements(1, 1),
         ]];
 
-        // an entry and its root row fill the batch: each of the three early flushes writes one row per table
+        // an entry and its root row fill the batch: each early flush writes one row per table, by the single-row
+        // statements
         yield 'batch_size 2' => [2, [
-            'INSERT audit_root' => self::statements(self::CHANGES, self::CHANGES),
-            'INSERT comment_audit' => self::statements(self::CHANGES, self::CHANGES),
-            'INSERT post_audit' => self::statements(2, 2),
+            'INSERT audit_root' => self::statements(1, self::CHANGES),
+            'INSERT comment_audit' => self::statements(1, self::CHANGES),
+            'INSERT post_audit' => self::statements(1, 2),
         ]];
     }
 
@@ -337,6 +370,8 @@ final class StatementCountTest extends TestCase
 
         $this->batchSize = $batchSize;
         $this->createAndInitDoctrineProvider();
+        // the connection outlives the provider: its insert buffer keeps the statements of the previous tests
+        $this->provider->reset();
         $this->configureEntities();
         $this->setupEntitySchemas();
         $this->setupAuditSchemas();

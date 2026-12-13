@@ -10,6 +10,7 @@ use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Doctrine\DBAL\Statement;
 
 /**
  * Audit entries of the database transaction being committed, written with multi-row INSERT statements
@@ -18,6 +19,10 @@ use Doctrine\DBAL\Platforms\SQLitePlatform;
  * The audit entries are written by flush(), right before the COMMIT, or as soon as `batch_size` entries are
  * buffered. That early flush runs while an audit entry is persisted, where the auditor ignores exceptions: its
  * failure is kept and rethrown by the next flush(), so that the commit fails instead of losing audit entries.
+ *
+ * A statement of a single row (a flush of one entity, mostly) runs a single-row statement the buffer keeps prepared per
+ * connection and table across transactions: on PostgreSQL, whose driver prepares statements on the server, preparing
+ * and deallocating a statement for each flush costs more than the multi-row INSERT saves.
  *
  * @internal
  *
@@ -91,6 +96,14 @@ final class AuditInsertBuffer implements \Countable
     private int $count = 0;
 
     private ?\Throwable $failure = null;
+
+    /**
+     * Single-row INSERT statements, with the native connection they were prepared on and their columns, by connection
+     * and table.
+     *
+     * @var array<string, array{Connection, object, list<string>, Statement}>
+     */
+    private array $rowStatements = [];
 
     /**
      * @param null|positive-int $batchSize rows buffered before they are written, instead of the `batch_size` option
@@ -177,6 +190,15 @@ final class AuditInsertBuffer implements \Countable
     }
 
     /**
+     * Forgets the single-row statements kept across transactions (DoctrineProvider::reset()): they are prepared again
+     * when needed.
+     */
+    public function forgetStatements(): void
+    {
+        $this->rowStatements = [];
+    }
+
+    /**
      * Number of buffered rows. A failure memorised by an early flush is not counted: an empty buffer may still have
      * a failure to report, flush() must always be called when the transaction is committed.
      */
@@ -197,6 +219,17 @@ final class AuditInsertBuffer implements \Countable
 
             $placeholders = $this->rowPlaceholders($platform, $columns);
             foreach ($this->chunks($rows, $maxRows) as $chunk) {
+                if (1 === \count($chunk)) {
+                    $statement = $this->rowStatement($connection, $auditTable, $columns, $placeholders);
+                    foreach ($chunk[0] as $index => $value) {
+                        $statement->bindValue($index + 1, $value);
+                    }
+
+                    $statement->executeStatement();
+
+                    continue;
+                }
+
                 $connection->executeStatement(
                     \sprintf(
                         'INSERT INTO %s (%s) VALUES %s',
@@ -208,6 +241,40 @@ final class AuditInsertBuffer implements \Countable
                 );
             }
         }
+    }
+
+    /**
+     * Single-row INSERT statement of $table, prepared once per connection and table. A statement keeps its native
+     * connection: one prepared before a reconnection would write outside of the current one, it is prepared again.
+     *
+     * @param list<string> $columns
+     */
+    private function rowStatement(Connection $connection, string $table, array $columns, string $placeholders): Statement
+    {
+        $key = spl_object_id($connection).'.'.$table;  // a cached statement keeps its connection: the id is not reused meanwhile
+        $native = $connection->getNativeConnection();
+        $cached = $this->rowStatements[$key] ?? null;
+        if (null !== $cached && $cached[1] === $native && $cached[2] === $columns) {
+            return $cached[3];
+        }
+
+        $this->forgetStatementsOfClosedConnections();
+        $statement = $connection->prepare(\sprintf('INSERT INTO %s (%s) VALUES %s', $table, implode(', ', $columns), $placeholders));
+        $this->rowStatements[$key] = [$connection, $native, $columns, $statement];
+
+        return $statement;
+    }
+
+    /**
+     * Drops the statements prepared on a native connection that their connection no longer uses (closed, or replaced
+     * by a reconnection): a statement keeps its native connection, and so the database connection, open.
+     */
+    private function forgetStatementsOfClosedConnections(): void
+    {
+        $this->rowStatements = array_filter(
+            $this->rowStatements,
+            static fn (array $cached): bool => $cached[0]->isConnected() && $cached[0]->getNativeConnection() === $cached[1],
+        );
     }
 
     /**
