@@ -74,7 +74,7 @@ jobs:
 
     services:
       mysql:
-        image: mysql:8
+        image: ${{ matrix.db == 'mysql' && 'mysql:8' || '' }}  # only the database of the job: an empty image starts no service
         env:
           MYSQL_ROOT_PASSWORD: password
           MYSQL_DATABASE: auditor
@@ -87,7 +87,7 @@ jobs:
           --health-retries=3
 
       mariadb:
-        image: mariadb:11
+        image: ${{ matrix.db == 'mariadb' && 'mariadb:11' || '' }}
         env:
           MARIADB_ROOT_PASSWORD: password
           MARIADB_DATABASE: auditor
@@ -100,7 +100,7 @@ jobs:
           --health-retries=3
 
       postgres:
-        image: postgres:15
+        image: ${{ matrix.db == 'pgsql' && 'postgres:15' || '' }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: password
@@ -255,7 +255,7 @@ jobs:
             echo
             cat reports/*.md 2>/dev/null || echo "No report: see the run."
           } > comment.md
-          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --jq "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty")
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | sed -n 1p)  # reads every page, no SIGPIPE under pipefail
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md > /dev/null
           else

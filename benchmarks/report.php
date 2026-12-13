@@ -62,8 +62,12 @@ function median(array $values): float
 function rstdev(array $values): float
 {
     $count = count($values);
+    if ($count < 2) {
+        return 0.0;
+    }
+
     $mean = array_sum($values) / $count;
-    if ($count < 2 || 0.0 === $mean) {
+    if (0.0 === $mean) {
         return 0.0;
     }
 
@@ -81,8 +85,21 @@ function duration(float $microseconds): string
     };
 }
 
-$arguments = array_values(array_filter(array_slice($argv, 1), static fn (string $argument): bool => !str_starts_with($argument, '--')));
-$options = getopt('', ['threshold:', 'title:']);
+// getopt() stops at the first file name: the options are read by hand, before or after the files
+$arguments = [];
+$options = [];
+foreach (array_slice($argv, 1) as $argument) {
+    if (1 === preg_match('/^--(threshold|title)=(.*)$/s', $argument, $match)) {
+        $options[$match[1]] = $match[2];
+    } elseif (!str_starts_with($argument, '--')) {
+        $arguments[] = $argument;
+    } else {
+        fwrite(STDERR, "Unknown option {$argument}.\n");
+
+        exit(1);
+    }
+}
+
 if (2 !== count($arguments)) {
     fwrite(STDERR, "Usage: php benchmarks/report.php base.xml head.xml [--threshold=15] [--title=…]\n");
 
@@ -116,6 +133,11 @@ foreach ($head as $key => $times) {
         default => '',
     };
     $rows[] = sprintf('| %s | %s | %s | %+.1f %% | ±%.1f %% | %s |', $key, duration($before), duration($after), $diff, $noise, $verdict);
+}
+
+// a subject renamed, or whose run failed on this side, is not silently lost
+foreach (array_diff_key($base, $head) as $key => $times) {
+    $rows[] = sprintf('| %s | %s | — | removed | ±%.1f %% | |', $key, duration(median($times)), rstdev($times));
 }
 
 $title = $options['title'] ?? 'Benchmarks';
