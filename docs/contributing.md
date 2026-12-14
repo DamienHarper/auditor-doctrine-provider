@@ -204,10 +204,11 @@ Benchmark files live in `benchmarks/`:
 
 ```
 benchmarks/
-├── AuditBench.php       # flush pipeline — 6 scenarios, 4 of them also without auditor
+├── AuditBench.php       # flush pipeline — 7 scenarios, 5 of them also without auditor
 ├── ReadBench.php        # Reader / Query — history, first and deep pages, count, transaction
 ├── SnapshotBench.php    # audit:snapshot (Snapshotter)
 ├── BenchSetupTrait.php  # shared provider, entity manager, schema and audit rows seeding
+├── report.php           # Markdown comparison of two runs (used by the CI)
 └── profile.php          # Standalone Blackfire profiling script
 ```
 
@@ -248,7 +249,7 @@ More environment variables shape the measured setup:
 - `BENCH_SEED_ROWS` fills the audit tables of `AuditBench` with that many rows before the measured flush (default: `0`): index maintenance only shows on large tables.
 - `BENCH_READ_ROWS` (default: `50000`) and `BENCH_EXTRA_TABLES` (default: `200`) size the audit table and the database of `ReadBench`. `SnapshotBench` snapshots `BENCH_N` posts (default: `2000`).
 
-Each `AuditBench` iteration runs a warm-up flush before the measured one, so that the class loading of a fresh process (about 10 ms) does not weigh on the result. `benchInsert`, `benchUpdate`, `benchRemove` and `benchAssociate` have a `…WithoutAuditor` twin, which runs the same flush on an entity manager without auditor: the difference between the two is the cost of auditing. A baseline taken before the warm-up existed carries that class loading: take it again with the current `benchmarks/` directory (see below) before comparing.
+Each `AuditBench` iteration runs a warm-up flush before the measured one, so that the class loading of a fresh process (about 10 ms) does not weigh on the result. `benchInsert`, `benchInsertOnePerFlush`, `benchUpdate`, `benchRemove` and `benchAssociate` have a `…WithoutAuditor` twin, which runs the same flush on an entity manager without auditor: the difference between the two is the cost of auditing. A baseline taken before the warm-up existed carries that class loading: take it again with the current `benchmarks/` directory (see below) before comparing.
 
 To compare with a branch that does not have a benchmark yet, copy the `benchmarks/` directory into a checkout of that branch and take the baseline there.
 
@@ -370,13 +371,26 @@ The `make profile` target spins up a Blackfire agent container alongside php-cli
 | Subject | What is measured |
 |---------|-----------------|
 | `benchInsert` | N Author inserts → N audit `INSERT` entries |
+| `benchInsertOnePerFlush` | N Author inserts, one flush (one database transaction) each: the cost per flush |
 | `benchUpdate` | N Post updates (title + body + created_at) → N audit `UPDATE` entries |
 | `benchRemove` | N Author removals → N audit `REMOVE` entries |
 | `benchAssociate` | N Post→Tag ManyToMany links → N audit `ASSOCIATE` entries |
 | `benchDissociate` | N Post→Tag ManyToMany unlinks → N audit `DISSOCIATE` entries |
 | `benchMixed` | Realistic flush: N/2 inserts + N/4 updates (2 fields) + N/4 removes |
 
-All scenarios use an **in-memory SQLite database** so results are environment-independent. The `BENCH_N` env var (default `50`) controls the number of entities per flush.
+The scenarios use an **in-memory SQLite database** unless `BENCH_DATABASE_URL` is set. The `BENCH_N` env var (default `50`) controls the number of entities per flush.
+
+#### Benchmarks in CI
+
+The `Benchmarks` workflow (`.github/workflows/bench.yml`) runs on every pull request that changes `src/`, `benchmarks/`, `composer.json` or `phpbench.json`: it checks out the base branch next to the pull request, gives it the benchmarks and the dependencies of the pull request, and runs both back to back on the same runner, on SQLite, MySQL and PostgreSQL with `batch_size: 'auto'`. `benchmarks/report.php` compares the median times of the two runs: the table goes into the job summaries and into a comment of the pull request, updated on each push (not for a pull request from a fork, whose token cannot comment).
+
+- A subject is flagged `⚠️ slower` when it is slower by more than 15 % **and** by more than the noise (the larger relative standard deviation of the two runs). The `…WithoutAuditor` subjects do not run the code of the package: their difference is the noise of the runner, they are never flagged.
+- The workflow never fails on a slower subject: GitHub runners are noisy. Measure a flagged subject again locally, back to back (`composer bench:baseline` on the base, `composer bench:compare` on the branch), before drawing a conclusion.
+- **Before a release**, run it by hand (Actions → Benchmarks → Run workflow) with `base` set to the previous release tag, `base_requires` set to the upstream packages of that release (e.g. `damienharper/auditor:5.2.0`, so that a change of the core shows too) and `full` on: MariaDB and `batch_size: 0` are added to the matrix.
+
+#### Statement count tests
+
+Time is noisy, the number of statements is not. `tests/Provider/Doctrine/StatementCountTest.php` counts the statements prepared and executed on the audit tables (and every read) for each scenario (one insert, one flush per entity, several entities in one flush, several flushes in one transaction, updates, removals, associations, roots) and each `batch_size`, and compares them with exact values. A change that prepares a statement again for each flush, or reads once per entity, fails this test on every platform before any benchmark shows it; a change that saves a statement updates the expected values. The counts come from `Fixtures/StatementLog`, installed on the native PDO connection (`PDO::ATTR_STATEMENT_CLASS`).
 
 ### 🧹 Code Quality
 
@@ -452,6 +466,7 @@ When you submit a Pull Request, GitHub Actions will automatically run:
 - **PHP-CS-Fixer** for code style validation
 - **PHPStan** for static analysis
 - **Code coverage** report
+- **Benchmarks** of the pull request against its base branch, reported in a comment (see [Benchmarks in CI](#benchmarks-in-ci)), when it changes `src/` or `benchmarks/`
 
 > [!WARNING]
 > Your PR must pass all CI checks before it can be merged. If a check fails, review the logs to identify and fix the issue.

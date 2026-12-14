@@ -157,6 +157,11 @@ The DBAL `AuditorMiddleware` must be configured on the connection, otherwise not
 - Some tests only run on one platform (e.g. `AuditTableJsonColumnsTest` on PostgreSQL): platform bugs show up through `make tests db=…` or CI, not a local `composer test`.
 - `phpunit.xml` fails on deprecations triggered by `src/`.
 
+### Performance guards
+- `StatementCountTest` asserts the exact number of statements prepared and executed on the audit tables (and every read) per scenario and `batch_size`, through `Fixtures/StatementLog` (`PDO::ATTR_STATEMENT_CLASS` on the native connection: attach it before anything is prepared, a statement keeps its class; `exec()` is not seen). A change that adds a statement fails it: update the expected values only for a change that saves one, or that is meant.
+- `AuditInsertBuffer` (one per `AuditorDriver`, so it outlives a provider in the tests) keeps the single-row statement of each connection and table across transactions, checked against the native connection (at most 100, least recently used dropped first; those of a closed or reconnected connection dropped at the next write); `DoctrineProvider::reset()` forgets them.
+- `.github/workflows/bench.yml` compares the benchmarks of a pull request with its base (`benchmarks/report.php`, not blocking); dispatched by hand against the previous tag before a release.
+
 ### `LifecycleEvent` payload and `Entry`
 Payload keys: `entity`, `table`, `schema_version`, `type` (string operation, no `action` key), `object_id`, `discriminator`, `transaction_id`, `diffs` (JSON string), `extra_data`, `blame_id`, `blame` (JSON string), `created_at`. On an `Entry`, `$entry->type` is a plain string, `$entry->extraData` is already decoded, `$entry->blame` is the decoded array with the `username`, `userFqdn`, `userFirewall`, `ip`, `impersonator` and `via` shortcuts. See the core `CLAUDE.md` for details.
 

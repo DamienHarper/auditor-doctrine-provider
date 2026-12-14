@@ -10,6 +10,7 @@ use DH\Auditor\Provider\Doctrine\Auditing\Transaction\AuditTrait;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Model\Transaction;
+use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver;
 use Doctrine\DBAL\Driver\Middleware\AbstractDriverMiddleware;
@@ -73,7 +74,7 @@ final class DoctrineSubscriber implements ResetInterface
     private ?\WeakMap $auditorDrivers = null;
 
     public function __construct(
-        private readonly DoctrineProvider $provider // kept for BC, no longer used directly
+        private readonly DoctrineProvider $provider
     ) {}
 
     /**
@@ -191,6 +192,12 @@ final class DoctrineSubscriber implements ResetInterface
 
     public function reset(): void
     {
+        // the single-row statements kept by the insert buffers may reference stale database connections
+        foreach ($this->provider->getAuditingServices() as $auditingService) {
+            \assert($auditingService instanceof AuditingService);
+            $this->auditorDriver($auditingService->getEntityManager())?->getInsertBuffer()->forgetStatements();
+        }
+
         $this->transactions = [];
         $this->flushers = [];
         $this->pendingTransactions = [];

@@ -74,6 +74,25 @@ class AuditBench
     }
 
     // -------------------------------------------------------------------------
+    //  benchInsertOnePerFlush — N Author inserts, one flush (one database transaction) each: the cost per flush,
+    //  where a statement prepared again for every flush shows
+    // -------------------------------------------------------------------------
+
+    #[Bench\BeforeMethods(['setUpInsert'])]
+    #[Bench\AfterMethods(['tearDownBase'])]
+    public function benchInsertOnePerFlush(): void
+    {
+        $this->flushInsertOnePerFlush();
+    }
+
+    #[Bench\BeforeMethods(['setUpInsertWithoutAuditor'])]
+    #[Bench\AfterMethods(['tearDownBase'])]
+    public function benchInsertOnePerFlushWithoutAuditor(): void
+    {
+        $this->flushInsertOnePerFlush();
+    }
+
+    // -------------------------------------------------------------------------
     //  benchUpdate — N Post updates (3 fields: title, body, created_at) in a single flush
     // -------------------------------------------------------------------------
 
@@ -265,6 +284,16 @@ class AuditBench
             $this->em->persist($author);
         }
         $this->em->flush();
+    }
+
+    private function flushInsertOnePerFlush(): void
+    {
+        for ($i = 0; $i < $this->n; ++$i) {
+            $author = new Author();
+            $author->setFullname("Author {$i}")->setEmail("author{$i}@bench.test");
+            $this->em->persist($author);
+            $this->em->flush();
+        }
     }
 
     private function flushUpdate(): void

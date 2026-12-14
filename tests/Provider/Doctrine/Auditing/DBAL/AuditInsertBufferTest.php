@@ -13,7 +13,9 @@ use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
+use Doctrine\DBAL\Statement;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
@@ -54,6 +56,165 @@ final class AuditInsertBufferTest extends TestCase
 
         $this->assertCount(1, $this->logger->statementsStartingWith('INSERT'));
         $this->assertSame(['1', '2', '3'], $this->objectIds('author_audit'), 'Rows are written in the order they were added.');
+    }
+
+    /**
+     * pdo_pgsql prepares a statement on the server: preparing one for every flush of a single entity costs two round
+     * trips.
+     */
+    public function testASingleRowIsWrittenByAStatementPreparedOnce(): void
+    {
+        $buffer = new AuditInsertBuffer();
+        foreach (['1', '2', '3'] as $objectId) {
+            $buffer->add($this->connection, 'author_audit', $this->row($objectId), 100);
+            $buffer->flush();
+        }
+
+        $buffer->add($this->connection, 'post_audit', $this->row('4'), 100);
+        $buffer->flush();
+
+        $this->assertCount(2, $this->logger->statementsStartingWith('INSERT'), 'One statement per table.');
+        $this->assertSame(['1', '2', '3'], $this->objectIds('author_audit'));
+        $this->assertSame(['4'], $this->objectIds('post_audit'));
+    }
+
+    public function testTheStatementOfASingleRowIsPreparedAgainOnANewConnection(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'auditor');
+        $configuration = new Configuration();
+        $configuration->setMiddlewares([$this->logger]);
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $path], $configuration);
+
+        try {
+            $this->createAuditTable('author_audit', $connection);
+            $this->logger->clear();
+            $buffer = new AuditInsertBuffer();
+            $buffer->add($connection, 'author_audit', $this->row('1'), 100);
+            $buffer->flush();
+
+            // a statement prepared before would write on the closed connection
+            $connection->close();
+            $buffer->add($connection, 'author_audit', $this->row('2'), 100);
+            $buffer->flush();
+
+            $this->assertCount(2, $this->logger->statementsStartingWith('INSERT'));
+            $this->assertSame(['1', '2'], $this->objectIds('author_audit', $connection));
+        } finally {
+            $connection->close();
+            unlink($path);
+        }
+    }
+
+    /**
+     * A kept statement holds its native connection, and so the database connection, open.
+     */
+    public function testTheStatementsOfAClosedConnectionAreDroppedAtTheNextWrite(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'auditor');
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $path]);
+
+        try {
+            $this->createAuditTable('author_audit', $connection);
+            $buffer = new AuditInsertBuffer();
+            $buffer->add($connection, 'author_audit', $this->row('1'), 100);
+            $buffer->flush();
+            $native = \WeakReference::create($connection->getNativeConnection());
+            $connection->close();
+
+            $buffer->add($this->connection, 'author_audit', $this->row('2'), 100);
+            $buffer->flush();
+            gc_collect_cycles();
+
+            $this->assertNull($native->get(), 'The native connection is released.');
+            $this->assertFalse($connection->isConnected(), 'The closed connection is not opened again.');
+        } finally {
+            $connection->close();
+            unlink($path);
+        }
+    }
+
+    public function testTheStatementsOfAReplacedNativeConnectionAreDroppedAtTheNextWrite(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'auditor');
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $path]);
+
+        try {
+            $this->createAuditTable('author_audit', $connection);
+            $buffer = new AuditInsertBuffer();
+            $buffer->add($connection, 'author_audit', $this->row('1'), 100);
+            $buffer->flush();
+            $native = \WeakReference::create($connection->getNativeConnection());
+            $connection->close();
+            $connection->executeQuery('SELECT 1'); // reconnects
+
+            $buffer->add($this->connection, 'author_audit', $this->row('2'), 100);
+            $buffer->flush();
+            gc_collect_cycles();
+
+            $this->assertNull($native->get(), 'The previous native connection is released.');
+        } finally {
+            $connection->close();
+            unlink($path);
+        }
+    }
+
+    public function testTheLeastRecentlyUsedStatementIsDroppedPastAHundred(): void
+    {
+        $prepared = new \ArrayObject();
+        $connection = $this->preparingConnection($prepared, new \ArrayObject());
+        $buffer = new AuditInsertBuffer();
+        $write = static function (string $table) use ($buffer, $connection): void {
+            $buffer->add($connection, $table, ['1'], 100, ['object_id']);
+            $buffer->flush();
+        };
+
+        for ($i = 0; $i < 100; ++$i) {
+            $write('t'.$i.'_audit');
+        }
+
+        $write('t0_audit');   // used again: t1 is now the least recently used
+        $write('t100_audit'); // drops t1
+        $write('t0_audit');
+        $this->assertCount(101, $prepared);
+
+        $write('t1_audit');
+        $this->assertCount(102, $prepared, 'The statement of t1 was dropped.');
+    }
+
+    public function testAKeptStatementDoesNotKeepTheValuesOfItsLastRow(): void
+    {
+        $bound = new \ArrayObject();
+        $buffer = new AuditInsertBuffer();
+        $buffer->add($this->preparingConnection(new \ArrayObject(), $bound), 'author_audit', $this->row('1'), 100);
+        $buffer->flush();
+
+        $this->assertSame(array_fill(1, \count(AuditInsertBuffer::COLUMNS), null), $bound->getArrayCopy());
+    }
+
+    public function testAStatementIsPreparedAgainForOtherColumns(): void
+    {
+        $buffer = new AuditInsertBuffer();
+        $buffer->add($this->connection, 'author_audit', $this->row('1'), 100);
+        $buffer->flush();
+        $columns = array_values(array_diff(AuditInsertBuffer::COLUMNS, ['extra_data']));
+        $buffer->add($this->connection, 'author_audit', array_values(array_diff_key($this->row('2'), [6 => null])), 100, $columns);
+        $buffer->flush();
+
+        $this->assertCount(2, $this->logger->statementsStartingWith('INSERT'));
+        $this->assertSame(['1', '2'], $this->objectIds('author_audit'));
+    }
+
+    public function testForgottenStatementsArePreparedAgain(): void
+    {
+        $buffer = new AuditInsertBuffer();
+        $buffer->add($this->connection, 'author_audit', $this->row('1'), 100);
+        $buffer->flush();
+        $buffer->forgetStatements();
+        $buffer->add($this->connection, 'author_audit', $this->row('2'), 100);
+        $buffer->flush();
+
+        $this->assertCount(2, $this->logger->statementsStartingWith('INSERT'));
+        $this->assertSame(['1', '2'], $this->objectIds('author_audit'));
     }
 
     public function testEveryColumnIsWrittenAsGiven(): void
@@ -255,14 +416,8 @@ final class AuditInsertBufferTest extends TestCase
      */
     public function testStatementsAreSplitWhenTheirValuesExceedTheByteCap(): void
     {
-        $statements = [];
-        $connection = $this->createStub(Connection::class);
-        $connection->method('getDatabasePlatform')->willReturn(new MySQLPlatform());
-        $connection->method('executeStatement')->willReturnCallback(static function (string $sql, array $params) use (&$statements): int {
-            $statements[] = $params;
-
-            return 1;
-        });
+        $statements = new \ArrayObject();
+        $connection = $this->recordingConnection(new MySQLPlatform(), $statements);
 
         $buffer = new AuditInsertBuffer();
         $large = str_repeat('x', 400 * 1_024);
@@ -278,21 +433,15 @@ final class AuditInsertBufferTest extends TestCase
         $columns = \count(AuditInsertBuffer::COLUMNS);
         $this->assertSame(
             [2 * $columns, $columns, $columns, $columns],
-            array_map(\count(...), $statements),
+            array_map(static fn (array $statement): int => \count($statement[1]), $statements->getArrayCopy()),
             'A statement closes before its values exceed 1 MiB, a larger row is written alone.',
         );
     }
 
     public function testTheByteCapCountsBytesNotCharacters(): void
     {
-        $statements = 0;
-        $connection = $this->createStub(Connection::class);
-        $connection->method('getDatabasePlatform')->willReturn(new MySQLPlatform());
-        $connection->method('executeStatement')->willReturnCallback(static function () use (&$statements): int {
-            ++$statements;
-
-            return 1;
-        });
+        $statements = new \ArrayObject();
+        $connection = $this->recordingConnection(new MySQLPlatform(), $statements);
 
         $buffer = new AuditInsertBuffer();
         // 600 KiB, 300 Ki characters
@@ -305,20 +454,14 @@ final class AuditInsertBufferTest extends TestCase
 
         $buffer->flush();
 
-        $this->assertSame(2, $statements);
+        $this->assertCount(2, $statements);
     }
 
     #[DataProvider('provideStatementsFollowThePlatformCases')]
     public function testStatementsFollowThePlatform(AbstractPlatform $platform, int $maxRows, string $jsonPlaceholder): void
     {
-        $statements = [];
-        $connection = $this->createStub(Connection::class);
-        $connection->method('getDatabasePlatform')->willReturn($platform);
-        $connection->method('executeStatement')->willReturnCallback(static function (string $sql, array $params) use (&$statements): int {
-            $statements[] = [$sql, $params];
-
-            return 1;
-        });
+        $statements = new \ArrayObject();
+        $connection = $this->recordingConnection($platform, $statements);
 
         $buffer = new AuditInsertBuffer();
         for ($i = 1; $i <= $maxRows + 1; ++$i) {
@@ -352,6 +495,66 @@ final class AuditInsertBufferTest extends TestCase
         yield 'MariaDB' => [new MariaDBPlatform(), 500, '?'];
 
         yield 'other platform' => [new SQLServerPlatform(), 99, '?'];
+    }
+
+    /**
+     * A connection of $platform that records the SQL and the values of every statement it runs, prepared or not.
+     *
+     * @param \ArrayObject<int, array{string, list<mixed>}> $statements
+     */
+    private function recordingConnection(AbstractPlatform $platform, \ArrayObject $statements): Connection
+    {
+        $connection = $this->createStub(Connection::class);
+        $connection->method('getDatabasePlatform')->willReturn($platform);
+        $connection->method('getNativeConnection')->willReturn(new \stdClass());
+        $connection->method('isConnected')->willReturn(true);
+        $connection->method('executeStatement')->willReturnCallback(static function (string $sql, array $params) use ($statements): int {
+            $statements[] = [$sql, array_values($params)];
+
+            return 1;
+        });
+        $connection->method('prepare')->willReturnCallback(function (string $sql) use ($statements): Statement {
+            $values = new \ArrayObject();
+            $statement = $this->createStub(Statement::class);
+            $statement->method('bindValue')->willReturnCallback(static function (int $position, mixed $value) use ($values): void {
+                $values[$position - 1] = $value;
+            });
+            $statement->method('executeStatement')->willReturnCallback(static function () use ($sql, $values, $statements): int {
+                $statements[] = [$sql, $values->getArrayCopy()];
+                $values->exchangeArray([]);
+
+                return 1;
+            });
+
+            return $statement;
+        });
+
+        return $connection;
+    }
+
+    /**
+     * A connection on SQLite that records the SQL of the statements it prepares, and the values last bound to them.
+     *
+     * @param \ArrayObject<int, string> $prepared
+     * @param \ArrayObject<int, mixed>  $bound    by position
+     */
+    private function preparingConnection(\ArrayObject $prepared, \ArrayObject $bound): Connection
+    {
+        $connection = $this->createStub(Connection::class);
+        $connection->method('getDatabasePlatform')->willReturn(new SQLitePlatform());
+        $connection->method('getNativeConnection')->willReturn(new \stdClass());
+        $connection->method('isConnected')->willReturn(true);
+        $connection->method('prepare')->willReturnCallback(function (string $sql) use ($prepared, $bound): Statement {
+            $prepared[] = $sql;
+            $statement = $this->createStub(Statement::class);
+            $statement->method('bindValue')->willReturnCallback(static function (int $position, mixed $value) use ($bound): void {
+                $bound[$position] = $value;
+            });
+
+            return $statement;
+        });
+
+        return $connection;
     }
 
     /**
