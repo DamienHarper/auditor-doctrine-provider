@@ -413,9 +413,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
             'extra_data' => $this->flushExtraData,
             'blame_id' => $this->flushBlameId,
             'blame' => $this->flushBlameJson,
-            // a chained table (integrity) stores the date to the second: its hash covers the value read back, and
-            // MySQL DATETIME and PostgreSQL TIMESTAMP(0) round the fraction
-            'created_at' => null !== $this->flushCreatedAt && $configuration->isChainedAuditTable($auditTable) ? mb_substr($this->flushCreatedAt, 0, 19) : $this->flushCreatedAt,
+            'created_at' => $this->flushCreatedAt,
         ];
 
         $roots = $this->roots($entityClass, $entityObject);

@@ -10,6 +10,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Auditing\Integrity\ChainHeadsTest;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 
@@ -70,15 +71,21 @@ final class ChainHeads
             return;
         }
 
+        self::assertSupportedPlatform($connection->getDatabasePlatform());
         $this->assertTransaction($connection);
         ksort($missing, SORT_STRING);
 
         $unknown = array_filter($missing, fn (string $auditTable): bool => !$this->known->has($connection, $auditTable));
         if ([] !== $unknown) {
             // A table chained for the first time (or created by a migration, which writes no rows) gets its head at
-            // the start of the chain; an existing head is left as it is. A concurrent transaction creating the same
-            // head waits for this one, then creates nothing.
-            $this->createHeads($connection, $unknown);
+            // the start of the chain. The heads found by a read without lock are left to the locking read below, so
+            // that the rows of existing heads are only ever locked in one order, the one of the database. A
+            // concurrent transaction creating the same head waits for this one, then creates nothing.
+            $absent = array_diff_key($unknown, $this->existing($connection, $unknown));
+            if ([] !== $absent) {
+                $this->createHeads($connection, $absent);
+            }
+
             $this->known->add($connection, $unknown);
         }
 
@@ -110,17 +117,46 @@ final class ChainHeads
      */
     public function link(Connection $connection, string $auditTable, array $row): array
     {
+        [$hash, $previous] = $this->next($connection, $auditTable, $row);
+        $this->move($connection, $auditTable, $hash);
+
+        return [$hash, $previous];
+    }
+
+    /**
+     * The hash an entry gets linked to the chain of its table, and the one of the entry before it, without moving
+     * the head (move() does, once the entry is written). The head is locked first if needed.
+     *
+     * @param array<string, mixed> $row the columns of the entry, as written
+     *
+     * @return array{string, string} hash, previous hash
+     *
+     * @throws InvalidArgumentException when a column of the entry cannot be read
+     */
+    public function next(Connection $connection, string $auditTable, array $row): array
+    {
         $key = $this->key($connection, $auditTable);
         if (!isset($this->heads[$key])) {
             $this->lock($connection, [$auditTable]);
         }
 
         $previous = $this->heads[$key][2];
-        $hash = EntryHasher::hash($row, $previous);
+
+        return [EntryHasher::hash($row, $previous), $previous];
+    }
+
+    /**
+     * Moves the head of a locked table to the hash of the entry just written.
+     */
+    public function move(Connection $connection, string $auditTable, string $hash): void
+    {
+        $key = $this->key($connection, $auditTable);
+        if (!isset($this->heads[$key])) {
+            throw new \LogicException(\sprintf('The chain head of "%s" is not locked.', $auditTable));
+        }
+
         $this->heads[$key][2] = $hash;
         $this->heads[$key][3] = true;
-
-        return [$hash, $previous];
     }
 
     /**
@@ -151,6 +187,40 @@ final class ChainHeads
     public function hasMoved(): bool
     {
         return array_any($this->heads, static fn (array $head): bool => $head[3]);
+    }
+
+    /**
+     * Refuses a platform whose locking and upsert statements are not known: MySQL, MariaDB, PostgreSQL and SQLite only.
+     *
+     * @throws \LogicException
+     */
+    public static function assertSupportedPlatform(AbstractPlatform $platform): void
+    {
+        if (!$platform instanceof AbstractMySQLPlatform && !$platform instanceof PostgreSQLPlatform && !$platform instanceof SQLitePlatform) {
+            throw new \LogicException(\sprintf('The integrity of the audit tables needs MySQL, MariaDB, PostgreSQL or SQLite: %s is not supported.', $platform::class));
+        }
+    }
+
+    /**
+     * The heads of $auditTables that exist, read without lock.
+     *
+     * @param array<string, string> $auditTables by lowercased name
+     *
+     * @return array<string, true> by lowercased name
+     */
+    private function existing(Connection $connection, array $auditTables): array
+    {
+        $existing = [];
+        $found = $connection->fetchFirstColumn(
+            \sprintf('SELECT audit_table FROM %s WHERE audit_table IN (?)', $this->chainTable),
+            [array_values($auditTables)],
+            [ArrayParameterType::STRING],
+        );
+        foreach ($found as $auditTable) {
+            $existing[mb_strtolower((string) $auditTable)] = true;
+        }
+
+        return $existing;
     }
 
     /**
@@ -194,17 +264,14 @@ final class ChainHeads
      */
     private function createHeads(Connection $connection, array $auditTables): void
     {
-        $platform = $connection->getDatabasePlatform();
-        [$insert, $conflict] = match (true) {
-            $platform instanceof AbstractMySQLPlatform => ['INSERT INTO', ' ON DUPLICATE KEY UPDATE hash = hash'],
-            $platform instanceof PostgreSQLPlatform, $platform instanceof SQLitePlatform => ['INSERT INTO', ' ON CONFLICT (audit_table) DO NOTHING'],
-            default => ['INSERT INTO', ''],
-        };
+        $conflict = $connection->getDatabasePlatform() instanceof AbstractMySQLPlatform
+            ? ' ON DUPLICATE KEY UPDATE hash = hash'
+            : ' ON CONFLICT (audit_table) DO NOTHING';   // PostgreSQL, SQLite
 
         $updatedAt = new \DateTimeImmutable('now', new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
         foreach ($auditTables as $auditTable) {
             $connection->executeStatement(
-                \sprintf('%s %s (audit_table, hash, updated_at) VALUES (?, ?, ?)%s', $insert, $this->chainTable, $conflict),
+                \sprintf('INSERT INTO %s (audit_table, hash, updated_at) VALUES (?, ?, ?)%s', $this->chainTable, $conflict),
                 [$auditTable, EntryHasher::GENESIS, $updatedAt],
             );
         }

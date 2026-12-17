@@ -403,6 +403,12 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
 
         \assert($this->configuration instanceof Configuration);   // helps PHPStan
         $isChained = $this->configuration->isChainedAuditTable($auditTable);
+        if ($isChained && \is_string($payload['created_at'] ?? null)) {
+            // a chained table stores the date to the second: its hash covers the value read back, and MySQL DATETIME
+            // and PostgreSQL TIMESTAMP(0) round a fraction (also one set by a listener, or an entry dispatched by hand)
+            $payload['created_at'] = mb_substr($payload['created_at'], 0, 19);
+        }
+
         if ($isChained && !$this->chainHeads instanceof ChainHeads) {
             // outside of a commit (an entry dispatched by hand): linked in a database transaction of its own, or in a
             // savepoint of the current one
@@ -437,8 +443,10 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
 
         $connection = $this->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
         if ($isChained) {
+            // the head moves once the entry is written: an INSERT that fails (its exception may be ignored when
+            // another storage provider stored the entry) leaves the chain as it was
             \assert($this->chainHeads instanceof ChainHeads);
-            [$payload['hash'], $payload['previous_hash']] = $this->chainHeads->link($connection, $auditTable, $payload);
+            [$payload['hash'], $payload['previous_hash']] = $this->chainHeads->next($connection, $auditTable, $payload);
         }
 
         $cacheKey = spl_object_id($connection).'.'.$auditTable;
@@ -487,6 +495,11 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         } else {
             $statement->executeStatement();
             $id = $connection->lastInsertId();
+        }
+
+        if ($isChained) {
+            \assert($this->chainHeads instanceof ChainHeads && \is_string($payload['hash']));
+            $this->chainHeads->move($connection, $auditTable, $payload['hash']);
         }
 
         $rootRows = $this->rootRows($roots, $auditTable, $payload);

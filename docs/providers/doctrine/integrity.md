@@ -52,9 +52,13 @@ audit tables:
 | `{table_prefix}audit_checkpoint` | The checkpoints: seals, prunes and redactions |
 
 Entities sharing an audit table (single table inheritance) must have the same `integrity` value: the provider refuses
-a configuration where they differ. Turning the option off later keeps the hash columns, but `audit:verify` no longer checks
-the table and new entries are written without hash: turned on again, the table reports them as unchained entries
-(`unchained_entry`).
+a configuration where they differ. A chained table stays chained: with the option turned off, its new entries would be
+written without hash and reported as unchained entries (`unchained_entry`), so `audit:schema:update` refuses the change.
+To stop chaining a table, seal it and keep a copy of its checkpoints, then drop its `hash` and `previous_hash` columns
+and its row of `{table_prefix}audit_chain`.
+
+Integrity needs MySQL, MariaDB, PostgreSQL or SQLite: on another platform, the schema update and the first chained
+write are refused.
 
 Entries written before the table was chained are left as they are: `audit:verify` counts them apart, as a notice.
 
@@ -64,9 +68,10 @@ The entries are chained when they are written, at the commit of the audited tran
 
 1. Before writing its first entry, the transaction locks the heads of the chained tables it writes to
    (`SELECT … FOR UPDATE`, one statement for all of them, in the order of their names, so that two transactions never
-   wait for each other).
+   wait for each other). The first time a process writes to a table, it also looks for its head without lock, and
+   creates it when missing.
 2. Each entry gets the hash of its canonical form linked to the previous hash (SHA-256), whether it is written alone
-   or with a multi-row `INSERT` (`batch_size`).
+   or with a multi-row `INSERT` (`batch_size`). An entry written alone moves the head once its `INSERT` succeeded.
 3. The heads are moved (one `UPDATE` statement, executed once per table), then the transaction commits: entries and
    heads together, or neither.
 
@@ -75,8 +80,8 @@ The cost is two statements per database transaction that writes chained entries,
 for the lock when concurrent transactions write to the same table: they write their entries one after the other.
 See [Performance](performance.md).
 
-A chained table stores `created_at` to the second: MySQL `DATETIME` and PostgreSQL `TIMESTAMP(0)` round a fraction,
-and the hash covers the value read back.
+A chained table stores `created_at` to the second, whoever set it (a `LifecycleEvent` listener, an entry dispatched by
+hand): MySQL `DATETIME` and PostgreSQL `TIMESTAMP(0)` round a fraction, and the hash covers the value read back.
 
 ### Isolation level
 

@@ -139,10 +139,10 @@ final readonly class Snapshotter
      */
     private function write(EntityManagerInterface $entityManager, array $entities, string $transactionId, bool $force, int $batchSize): int
     {
-        $buffer = new AuditInsertBuffer($batchSize);
-        $previous = $this->provider->useInsertBuffer($buffer);
         // a chained audit table (integrity) is linked once per batch, its head locked until the COMMIT
         $chainHeads = $this->provider->createChainHeads();
+        $buffer = new AuditInsertBuffer($batchSize);
+        $previous = $this->provider->useInsertBuffer($buffer);
         $previousChainHeads = $this->provider->useChainHeads($chainHeads);
 
         try {

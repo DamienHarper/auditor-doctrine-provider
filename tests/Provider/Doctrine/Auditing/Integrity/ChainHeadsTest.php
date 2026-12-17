@@ -12,6 +12,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 
@@ -99,6 +100,18 @@ final class ChainHeadsTest extends TestCase
             $heads->save();
             $this->assertSame(['author_audit' => true, 'post_audit' => true], $this->untouchedHeads());
         });
+    }
+
+    public function testAnUnsupportedPlatformIsRefused(): void
+    {
+        $connection = $this->createStub(Connection::class);
+        $connection->method('getDatabasePlatform')->willReturn(new SQLServerPlatform());
+        $connection->method('isTransactionActive')->willReturn(true);
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('needs MySQL, MariaDB, PostgreSQL or SQLite');
+
+        $this->heads()->lock($connection, ['author_audit']);
     }
 
     public function testAHeadThatCannotBeCreatedIsReported(): void

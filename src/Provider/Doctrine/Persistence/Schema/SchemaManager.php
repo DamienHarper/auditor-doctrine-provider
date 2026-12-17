@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Schema;
 
 use DH\Auditor\Exception\InvalidArgumentException;
+use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
@@ -642,15 +643,30 @@ final readonly class SchemaManager
     }
 
     /**
-     * Whether the audit table of an entity is chained: its "integrity" option is on, or the existing table already
-     * has the hash columns (never dropped, so that turning the option off keeps the chain written so far).
+     * Whether the audit table of an entity is chained: its "integrity" option is on. A table that has the hash columns
+     * stays chained: turning the option off is refused, its new entries would be written without hash and reported
+     * as unchained entries.
+     *
+     * @throws InvalidArgumentException when the existing table is chained and the option is off
      */
     private function isChained(string $entity, ?Table $currentTable = null): bool
     {
         /** @var Configuration $configuration */
         $configuration = $this->provider->getConfiguration();
+        if ($configuration->isIntegrityEnabled($entity)) {
+            return true;
+        }
 
-        return $configuration->isIntegrityEnabled($entity) || (bool) $currentTable?->hasColumn('hash');
+        if (true === $currentTable?->hasColumn('hash')) {
+            throw new InvalidArgumentException(\sprintf(
+                'The audit table "%s" of "%s" is chained, but its "integrity" option is off: its new entries would be written without hash, and reported as unchained. Turn the option on again, or stop chaining the table: drop its "hash" and "previous_hash" columns and its row of "%s" (seal it and keep a copy of its checkpoints first).',
+                $this->resolveAuditTableName($entity, $configuration),
+                $entity,
+                $configuration->getChainTableName(),
+            ));
+        }
+
+        return false;
     }
 
     /**
@@ -672,6 +688,8 @@ final readonly class SchemaManager
      */
     private function integrityTables(Connection $connection): array
     {
+        ChainHeads::assertSupportedPlatform($connection->getDatabasePlatform());
+
         /** @var Configuration $configuration */
         $configuration = $this->provider->getConfiguration();
         $platformOptions = PlatformHelper::getColumnPlatformOptions($connection);

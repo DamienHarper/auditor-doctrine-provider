@@ -104,11 +104,13 @@ final class DoctrineSubscriber implements ResetInterface
                 $hasEntries = false;
                 // with a positive `batch_size`, audit entries are written by the driver when the transaction is committed
                 $previousBuffer = $this->provider->useInsertBuffer($driver->getInsertBuffer());
-                // chained audit tables (integrity): their heads are locked until the COMMIT
-                $chainHeads = $this->provider->createChainHeads();
-                $previousChainHeads = $this->provider->useChainHeads($chainHeads);
+                $previousChainHeads = $this->provider->useChainHeads(null);
 
                 try {
+                    // chained audit tables (integrity): their heads are locked until the COMMIT; an invalid integrity
+                    // configuration throws here, and the flusher is still dropped
+                    $chainHeads = $this->provider->createChainHeads();
+                    $this->provider->useChainHeads($chainHeads);
                     if ($chainHeads instanceof ChainHeads) {
                         $this->provider->lockChainHeads($chainHeads, $entityManager->getConnection(), [
                             $transaction,

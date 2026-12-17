@@ -23,6 +23,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Retention\RetentionPruner;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Provider\Doctrine\Service\StorageService;
+use DH\Auditor\Tests\Fixtures\Provider\StorageNoAuditProvider;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Bike;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
@@ -33,6 +34,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Schema\Column;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -162,6 +164,14 @@ final class IntegrityManagerTest extends TestCase
         $this->assertSame(2, $report->entries);
     }
 
+    public function testTheDateOfAnEntryDispatchedByHandIsStoredToTheSecond(): void
+    {
+        $this->dispatchEntry(Author::class, '1', 'PT1M', 'Y-m-d H:i:s.700000');
+
+        $this->assertMatchesRegularExpression('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', (string) $this->rows(Author::class)[0]['created_at']);
+        $this->assertTrue($this->verify(Author::class)->isValid());
+    }
+
     public function testAnEntryDispatchedInsideATransactionIsChained(): void
     {
         $this->connection()->transactional(function (): void {
@@ -197,13 +207,19 @@ final class IntegrityManagerTest extends TestCase
         $this->assertTrue($this->verify(Post::class)->isValid());
     }
 
-    public function testTheHashColumnsOfATableNoLongerChainedAreKept(): void
+    public function testTurningTheIntegrityOfAChainedTableOffIsRefused(): void
     {
         $this->writeBlog();
         $this->options = [];
         $this->rebuild(keepSchema: true);
 
-        $this->assertSame([], array_merge(...array_values(new SchemaManager($this->provider)->getUpdateAuditSchemaSql())));
+        try {
+            new SchemaManager($this->provider)->getUpdateAuditSchemaSql();
+            $this->fail('The schema update should have been refused.');
+        } catch (InvalidArgumentException $exception) {
+            $this->assertStringContainsString('is chained, but its "integrity" option is off', $exception->getMessage());
+        }
+
         $this->assertContains('hash', $this->columns(Author::class));
     }
 
@@ -215,6 +231,64 @@ final class IntegrityManagerTest extends TestCase
         $this->expectExceptionMessage('share the audit table');
 
         $this->rebuild();
+    }
+
+    public function testAnEntryThatCannotBeWrittenLeavesTheChainAsItWas(): void
+    {
+        $this->rebuild(['batch_size' => 0]);
+        if (!$this->connection()->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('The INSERT is refused by an SQLite trigger.');
+        }
+
+        // another storage provider stores the entry: the failure of this one is ignored
+        $this->provider->getAuditor()->registerProvider(new StorageNoAuditProvider());
+        $this->connection()->executeStatement(\sprintf(
+            "CREATE TRIGGER refuse_john BEFORE INSERT ON %s WHEN NEW.diffs LIKE '%%John%%' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            $this->auditTable(Author::class),
+        ));
+
+        $em = $this->entityManager();
+        $em->persist(new Author()->setFullname('John')->setEmail('john@example.com'));
+        $em->persist(new Author()->setFullname('Chuck')->setEmail('chuck@example.com'));
+        $em->flush();
+
+        $this->assertCount(1, $this->rows(Author::class));
+        $this->assertTrue($this->verify(Author::class)->isValid());
+    }
+
+    public function testAnInvalidConfigurationAtTheCommitDoesNotStopTheAuditing(): void
+    {
+        $em = $this->entityManager();
+        $connection = $this->connection();
+        $this->entityOptions = [Car::class => ['integrity' => false]];
+        $this->configureEntities();
+
+        $connection->beginTransaction();
+        $em->persist(new Author()->setFullname('John')->setEmail('john@example.com'));
+        $em->flush();
+
+        try {
+            $connection->commit();
+            $this->fail('The commit should have been refused.');
+        } catch (InvalidArgumentException $exception) {
+            $this->assertStringContainsString('share the audit table', $exception->getMessage());
+        }
+
+        if ($connection->isTransactionActive()) {
+            $connection->rollBack();
+        }
+
+        $em->clear();
+        $this->entityOptions = [];
+        $this->configureEntities();
+        $em->persist(new Author()->setFullname('Chuck')->setEmail('chuck@example.com'));
+        $em->flush();
+
+        $this->assertSame(['Chuck'], array_map(
+            static fn (array $row): string => json_decode((string) $row['diffs'], true)['changes']['fullname']['new'],
+            $this->rows(Author::class),
+        ));
+        $this->assertTrue($this->verify(Author::class)->isValid());
     }
 
     public function testAnInvalidIntegrityOptionIsRefused(): void
@@ -610,7 +684,7 @@ final class IntegrityManagerTest extends TestCase
         $em->flush();
     }
 
-    private function dispatchEntry(string $entity, string $objectId, string $age): void
+    private function dispatchEntry(string $entity, string $objectId, string $age, string $format = 'Y-m-d H:i:s'): void
     {
         $createdAt = new \DateTimeImmutable('now', new \DateTimeZone($this->provider->getAuditor()->getConfiguration()->timezone))->sub(new \DateInterval($age));
         $this->provider->getAuditor()->getEventDispatcher()->dispatch(new LifecycleEvent([
@@ -625,7 +699,7 @@ final class IntegrityManagerTest extends TestCase
             'extra_data' => null,
             'blame_id' => '1',
             'blame' => '{"username":"dark.vador","user_fqdn":null,"user_firewall":"main","ip":"1.2.3.4"}',
-            'created_at' => $createdAt->format('Y-m-d H:i:s'),
+            'created_at' => $createdAt->format($format),
         ]));
     }
 
