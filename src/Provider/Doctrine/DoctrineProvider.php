@@ -404,8 +404,8 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         \assert($this->configuration instanceof Configuration);   // helps PHPStan
         $isChained = $this->configuration->isChainedAuditTable($auditTable);
         if ($isChained && !$this->chainHeads instanceof ChainHeads) {
-            // outside of a commit (an entry dispatched by hand): linked in a database transaction of its own, or in
-            // the current one
+            // outside of a commit (an entry dispatched by hand): linked in a database transaction of its own, or in a
+            // savepoint of the current one
             $this->persistLinked($event, $entity);
 
             return;
