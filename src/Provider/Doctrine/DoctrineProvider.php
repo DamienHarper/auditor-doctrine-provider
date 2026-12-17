@@ -15,7 +15,10 @@ use DH\Auditor\Provider\ConfigurationInterface;
 use DH\Auditor\Provider\Doctrine\Auditing\Attribute\AttributeLoader;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditInsertBuffer;
 use DH\Auditor\Provider\Doctrine\Auditing\Event\DoctrineSubscriber;
+use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
+use DH\Auditor\Provider\Doctrine\Auditing\Integrity\KnownHeads;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\TransactionManager;
+use DH\Auditor\Provider\Doctrine\Model\Transaction;
 use DH\Auditor\Provider\Doctrine\Persistence\Event\CreateSchemaListener;
 use DH\Auditor\Provider\Doctrine\Persistence\Event\TableSchemaListener;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
@@ -24,6 +27,7 @@ use DH\Auditor\Provider\Doctrine\Service\StorageService;
 use DH\Auditor\Provider\ProviderInterface;
 use DH\Auditor\Provider\Service\AuditingServiceInterface;
 use DH\Auditor\Tests\Provider\Doctrine\DoctrineProviderTest;
+use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Statement;
 use Doctrine\ORM\EntityManagerInterface;
@@ -105,6 +109,16 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
      */
     private array $writtenRootRows = [];
 
+    /**
+     * Chain heads of the database transaction being committed, if any (integrity).
+     */
+    private ?ChainHeads $chainHeads = null;
+
+    /**
+     * Chain heads known to exist (integrity).
+     */
+    private readonly KnownHeads $knownHeads;
+
     private ?string $writtenRootRowsTransaction = null;
 
     public function __construct(ConfigurationInterface $configuration)
@@ -112,6 +126,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         $this->configuration = $configuration;
         $this->logger = new NullLogger();
         $this->transactionManager = new TransactionManager($this);
+        $this->knownHeads = new KnownHeads();
 
         \assert($this->configuration instanceof Configuration);    // helps PHPStan
         $this->configuration->setProvider($this);
@@ -221,6 +236,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         // The buffer of a commit in progress is left in use: it is restored by the flusher processing that commit,
         // and without it an INSERT failure would be ignored by the auditor instead of failing the commit.
         $this->preparedStatements = [];
+        $this->knownHeads->clear();
 
         $this->doctrineSubscriber?->reset();
     }
@@ -273,6 +289,86 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     }
 
     /**
+     * Sets the chain heads the entries of chained audit tables are linked with, and returns the previous ones. The
+     * caller saves them before the COMMIT, then restores the previous ones.
+     *
+     * @internal
+     */
+    public function useChainHeads(?ChainHeads $chainHeads): ?ChainHeads
+    {
+        $previous = $this->chainHeads;
+        $this->chainHeads = $chainHeads;
+
+        return $previous;
+    }
+
+    /**
+     * New chain heads for a database transaction, null when no audit table is chained.
+     *
+     * @internal
+     */
+    public function createChainHeads(): ?ChainHeads
+    {
+        \assert($this->configuration instanceof Configuration);   // helps PHPStan
+
+        return $this->configuration->hasIntegrity() ? $this->newChainHeads() : null;
+    }
+
+    /**
+     * New chain heads, e.g. to write a checkpoint.
+     *
+     * @internal
+     */
+    public function newChainHeads(): ChainHeads
+    {
+        \assert($this->configuration instanceof Configuration);   // helps PHPStan
+
+        return new ChainHeads($this->configuration->getChainTableName(), $this->knownHeads);
+    }
+
+    /**
+     * Locks at once the heads of the chained audit tables the given transaction models write to on $connection, so
+     * that concurrent transactions lock them in the same order. A table missed here is locked at its first entry.
+     *
+     * @internal
+     *
+     * @param iterable<Transaction> $transactions
+     */
+    public function lockChainHeads(ChainHeads $chainHeads, Connection $connection, iterable $transactions): void
+    {
+        \assert($this->configuration instanceof Configuration);   // helps PHPStan
+        $entities = $this->configuration->getEntities();
+
+        $auditTables = [];
+        $classes = [];
+        foreach ($transactions as $transaction) {
+            foreach ([$transaction->getInserted(), $transaction->getUpdated(), $transaction->getRemoved()] as $dtos) {
+                foreach ($dtos as $dto) {
+                    $classes[$dto->source::class] = true;
+                }
+            }
+
+            foreach ([$transaction->getAssociated(), $transaction->getDissociated()] as $dtos) {
+                foreach ($dtos as $dto) {
+                    $classes[$dto->source::class] = true;
+                    $classes[$dto->getTarget()::class] = true;
+                }
+            }
+        }
+
+        foreach (array_keys($classes) as $class) {
+            $class = DoctrineHelper::getRealClassName($class);
+            $auditTable = \is_array($entities[$class] ?? null) ? ($entities[$class]['computed_audit_table_name'] ?? null) : null;
+            if (\is_string($auditTable) && $this->configuration->isChainedAuditTable($auditTable)
+                && $this->getStorageServiceForEntity($class)->getEntityManager()->getConnection() === $connection) {
+                $auditTables[] = $auditTable;
+            }
+        }
+
+        $chainHeads->lock($connection, $auditTables);
+    }
+
+    /**
      * Sets the buffer of the database transaction being committed (null when no commit is in progress) and returns
      * the previous one, to restore once that commit is processed: a commit may happen while another one is processed.
      *
@@ -306,13 +402,28 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         unset($payload['table'], $payload['entity'], $payload['roots']);
 
         \assert($this->configuration instanceof Configuration);   // helps PHPStan
+        $isChained = $this->configuration->isChainedAuditTable($auditTable);
+        if ($isChained && !$this->chainHeads instanceof ChainHeads) {
+            // outside of a commit (an entry dispatched by hand): linked in a database transaction of its own, or in
+            // the current one
+            $this->persistLinked($event, $entity);
+
+            return;
+        }
+
+        $columns = $isChained ? AuditInsertBuffer::CHAINED_COLUMNS : AuditInsertBuffer::COLUMNS;
         $buffer = $this->activeBuffer;
         $batchSize = $this->activeBatchSize;
         if ($batchSize > 0 && $buffer instanceof AuditInsertBuffer) {
             // written when the database transaction is committed: the id of the audit entry is not known yet
             try {
                 $connection = $this->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
-                $buffer->add($connection, $auditTable, $this->row($payload), $batchSize);
+                if ($isChained) {
+                    \assert($this->chainHeads instanceof ChainHeads);
+                    [$payload['hash'], $payload['previous_hash']] = $this->chainHeads->link($connection, $auditTable, $payload);
+                }
+
+                $buffer->add($connection, $auditTable, $this->row($payload, $columns), $batchSize, $columns);
                 foreach ($this->rootRows($roots, $auditTable, $payload) as $rootRow) {
                     $buffer->add($connection, $this->rootIndexTable(), $rootRow, $batchSize, AuditInsertBuffer::ROOT_COLUMNS);
                 }
@@ -325,6 +436,10 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         }
 
         $connection = $this->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
+        if ($isChained) {
+            \assert($this->chainHeads instanceof ChainHeads);
+            [$payload['hash'], $payload['previous_hash']] = $this->chainHeads->link($connection, $auditTable, $payload);
+        }
 
         $cacheKey = spl_object_id($connection).'.'.$auditTable;
         $isPostgreSQL = $connection->getDatabasePlatform() instanceof PostgreSQLPlatform;
@@ -333,7 +448,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
             // PostgreSQL requires an explicit ::jsonb cast for jsonb columns in prepared statements
             // (the driver otherwise infers the placeholder type as text, causing a type mismatch).
             $jsonCast = $isPostgreSQL ? '::jsonb' : '';
-            $keys = AuditInsertBuffer::COLUMNS;
+            $keys = $columns;
             $placeholders = array_map(
                 static fn (string $col): string => \in_array($col, AuditInsertBuffer::JSON_COLUMNS, true)
                     ? '?'.$jsonCast
@@ -357,9 +472,10 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
 
         $statement = $this->preparedStatements[$cacheKey];
 
+        // the chained columns start with the other ones: one index serves both
         $fieldIndex = self::$fieldIndex ??= array_map(
             static fn (int $i): int => $i + 1,
-            array_flip(AuditInsertBuffer::COLUMNS)
+            array_flip(AuditInsertBuffer::CHAINED_COLUMNS)
         );
 
         foreach ($payload as $key => $value) {
@@ -559,6 +675,12 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
                 }
             }
 
+            // So does a configured "integrity", unless null: null leaves the choice to the attribute, then to the
+            // provider option.
+            if (null !== ($entities[$entity]['integrity'] ?? null)) {
+                $merged[$entity]['integrity'] = $entities[$entity]['integrity'];
+            }
+
             // An entity disabled in the configuration is loaded disabled despite #[Auditable]. A configured `true`
             // cannot re-enable an #[Auditable(enabled: false)] entity: auditor-bundle sets it by default on every entity.
             if (false === ($entities[$entity]['enabled'] ?? null)) {
@@ -712,16 +834,44 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     }
 
     /**
-     * Values of the audit entry, ordered like AuditInsertBuffer::COLUMNS.
+     * Persists an entry of a chained audit table outside of a commit: its chain head is locked and saved around it,
+     * in a database transaction of its own when none is active.
+     */
+    private function persistLinked(LifecycleEvent $event, string $entity): void
+    {
+        $connection = $this->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
+        $persist = function () use ($event): void {
+            \assert($this->configuration instanceof Configuration);   // helps PHPStan
+            $chainHeads = $this->newChainHeads();
+            $previous = $this->useChainHeads($chainHeads);
+
+            try {
+                $this->persist($event);
+                $chainHeads->save();
+            } finally {
+                $this->useChainHeads($previous);
+            }
+        };
+
+        if ($connection->isTransactionActive()) {
+            $persist();
+        } else {
+            $connection->transactional($persist);
+        }
+    }
+
+    /**
+     * Values of the audit entry, ordered like $columns (AuditInsertBuffer::COLUMNS, or CHAINED_COLUMNS).
      *
      * @param array<array-key, mixed> $payload
+     * @param list<string>            $columns
      *
      * @return list<mixed>
      */
-    private function row(array $payload): array
+    private function row(array $payload, array $columns = AuditInsertBuffer::COLUMNS): array
     {
         $row = [];
-        foreach (AuditInsertBuffer::COLUMNS as $column) {
+        foreach ($columns as $column) {
             if (!\array_key_exists($column, $payload)) {
                 // LifecycleEvent requires every column it knows of: guards against a column it does not require yet
                 throw new \LogicException(\sprintf('The audit entry has no "%s" value.', $column));

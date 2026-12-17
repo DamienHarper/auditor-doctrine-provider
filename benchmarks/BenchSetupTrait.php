@@ -60,6 +60,8 @@ trait BenchSetupTrait
             'entities'        => [],
             // BENCH_BATCH_SIZE=500 measures the multi-row INSERT of audit entries, BENCH_BATCH_SIZE=auto the default
             'batch_size'      => 'auto' === getenv('BENCH_BATCH_SIZE') ? 'auto' : max(0, (int) (getenv('BENCH_BATCH_SIZE') ?: 0)),
+            // BENCH_INTEGRITY=1 chains the audit tables (integrity): the cost of the head lock and of the hashes
+            'integrity'       => '1' === getenv('BENCH_INTEGRITY'),
         ]);
         $this->provider = new DoctrineProvider($providerConfig);
         $auditor->registerProvider($this->provider);

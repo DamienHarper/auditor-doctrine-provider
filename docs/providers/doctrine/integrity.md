@@ -1,0 +1,191 @@
+---
+description: "Verifiable integrity of the Doctrine audit tables: hash chain written in the audited transaction, signed checkpoints, audit:verify, retention and erasure of chained entries."
+---
+
+# Integrity
+
+> **Tell a modified, deleted or inserted audit entry from the ones auditor wrote**
+
+With the `integrity` option, each entry of an audit table carries the hash of its content and the hash of the entry
+before it: the entries of the table form a chain. `audit:verify` recomputes every hash and finds a modified entry, a
+deleted one (in the middle or at the end of the table), an inserted one and a reordering. Signed checkpoints
+(`audit:checkpoint`) go further: someone who can write to the database can rewrite a whole chain, not forge the
+Ed25519 signature of a checkpoint without the signing key.
+
+The principles, the threat model and the canonical form of an entry are described in
+[Integrity](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity) (core documentation); how they
+map to GDPR, ISO 27001, PCI DSS or NIS2 requirements in
+[Compliance](https://damienharper.github.io/auditor-docs/auditor/compliance). This page covers the Doctrine provider.
+
+## 🔗 Enabling it
+
+```php
+use DH\Auditor\Provider\Doctrine\Configuration;
+
+$configuration = new Configuration([
+    'integrity' => true,                        // every audited entity
+    'integrity_signing_key' => $_ENV['AUDIT_SIGNING_KEY'] ?? null,
+    'integrity_verify_keys' => [],              // public keys of former signing keys
+]);
+```
+
+An entity can also choose for itself, whatever the provider option:
+
+```php
+#[Auditable(integrity: true)]
+class Payment {}
+
+// or in the entity configuration, which takes precedence over the attribute
+'entities' => [
+    App\Entity\Payment::class => ['integrity' => true],
+    App\Entity\Session::class => ['integrity' => false],
+],
+```
+
+Then update the schema (`audit:schema:update`, `doctrine:schema:update` or a migration): the audit table of each
+chained entity gets two columns, `hash` and `previous_hash` (`CHAR(64)`), and two tables are created next to the
+audit tables:
+
+| Table                          | Content |
+|--------------------------------|---------|
+| `{table_prefix}audit_chain`      | The head of each chained audit table: the hash of its last entry |
+| `{table_prefix}audit_checkpoint` | The checkpoints: seals, prunes and redactions |
+
+Entities sharing an audit table (single table inheritance) must have the same `integrity` value: the provider refuses
+a configuration where they differ. Turning the option off later keeps the hash columns, but `audit:verify` no longer checks
+the table and new entries are written without hash: turned on again, the table reports them as unchained entries
+(`unchained_entry`).
+
+Entries written before the table was chained are left as they are: `audit:verify` counts them apart, as a notice.
+
+## ⚙️ How it works
+
+The entries are chained when they are written, at the commit of the audited transaction:
+
+1. Before writing its first entry, the transaction locks the heads of the chained tables it writes to
+   (`SELECT … FOR UPDATE`, one statement for all of them, in the order of their names, so that two transactions never
+   wait for each other).
+2. Each entry gets the hash of its canonical form linked to the previous hash (SHA-256), whether it is written alone
+   or with a multi-row `INSERT` (`batch_size`).
+3. The heads are moved (one `UPDATE` statement, executed once per table), then the transaction commits: entries and
+   heads together, or neither.
+
+The cost is two statements per database transaction that writes chained entries, whatever their number (about 0.5 to
+0.8 ms per flush on a database server, 0.05 ms on SQLite, plus 10 to 50 µs per entry), and the wait
+for the lock when concurrent transactions write to the same table: they write their entries one after the other.
+See [Performance](performance.md).
+
+A chained table stores `created_at` to the second: MySQL `DATETIME` and PostgreSQL `TIMESTAMP(0)` round a fraction,
+and the hash covers the value read back.
+
+### Isolation level
+
+- **MySQL**: any isolation level.
+- **PostgreSQL**: `READ COMMITTED` (the default). In `REPEATABLE READ` or `SERIALIZABLE`, a transaction that locks a
+  head moved by a concurrent one fails with a serialization error.
+- **MariaDB 11.6 and later**: `READ COMMITTED`, or `innodb_snapshot_isolation=OFF`. In `REPEATABLE READ`, MariaDB
+  refuses ("Record has changed since last read") the lock of a head moved since the first read of the transaction.
+  Set the isolation level of the connection, for example with the DBAL `driverOptions` or
+  `$connection->setTransactionIsolation(TransactionIsolationLevel::READ_COMMITTED)`.
+- **SQLite**: no row lock; a transaction that has written holds the database lock until it commits, which serializes
+  the writers the same way.
+
+The audit table must be stored on the connection of the entity manager it audits (the default): with a
+[storage mapper](multi-database.md) that stores it elsewhere, its entries would be written outside of the audited
+transaction, and the provider refuses to chain them.
+
+## 🖋️ Signed checkpoints
+
+A checkpoint is a statement on a chain, signed with an Ed25519 key (`ext-sodium`) and linked to the previous checkpoint
+of the table:
+
+| Kind        | Written by                          | States |
+|-------------|-------------------------------------|--------|
+| `seal`      | `audit:checkpoint`                  | The last entry of the table, its id and hash |
+| `prune`     | `audit:clean` (retention)           | Where the chain starts after its first entries were deleted |
+| `redaction` | `IntegrityManager::recordRedaction()` | The hash an entry had before it was redacted |
+
+Generate a key pair once, keep the signing key in a secret of the application and give the verify key to whoever
+verifies the audit tables:
+
+```bash
+php bin/console audit:integrity:keygen
+```
+
+To replace the signing key, keep the public key of the former one in `integrity_verify_keys`: the checkpoints it
+signed stay valid.
+
+Seal the tables on a schedule, every few minutes:
+
+```bash
+*/5 * * * * php bin/console audit:checkpoint
+```
+
+Entries can only be removed or rewritten without a trace after the last seal, by someone who can also rewrite the head
+of the table. A `CheckpointCreatedEvent` is dispatched (on the auditor's event dispatcher) after each checkpoint is
+committed: publish the checkpoint outside of the database (object storage with a retention lock, a timestamping
+authority…) and a rewrite of the checkpoints themselves is found too.
+
+## ✅ Verifying
+
+```bash
+php bin/console audit:verify                    # every chained table, from the start
+php bin/console audit:verify --from-last-seal   # the entries written since the last seal (the seal itself is checked)
+php bin/console audit:verify --format=json      # for monitoring
+```
+
+The command exits with 1 on a finding. In code:
+
+```php
+use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
+
+$manager = new IntegrityManager($provider);
+foreach (array_keys($manager->getChainedTables()) as $auditTable) {
+    $report = $manager->verify($auditTable);
+    if (!$report->isValid()) {
+        // $report->getViolations(): kind, message, entry id, checkpoint id
+    }
+}
+```
+
+The verification reads the entries by pages of 1,000, in id order, and keeps none in memory. It runs while entries
+are written: the head is read first, and the entries written meanwhile continue the chain after it.
+
+## 🧹 Retention
+
+`audit:clean` and the retention policies (`maxAge`, `maxEntries`) delete only the start of a chained table, up to the
+first entry they keep, so that the chain stays whole: an entry they select after one they keep stays until the next
+run that can reach it. A `prune` checkpoint records the deletion (number of entries, condition), signed when a signing
+key is configured. On a single table inheritance hierarchy, the deletion stops at the first entry of another class.
+
+## 🙈 Erasure (GDPR)
+
+Personal data in an audit entry can be erased (or anonymized) without breaking the chain: change the entry, then record
+the redaction.
+
+```php
+$connection->executeStatement('UPDATE author_audit SET blame = NULL, blame_id = NULL WHERE id = ?', [$id]);
+
+new IntegrityManager($provider)->recordRedaction('author_audit', $id);
+```
+
+The checkpoint keeps the hash the entry had and the hash of its content now: `audit:verify` counts the entry as
+redacted instead of modified. The chain is not rewritten: the following entries keep their hashes.
+
+## 🔍 What is detected
+
+| Change                                                          | Found by |
+|-----------------------------------------------------------------|----------|
+| An entry modified                                               | Its hash (`modified_entry`) |
+| An entry deleted, inserted or moved                             | The link of the next entry (`broken_link`) |
+| The last entries deleted                                        | The head (`head_mismatch`) |
+| The last entries deleted and the head rewritten                 | A seal of a deleted entry (`checkpoint_mismatch`) |
+| A whole chain rewritten, head included                          | A seal (`checkpoint_mismatch`) |
+| A checkpoint modified, deleted or forged                        | The checkpoint chain and the signatures |
+| Everything rewritten, checkpoints included, with the signing key | Only a copy of the checkpoints kept outside of the database |
+
+## Next Steps
+
+- [Console commands](../../commands.md#-audit-verify)
+- [Configuration](configuration.md)
+- [Performance](performance.md)

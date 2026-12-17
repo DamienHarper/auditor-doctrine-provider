@@ -181,6 +181,9 @@ final readonly class SchemaManager
         // Collect auditable entities from auditing entity managers
         $repository = $this->collectAuditableEntities();
 
+        // entities sharing an audit table must agree on its chaining: refused before any statement is computed
+        $configuration->getChainedAuditTables();
+
         // Compute and collect SQL queries
         $sqls = [];
         foreach ($repository as $name => $classes) {
@@ -217,7 +220,7 @@ final readonly class SchemaManager
                     $currentTable = SchemaHelper::normalizeJsonbColumns($storageSchema->getTable($auditTablename));
                     $expectedTable = $this->applyAuditTableStructure(
                         $currentTable,
-                        SchemaHelper::getAuditTableColumns(PlatformHelper::getColumnPlatformOptions($connection)),
+                        $this->auditTableColumns($connection, $this->isChained((string) $entityFQCN, $currentTable)),
                         SchemaHelper::getAuditTableIndices($auditTablename),
                         $connection,
                         SchemaHelper::getObsoleteAuditTableIndexNames($auditTablename),
@@ -246,7 +249,7 @@ final readonly class SchemaManager
                     }
                 } else {
                     // Audit table does not exist, let's create it
-                    $auditTable = $this->buildAuditTable($auditTablename, $connection, $schemaConfig);
+                    $auditTable = $this->buildAuditTable($auditTablename, $connection, $schemaConfig, $this->isChained((string) $entityFQCN));
                     $namespace = $this->getNamespaceName($auditTable);
                     if (
                         null !== $namespace
@@ -279,6 +282,21 @@ final readonly class SchemaManager
                     }
                 } else {
                     $createdTables[] = $this->buildRootIndexTable($connection, $schemaConfig);
+                }
+            }
+
+            // The chain heads and the checkpoints live next to the chained audit tables.
+            if (array_any(array_keys($classes), fn (int|string $entityFQCN): bool => $this->isChained((string) $entityFQCN))) {
+                foreach ($this->integrityTables($connection) as $tablename => [$columns, $indices]) {
+                    if ($storageSchema->hasTable($tablename)) {
+                        $currentTable = $storageSchema->getTable($tablename);
+                        $tableDiff = $comparator->compareTables($currentTable, $this->applyAuditTableStructure($currentTable, $columns, $indices, $connection));
+                        if (!$tableDiff->isEmpty()) {
+                            array_push($alterSqls, ...$platform->getAlterTableSQL($tableDiff));
+                        }
+                    } else {
+                        $createdTables[] = $this->buildTable($tablename, $columns, $indices, $connection, $schemaConfig);
+                    }
                 }
             }
 
@@ -316,11 +334,20 @@ final readonly class SchemaManager
             $schema = $schema->edit()->addTable($this->buildRootIndexTable($connection, $schemaConfig))->create();
         }
 
+        $isChained = $this->isChained($entity);
+        if ($isChained) {
+            foreach ($this->integrityTables($connection) as $tablename => [$columns, $indices]) {
+                if (!$schema->hasTable($tablename)) {
+                    $schema = $schema->edit()->addTable($this->buildTable($tablename, $columns, $indices, $connection, $schemaConfig))->create();
+                }
+            }
+        }
+
         if (null === $auditTablename || $schema->hasTable($auditTablename)) {
             return $schema;
         }
 
-        $auditTable = $this->buildAuditTable($auditTablename, $connection, $schemaConfig);
+        $auditTable = $this->buildAuditTable($auditTablename, $connection, $schemaConfig, $isChained);
 
         return $schema->edit()->addTable($auditTable)->create();
     }
@@ -343,14 +370,26 @@ final readonly class SchemaManager
         $configuration = $this->provider->getConfiguration();
         $auditTablename = $this->resolveAuditTableName($entity, $configuration);
 
+        $connection = $storageService->getEntityManager()->getConnection();
         if ($configuration->hasRoots($entity) && !$schema->hasTable($this->rootIndexTableName())) {
+            $platformOptions = PlatformHelper::getColumnPlatformOptions($connection);
             $this->populateLegacyAuditTable(
                 // @phpstan-ignore method.deprecated (mutable schema of an ORM not using the schema editor API)
                 $schema->createTable($this->rootIndexTableName()),
-                $this->rootIndexTableName(),
-                $storageService->getEntityManager()->getConnection(),
-                true,
+                SchemaHelper::getRootIndexTableColumns($platformOptions),
+                SchemaHelper::getRootIndexTableIndices($this->rootIndexTableName()),
+                $connection,
             );
+        }
+
+        $isChained = $this->isChained($entity);
+        if ($isChained) {
+            foreach ($this->integrityTables($connection) as $tablename => [$columns, $indices]) {
+                if (!$schema->hasTable($tablename)) {
+                    // @phpstan-ignore method.deprecated (mutable schema of an ORM not using the schema editor API)
+                    $this->populateLegacyAuditTable($schema->createTable($tablename), $columns, $indices, $connection);
+                }
+            }
         }
 
         if (null === $auditTablename || $schema->hasTable($auditTablename)) {
@@ -360,8 +399,9 @@ final readonly class SchemaManager
         $this->populateLegacyAuditTable(
             // @phpstan-ignore method.deprecated (mutable schema of an ORM not using the schema editor API)
             $schema->createTable($auditTablename),
-            $auditTablename,
-            $storageService->getEntityManager()->getConnection(),
+            $this->auditTableColumns($connection, $isChained),
+            SchemaHelper::getAuditTableIndices($auditTablename),
+            $connection,
         );
     }
 
@@ -391,7 +431,7 @@ final readonly class SchemaManager
 
         $updatedTable = $this->applyAuditTableStructure(
             $table,
-            SchemaHelper::getAuditTableColumns(PlatformHelper::getColumnPlatformOptions($connection)),
+            $this->auditTableColumns($connection, $this->isChained($entity, $table)),
             SchemaHelper::getAuditTableIndices($auditTablename),
             $connection,
             SchemaHelper::getObsoleteAuditTableIndexNames($auditTablename),
@@ -602,15 +642,56 @@ final readonly class SchemaManager
     }
 
     /**
+     * Whether the audit table of an entity is chained: its "integrity" option is on, or the existing table already
+     * has the hash columns (never dropped, so that turning the option off keeps the chain written so far).
+     */
+    private function isChained(string $entity, ?Table $currentTable = null): bool
+    {
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+
+        return $configuration->isIntegrityEnabled($entity) || (bool) $currentTable?->hasColumn('hash');
+    }
+
+    /**
+     * Columns of an audit table, with the hash columns when it is chained.
+     *
+     * @return array<string, array{type: string, options: array<string, mixed>}>
+     */
+    private function auditTableColumns(Connection $connection, bool $isChained): array
+    {
+        $platformOptions = PlatformHelper::getColumnPlatformOptions($connection);
+
+        return SchemaHelper::getAuditTableColumns($platformOptions) + ($isChained ? SchemaHelper::getIntegrityColumns($platformOptions) : []);
+    }
+
+    /**
+     * Columns and indices of the chain table and of the checkpoint table, by table name.
+     *
+     * @return array<string, array{array<string, array{type: string, options: array<string, mixed>}>, array<string, array{type: string, name?: string, columns?: non-empty-list<string>}>}>
+     */
+    private function integrityTables(Connection $connection): array
+    {
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+        $platformOptions = PlatformHelper::getColumnPlatformOptions($connection);
+
+        return [
+            $configuration->getChainTableName() => [SchemaHelper::getChainTableColumns($platformOptions), SchemaHelper::getChainTableIndices()],
+            $configuration->getCheckpointTableName() => [SchemaHelper::getCheckpointTableColumns($platformOptions), SchemaHelper::getCheckpointTableIndices($configuration->getCheckpointTableName())],
+        ];
+    }
+
+    /**
      * Builds a new audit table, detached from any schema.
      *
      * @throws Exception
      */
-    private function buildAuditTable(string $auditTablename, Connection $connection, SchemaConfig $schemaConfig): Table
+    private function buildAuditTable(string $auditTablename, Connection $connection, SchemaConfig $schemaConfig, bool $isChained = false): Table
     {
         return $this->buildTable(
             $auditTablename,
-            SchemaHelper::getAuditTableColumns(PlatformHelper::getColumnPlatformOptions($connection)),
+            $this->auditTableColumns($connection, $isChained),
             SchemaHelper::getAuditTableIndices($auditTablename),
             $connection,
             $schemaConfig,
@@ -782,15 +863,15 @@ final readonly class SchemaManager
      * Adds the columns, primary key and indices of an audit table with the mutable schema API.
      *
      * Only used for schemas of an ORM that does not use the schema editor API, see addAuditTableToSchema().
+     *
+     * @param array<string, array{type: string, options: array<string, mixed>}>                   $columns
+     * @param array<string, array{type: string, name?: string, columns?: non-empty-list<string>}> $indices
      */
-    private function populateLegacyAuditTable(Table $auditTable, string $auditTablename, Connection $connection, bool $isRootIndex = false): void
+    private function populateLegacyAuditTable(Table $auditTable, array $columns, array $indices, Connection $connection): void
     {
         // Add columns to audit table
         $isJsonSupported = PlatformHelper::isJsonSupported($connection);
         $isCompressionEnabled = $this->isCompressionEnabled($connection);
-        $platformOptions = PlatformHelper::getColumnPlatformOptions($connection);
-        $columns = $isRootIndex ? SchemaHelper::getRootIndexTableColumns($platformOptions) : SchemaHelper::getAuditTableColumns($platformOptions);
-        $indices = $isRootIndex ? SchemaHelper::getRootIndexTableIndices($auditTablename) : SchemaHelper::getAuditTableIndices($auditTablename);
         foreach ($columns as $columnName => $struct) {
             $type = $this->resolveColumnType($struct['type'], $isJsonSupported);
             $options = $struct['options'];

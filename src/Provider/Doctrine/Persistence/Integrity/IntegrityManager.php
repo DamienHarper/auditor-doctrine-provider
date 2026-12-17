@@ -1,0 +1,363 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Provider\Doctrine\Persistence\Integrity;
+
+use DH\Auditor\Event\CheckpointCreatedEvent;
+use DH\Auditor\Exception\InvalidArgumentException;
+use DH\Auditor\Integrity\ChainVerifier;
+use DH\Auditor\Integrity\Checkpoint;
+use DH\Auditor\Integrity\CheckpointKind;
+use DH\Auditor\Integrity\CheckpointSigner;
+use DH\Auditor\Integrity\EntryHasher;
+use DH\Auditor\Integrity\IntegrityReport;
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\DoctrineProvider;
+use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
+use DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity\IntegrityManagerTest;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
+
+/**
+ * Verifies the chained audit tables and writes their checkpoints (seals, prunes, redactions).
+ *
+ * A checkpoint is written with the chain head of its table locked, in a database transaction of the storage
+ * connection: the entry it is about cannot change meanwhile, and two checkpoints of a table are never written at the
+ * same time. CheckpointCreatedEvent is dispatched once that transaction is committed.
+ *
+ * @see IntegrityManagerTest
+ */
+final readonly class IntegrityManager
+{
+    /**
+     * Entries read per query by verify().
+     */
+    public const int PAGE_SIZE = 1_000;
+
+    private Configuration $configuration;
+
+    public function __construct(private DoctrineProvider $provider)
+    {
+        $configuration = $provider->getConfiguration();
+        \assert($configuration instanceof Configuration);   // helps PHPStan
+        $this->configuration = $configuration;
+    }
+
+    /**
+     * The chained audit tables, with their storage connection and their entities, by table name; restricted to the
+     * tables of the given entities (FQCN) when there are some.
+     *
+     * @param list<string> $entities
+     *
+     * @return array<string, array{Connection, list<string>}>
+     *
+     * @throws InvalidArgumentException when one of the given entities has no chained audit table
+     */
+    public function getChainedTables(array $entities = []): array
+    {
+        $schemaManager = new SchemaManager($this->provider);
+        $tables = [];
+        foreach ($schemaManager->collectAuditableEntities() as $classes) {
+            \assert(\is_array($classes));
+            foreach (array_keys($classes) as $entity) {
+                $entity = (string) $entity;
+                $auditTable = $schemaManager->resolveAuditTableName($entity, $this->configuration);
+                if (null === $auditTable || !$this->configuration->isChainedAuditTable($auditTable)) {
+                    continue;
+                }
+
+                $tables[$auditTable] ??= [$this->provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection(), []];
+                $tables[$auditTable][1][] = $entity;
+            }
+        }
+
+        if ([] === $entities) {
+            ksort($tables, SORT_STRING);
+
+            return $tables;
+        }
+
+        $selected = [];
+        foreach ($entities as $entity) {
+            $found = array_filter($tables, static fn (array $table): bool => \in_array($entity, $table[1], true));
+            if ([] === $found) {
+                throw new InvalidArgumentException(\sprintf('Entity "%s" has no chained audit table: it is not audited, or its "integrity" option is off.', $entity));
+            }
+
+            $selected += $found;
+        }
+
+        ksort($selected, SORT_STRING);
+
+        return $selected;
+    }
+
+    /**
+     * Verifies the chain of an audit table and its checkpoints: from its start, or from its last seal.
+     *
+     * The head is read first: entries written during the verification continue the chain after it.
+     */
+    public function verify(string $auditTable, bool $fromLastSeal = false): IntegrityReport
+    {
+        $connection = $this->connection($auditTable);
+        $head = $connection->fetchOne(\sprintf('SELECT hash FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
+        $checkpoints = $this->getCheckpoints($auditTable);
+
+        $from = null;
+        if ($fromLastSeal) {
+            foreach (array_reverse($checkpoints) as $checkpoint) {
+                if (CheckpointKind::Seal === $checkpoint->kind && null !== $checkpoint->entryId) {
+                    $from = $checkpoint;
+
+                    break;
+                }
+            }
+        }
+
+        return new ChainVerifier($this->configuration->getCheckpointSigner())->verify(
+            $auditTable,
+            $this->entries($connection, $auditTable, $from instanceof Checkpoint ? (int) $from->entryId : 0),
+            $checkpoints,
+            \is_string($head) ? $head : null,
+            $from,
+        );
+    }
+
+    /**
+     * Seals the last entry of an audit table: a signed checkpoint of its id and hash. Returns null when the last
+     * checkpoint of the table already seals it.
+     *
+     * @throws \LogicException without signing key: anyone could write an unsigned seal
+     */
+    public function seal(string $auditTable): ?Checkpoint
+    {
+        $signer = $this->configuration->getCheckpointSigner();
+        if (!$signer instanceof CheckpointSigner || !$signer->canSign()) {
+            throw new \LogicException('Sealing an audit table needs the "integrity_signing_key" option: an unsigned seal proves nothing.');
+        }
+
+        return $this->write($auditTable, function (Connection $connection, string $head, ?Checkpoint $last) use ($auditTable): ?Checkpoint {
+            $entry = $connection->createQueryBuilder()
+                ->select('id', 'hash')
+                ->from($auditTable)
+                ->where('hash IS NOT NULL')
+                ->orderBy('id', 'DESC')
+                ->setMaxResults(1)
+                ->executeQuery()
+                ->fetchAssociative()
+            ;
+            $entryId = false === $entry ? null : (int) $entry['id']; // @phpstan-ignore cast.int
+            $entryHash = false === $entry ? $head : mb_trim((string) $entry['hash']); // @phpstan-ignore cast.string
+
+            if ($last instanceof Checkpoint && CheckpointKind::Seal === $last->kind && $last->entryId === $entryId && $last->entryHash === $entryHash) {
+                return null;
+            }
+
+            return new Checkpoint($auditTable, CheckpointKind::Seal, $entryId, $entryHash, $last?->hash(), $this->now());
+        });
+    }
+
+    /**
+     * Records that an entry was redacted (e.g. personal data erased): a checkpoint of its hash as written and of the
+     * hash of its content now, so that the verification tells this change from a tampering. The chain is not rewritten.
+     *
+     * @throws InvalidArgumentException when the entry does not exist or is not chained
+     */
+    public function recordRedaction(string $auditTable, int $entryId): Checkpoint
+    {
+        $checkpoint = $this->write($auditTable, function (Connection $connection, string $head, ?Checkpoint $last) use ($auditTable, $entryId): Checkpoint {
+            $entry = $connection->createQueryBuilder()
+                ->select('id', 'hash', 'previous_hash', ...EntryHasher::COLUMNS)
+                ->from($auditTable)
+                ->where('id = :id')
+                ->setParameter('id', $entryId, ParameterType::INTEGER)
+                ->executeQuery()
+                ->fetchAssociative()
+            ;
+            $hash = \is_string($entry['hash'] ?? null) ? mb_trim($entry['hash']) : '';
+            $previous = \is_string($entry['previous_hash'] ?? null) ? mb_trim($entry['previous_hash']) : '';
+            if (false === $entry || !EntryHasher::isHash($hash) || !EntryHasher::isHash($previous)) {
+                throw new InvalidArgumentException(\sprintf('Entry #%d of "%s" does not exist or is not chained.', $entryId, $auditTable));
+            }
+
+            return new Checkpoint($auditTable, CheckpointKind::Redaction, $entryId, $hash, $last?->hash(), $this->now(), [
+                'redacted_hash' => EntryHasher::hash($entry, $previous),
+            ]);
+        });
+        \assert($checkpoint instanceof Checkpoint);
+
+        return $checkpoint;
+    }
+
+    /**
+     * Deletes the start of the chain of an audit table up to the first entry not matched by $condition (an SQL
+     * condition, its parameters in $parameters), so that the chain stays whole, and records it with a prune
+     * checkpoint. Returns the number of deleted entries and the statements, parameters inlined.
+     *
+     * @internal used by RetentionPruner
+     *
+     * @param array<string, int|string> $parameters
+     *
+     * @return array{int, list<string>}
+     */
+    public function prunePrefix(string $auditTable, string $condition, array $parameters, bool $dryRun = false): array
+    {
+        $connection = $this->connection($auditTable);
+        $firstKeptSql = \sprintf('SELECT MIN(id) FROM %s WHERE CASE WHEN %s THEN 0 ELSE 1 END = 1', $auditTable, $condition);
+
+        if ($dryRun) {
+            return [0, [$this->inline($connection, \sprintf('DELETE FROM %s WHERE id < (%s)', $auditTable, $firstKeptSql), $parameters)]];
+        }
+
+        $result = [0, []];
+        $this->write($auditTable, function (Connection $connection, string $head, ?Checkpoint $last) use ($auditTable, $condition, $parameters, $firstKeptSql, &$result): ?Checkpoint {
+            $firstKept = $connection->fetchOne($firstKeptSql, $parameters);
+            $firstKept = is_numeric($firstKept) ? (int) $firstKept : null;
+            $bound = null === $firstKept ? '' : ' WHERE id < :first_kept';
+            $boundParameters = null === $firstKept ? [] : ['first_kept' => $firstKept];
+
+            // every entry of the prefix matches the condition: the whole table when none is kept
+            $lastDeleted = $connection->fetchAssociative(
+                $connection->getDatabasePlatform()->modifyLimitQuery(\sprintf('SELECT id, hash FROM %s%s ORDER BY id DESC', $auditTable, $bound), 1),
+                $boundParameters,
+            );
+            if (false === $lastDeleted) {
+                return null;
+            }
+
+            $sql = \sprintf('DELETE FROM %s%s', $auditTable, $bound);
+            $deleted = (int) $connection->executeStatement($sql, $boundParameters);
+            $result = [$deleted, [$this->inline($connection, $sql, $boundParameters)]];
+
+            // entries written before the table was chained start no chain: deleting them alone needs no checkpoint
+            $lastHash = \is_string($lastDeleted['hash'] ?? null) ? mb_trim($lastDeleted['hash']) : '';
+            if (!EntryHasher::isHash($lastHash)) {
+                return null;
+            }
+
+            return new Checkpoint($auditTable, CheckpointKind::Prune, $firstKept, $lastHash, $last?->hash(), $this->now(), [
+                'deleted' => $deleted,
+                'condition' => $this->inline($connection, $condition, $parameters),
+            ]);
+        });
+
+        return $result;
+    }
+
+    /**
+     * Every checkpoint of an audit table, in the order they were written.
+     *
+     * @return list<Checkpoint>
+     */
+    public function getCheckpoints(string $auditTable): array
+    {
+        $rows = $this->connection($auditTable)->createQueryBuilder()
+            ->select('*')
+            ->from($this->configuration->getCheckpointTableName())
+            ->where('audit_table = :audit_table')
+            ->setParameter('audit_table', $auditTable)
+            ->orderBy('id', 'ASC')
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
+
+        return array_map(static fn (array $row): Checkpoint => Checkpoint::fromRow(array_change_key_case($row)), $rows);
+    }
+
+    /**
+     * Runs $build with the chain head of the table locked, signs and stores the checkpoint it returns, and dispatches
+     * CheckpointCreatedEvent once committed.
+     *
+     * @param callable(Connection, string, ?Checkpoint): ?Checkpoint $build receives the head and the last checkpoint
+     */
+    private function write(string $auditTable, callable $build): ?Checkpoint
+    {
+        $connection = $this->connection($auditTable);
+        $checkpoint = $connection->transactional(function (Connection $connection) use ($auditTable, $build): ?Checkpoint {
+            $chainHeads = $this->provider->newChainHeads();
+            $chainHeads->lock($connection, [$auditTable]);
+            $head = $connection->fetchOne(\sprintf('SELECT hash FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
+            \assert(\is_string($head));
+
+            $checkpoints = $this->getCheckpoints($auditTable);
+            $last = [] === $checkpoints ? null : $checkpoints[array_key_last($checkpoints)];
+            $checkpoint = $build($connection, mb_trim($head), $last);
+            if (!$checkpoint instanceof Checkpoint) {
+                return null;
+            }
+
+            $signer = $this->configuration->getCheckpointSigner();
+            if ($signer instanceof CheckpointSigner && $signer->canSign()) {
+                $checkpoint = $signer->sign($checkpoint);
+            }
+
+            $connection->insert($this->configuration->getCheckpointTableName(), $checkpoint->toRow());
+            $id = $connection->lastInsertId();
+
+            return $checkpoint->withId(is_numeric($id) ? (int) $id : 0);
+        });
+
+        if ($checkpoint instanceof Checkpoint) {
+            $this->provider->getAuditor()->getEventDispatcher()->dispatch(new CheckpointCreatedEvent($checkpoint));
+        }
+
+        return $checkpoint;
+    }
+
+    /**
+     * Entries of an audit table after $afterId, in id order, by pages.
+     *
+     * @return \Generator<int, array<string, mixed>>
+     */
+    private function entries(Connection $connection, string $auditTable, int $afterId): \Generator
+    {
+        do {
+            $rows = $connection->createQueryBuilder()
+                ->select('id', 'hash', 'previous_hash', ...EntryHasher::COLUMNS)
+                ->from($auditTable)
+                ->where('id > :after')
+                ->setParameter('after', $afterId, ParameterType::INTEGER)
+                ->orderBy('id', 'ASC')
+                ->setMaxResults(self::PAGE_SIZE)
+                ->executeQuery()
+                ->fetchAllAssociative()
+            ;
+
+            foreach ($rows as $row) {
+                $row = array_change_key_case($row);
+                $afterId = (int) $row['id']; // @phpstan-ignore cast.int
+
+                yield $row;
+            }
+        } while (self::PAGE_SIZE === \count($rows));
+    }
+
+    private function connection(string $auditTable): Connection
+    {
+        $tables = $this->getChainedTables();
+        if (!isset($tables[$auditTable])) {
+            throw new InvalidArgumentException(\sprintf('"%s" is not a chained audit table.', $auditTable));
+        }
+
+        return $tables[$auditTable][0];
+    }
+
+    private function now(): \DateTimeImmutable
+    {
+        return new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+    }
+
+    /**
+     * @param array<string, int|string> $parameters
+     */
+    private function inline(Connection $connection, string $sql, array $parameters): string
+    {
+        foreach ($parameters as $name => $value) {
+            $literal = \is_int($value) ? (string) $value : $connection->quote($value);
+            $sql = (string) preg_replace('/:'.preg_quote($name, '/').'\b/', $literal, $sql);
+        }
+
+        return $sql;
+    }
+}

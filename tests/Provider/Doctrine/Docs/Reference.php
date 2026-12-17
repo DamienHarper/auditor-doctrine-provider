@@ -6,11 +6,14 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Docs;
 
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CleanAuditLogsCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\CreateCheckpointCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\ExportAuditLogsCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\GenerateIntegrityKeyCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\MigrateSchemaCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\RebuildRootsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\SnapshotCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\UpdateSchemaCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\VerifyAuditLogsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\OptionsResolver\OptionsResolver;
 
@@ -29,6 +32,9 @@ final class Reference
         SnapshotCommand::class,
         ExportAuditLogsCommand::class,
         RebuildRootsCommand::class,
+        VerifyAuditLogsCommand::class,
+        CreateCheckpointCommand::class,
+        GenerateIntegrityKeyCommand::class,
     ];
 
     public static function create(): MarkdownReference

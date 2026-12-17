@@ -1,0 +1,191 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Command;
+
+use DH\Auditor\Integrity\KeyPair;
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\CreateCheckpointCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\GenerateIntegrityKeyCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\VerifyAuditLogsCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
+use Doctrine\DBAL\Connection;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\TestCase;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
+
+/**
+ * audit:verify, audit:checkpoint and audit:integrity:keygen.
+ *
+ * @internal
+ */
+#[Small]
+final class IntegrityCommandsTest extends TestCase
+{
+    use SchemaSetupTrait;
+
+    private static ?KeyPair $keyPair = null;
+
+    public function testVerifyReportsIntactChains(): void
+    {
+        $this->writeAuthors();
+
+        $tester = new CommandTester($this->verifyCommand());
+        $tester->execute([]);
+
+        $tester->assertCommandIsSuccessful();
+        $this->assertStringContainsString($this->auditTable(Author::class), $tester->getDisplay());
+        $this->assertStringContainsString('2 chained entries, 0 checkpoints', $tester->getDisplay());
+        $this->assertStringContainsString('The chain is intact.', $tester->getDisplay());
+        $this->assertStringNotContainsString($this->auditTable(Post::class), $tester->getDisplay(), 'Post is not chained.');
+    }
+
+    public function testVerifyFailsOnAFinding(): void
+    {
+        $this->writeAuthors();
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET object_id = ? WHERE id = (SELECT MIN(id) FROM (SELECT id FROM %1$s) t)', $this->auditTable(Author::class)), ['42']);
+
+        $tester = new CommandTester($this->verifyCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['entities' => [Author::class]]));
+        $this->assertStringContainsString('modified_entry', $tester->getDisplay());
+        $this->assertStringContainsString('1 findings.', $tester->getDisplay());
+    }
+
+    public function testVerifyAsJson(): void
+    {
+        $this->writeAuthors();
+
+        $tester = new CommandTester($this->verifyCommand());
+        $tester->execute(['--format' => 'json']);
+
+        $tester->assertCommandIsSuccessful();
+        $report = json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($report);
+        $this->assertTrue($report['valid']);
+        $this->assertCount(1, $report['tables']);
+        $this->assertSame(2, $report['tables'][0]['entries']);
+    }
+
+    public function testVerifyRefusesAnUnknownFormatAndAnEntityNotChained(): void
+    {
+        $tester = new CommandTester($this->verifyCommand());
+
+        $this->assertSame(Command::INVALID, $tester->execute(['--format' => 'xml']));
+        $this->assertSame(Command::FAILURE, $tester->execute(['entities' => [Post::class]]));
+        $this->assertStringContainsString('has no chained audit table', $tester->getDisplay());
+    }
+
+    public function testVerifyFromTheLastSeal(): void
+    {
+        $this->writeAuthors();
+        new CommandTester($this->checkpointCommand())->execute([]);
+        $this->writeAuthors();
+
+        $tester = new CommandTester($this->verifyCommand());
+        $tester->execute(['--from-last-seal' => true]);
+
+        $tester->assertCommandIsSuccessful();
+        $this->assertStringContainsString('2 chained entries, 1 checkpoints', $tester->getDisplay());
+    }
+
+    public function testCheckpointSealsEachChainedTable(): void
+    {
+        $this->writeAuthors();
+
+        $tester = new CommandTester($this->checkpointCommand());
+        $tester->execute([]);
+
+        $tester->assertCommandIsSuccessful();
+        $this->assertStringContainsString($this->auditTable(Author::class), $tester->getDisplay());
+        $this->assertStringContainsString(KeyPair::keyId(self::keyPair()->publicKey), $tester->getDisplay());
+
+        $tester->execute(['entities' => [Author::class]]);
+        $tester->assertCommandIsSuccessful();
+        $this->assertStringContainsString('already sealed', $tester->getDisplay());
+    }
+
+    public function testCheckpointFailsWithoutSigningKey(): void
+    {
+        $this->tearDown();
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration());
+        $this->configureEntities();
+        $this->setupEntitySchemas();
+        $this->setupAuditSchemas();
+
+        $tester = new CommandTester($this->checkpointCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute([]));
+        $this->assertStringContainsString('integrity_signing_key', $tester->getDisplay());
+    }
+
+    public function testKeygenPrintsAUsableKeyPair(): void
+    {
+        $tester = new CommandTester(new GenerateIntegrityKeyCommand());
+        $tester->execute([]);
+
+        $tester->assertCommandIsSuccessful();
+        $lines = explode("\n", $tester->getDisplay());
+        $keyPair = KeyPair::fromSecretKey(mb_trim($lines[1]));
+        $this->assertSame($keyPair->publicKey, mb_trim($lines[4]));
+        $this->assertStringContainsString('Key id: '.KeyPair::keyId($keyPair->publicKey), $tester->getDisplay());
+    }
+
+    private static function keyPair(): KeyPair
+    {
+        return self::$keyPair ??= KeyPair::generate();
+    }
+
+    private function createAndInitDoctrineProvider(): void
+    {
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration([
+            'integrity_signing_key' => self::keyPair()->secretKey,
+        ]));
+    }
+
+    private function configureEntities(): void
+    {
+        $this->provider->getConfiguration()->setEntities([
+            Author::class => ['enabled' => true, 'integrity' => true],
+            Post::class => ['enabled' => true],
+        ]);
+    }
+
+    private function writeAuthors(): void
+    {
+        $em = $this->provider->getAuditingServiceForEntity(Author::class)->getEntityManager();
+        $em->persist(new Author()->setFullname('John')->setEmail('john@example.com'));
+        $em->persist(new Author()->setFullname('Chuck')->setEmail('chuck@example.com'));
+        $em->flush();
+    }
+
+    private function verifyCommand(): VerifyAuditLogsCommand
+    {
+        return new VerifyAuditLogsCommand()->setAuditor($this->provider->getAuditor());
+    }
+
+    private function checkpointCommand(): CreateCheckpointCommand
+    {
+        return new CreateCheckpointCommand()->setAuditor($this->provider->getAuditor());
+    }
+
+    private function auditTable(string $entity): string
+    {
+        $configuration = $this->provider->getConfiguration();
+        $this->assertInstanceOf(Configuration::class, $configuration);
+        $table = new SchemaManager($this->provider)->resolveAuditTableName($entity, $configuration);
+        \assert(\is_string($table));
+
+        return $table;
+    }
+
+    private function connection(): Connection
+    {
+        return $this->provider->getAuditingServiceForEntity(Author::class)->getEntityManager()->getConnection();
+    }
+}

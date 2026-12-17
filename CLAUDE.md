@@ -128,7 +128,9 @@ The DBAL `AuditorMiddleware` must be configured on the connection, otherwise not
 | `Reader` / `Query` / `Filter\*` | `Persistence/Reader/` | Read model: queries, filters, pagination (of entries, or of transactions with `transactions()` / `TransactionSummary`); implements the core `AuditReaderInterface` (`getReadableEntities()`, `find(EntryCriteria)`, on `RootQuery` sources; `FieldValueFilter` for `fieldValues`) and `AuditStatisticsInterface` (`count()`, `countActionsByDay()`, through `RootQuery::countByEntity()` / `countTransactionsByDay()`) |
 | `RootResolver` / `ObjectIdentifier` / `RootIndexRebuilder` | `Auditing/Root/` | Audit roots (`#[AuditRoot]`, `roots`, `root_resolver`) resolved at onFlush, root ids written like `object_id`; `audit:roots:rebuild` |
 | `RootQuery` / `RootPage` | `Persistence/Reader/` | History of a root across audit tables (`Reader::createRootQuery()`), cursor pagination by entries or transactions (`fetchTransactions()`) |
-| `RetentionPruner` | `Persistence/Retention/RetentionPruner.php` | Audit retention |
+| `RetentionPruner` | `Persistence/Retention/RetentionPruner.php` | Audit retention (a chained table: its start only, `prune` checkpoint, through `IntegrityManager::prunePrefix()`) |
+| `ChainHeads` / `KnownHeads` | `Auditing/Integrity/` | Integrity (`integrity` option, `#[Auditable(integrity:)]`): heads of the chained tables in `{prefix}audit_chain`, created by upsert then locked in one sorted `SELECT … FOR UPDATE` before the first entry of a flush, linked in `persist()`, saved by one prepared `UPDATE` (+2 statements per transaction); `created_at` truncated to the second for chained tables. PostgreSQL needs READ COMMITTED, MariaDB 11.6+ READ COMMITTED or `innodb_snapshot_isolation=OFF` |
+| `IntegrityManager` | `Persistence/Integrity/IntegrityManager.php` | `getChainedTables()`, `verify()`, `seal()`, `recordRedaction()`, `prunePrefix()`; checkpoints in `{prefix}audit_checkpoint`; `audit:verify`, `audit:checkpoint`, `audit:integrity:keygen` |
 | Commands | `Persistence/Command/` | `audit:schema:update`, `audit:schema:migrate`, `audit:clean`, export |
 
 ### Audit tables (schema v2)

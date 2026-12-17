@@ -1,5 +1,5 @@
 ---
-description: Measured cost of auditing a Doctrine flush in 1.x, 2.0 and 2.2, with and without batch INSERT, on SQLite, MySQL and PostgreSQL, cost of large reads, and duration of the v2 migration.
+description: Measured cost of auditing a Doctrine flush in 1.x, 2.0, 2.2 and with integrity (2.3), with and without batch INSERT, on SQLite, MySQL and PostgreSQL, cost of large reads, and duration of the v2 migration.
 ---
 
 # Performance
@@ -29,6 +29,37 @@ of magnitude and to compare configurations, and measure your own workload before
   **5 minutes on MySQL** and **3 minutes on PostgreSQL**; the audit tables of an application (67 tables, 284,539 rows)
   take **1 minute on MySQL**, 56 % less than before the ULID lookups were narrowed and the diffs written in batches.
   See [Schema v2 migration](#-schema-v2-migration).
+- **Integrity** (2.3, off by default) adds two statements per database transaction and a hash per entry: about
+  0.5 to 0.8 ms per flush on a database server, 10 to 50 µs per entry. See [2.3: integrity](#-23-integrity).
+
+## 🔗 2.3: integrity
+
+[Integrity](integrity.md) chains the audit entries in the transaction that writes them: two more statements per
+database transaction (the head of each chained table locked with `SELECT … FOR UPDATE`, then moved with one
+`UPDATE`), and a SHA-256 hash per entry. Measured on the branch against 2.2, with the benchmarks of the provider
+(`benchmarks/AuditBench.php`, `BENCH_N=50`, `batch_size: 'auto'`), interleaved runs (2.2, branch with integrity off,
+branch with integrity on, three rounds of ten iterations), median in milliseconds. PHP 8.4 CLI, Xdebug off; MySQL 8.4,
+MariaDB 11.8 and PostgreSQL 17 in Docker on `127.0.0.1`, SQLite in memory.
+
+| Scenario | SQLite off | SQLite on | MySQL off | MySQL on | MariaDB off | MariaDB on | PostgreSQL off | PostgreSQL on |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 50 flushes of 1 `insert` | 8.67 | 11.42 | 57.5 | 95.9 | 27.3 | 53.6 | 38.9 | 64.8 |
+| 1 flush of 50 `insert` | 1.89 | 2.57 | 10.7 | 10.0 | 6.9 | 9.8 | 11.8 | 13.3 |
+| 1 flush of 50 `update` | 2.14 | 2.94 | 11.6 | 13.3 | 8.4 | 11.5 | 10.0 | 13.1 |
+| 1 flush of 50 `remove` | 1.27 | 1.77 | 8.3 | 9.8 | 6.1 | 7.9 | 11.3 | 13.1 |
+| 1 flush of 50 `associate` | 2.88 | 4.13 | 12.1 | 15.0 | 8.6 | 12.2 | 14.0 | 17.0 |
+
+- **Per transaction**: about **0.05 ms on SQLite** and **0.5 to 0.8 ms on a database server** (the two round trips
+  and the row lock), measured on 50 flushes of one entity. This is the cost a small flush pays: a flush of one
+  entity costs 1.3 times more on SQLite, 1.7 to 2 times more on a server, than with integrity off.
+- **Per entry**: about **10 to 50 µs** more within a flush (the hash and the two columns of each row; the most on
+  MariaDB), so the larger the flush, the smaller the share of integrity: +13 to +43 % for a flush of 50 entities
+  (the inserts on MySQL stayed within the dispersion of the measurements).
+- **Integrity off**, the branch costs the same as 2.2: from -4 to +7 % on SQLite, and within the dispersion of the
+  measurements on the servers (-18 to +14 %, as much as the flushes made without auditing, which run no auditor code
+  and varied by up to 23 % between the runs).
+- **Concurrent writers** of the same audit table wait for each other between the lock of the head and the `COMMIT`:
+  the chain of a table is written by one transaction at a time.
 
 ## ⚡ 2.2: buffered writes and large histories
 

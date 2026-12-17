@@ -6,6 +6,7 @@ namespace DH\Auditor\Provider\Doctrine\Auditing\Event;
 
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorDriver;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\Savepoint;
+use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\AuditTrait;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
@@ -103,16 +104,29 @@ final class DoctrineSubscriber implements ResetInterface
                 $hasEntries = false;
                 // with a positive `batch_size`, audit entries are written by the driver when the transaction is committed
                 $previousBuffer = $this->provider->useInsertBuffer($driver->getInsertBuffer());
+                // chained audit tables (integrity): their heads are locked until the COMMIT
+                $chainHeads = $this->provider->createChainHeads();
+                $previousChainHeads = $this->provider->useChainHeads($chainHeads);
 
                 try {
+                    if ($chainHeads instanceof ChainHeads) {
+                        $this->provider->lockChainHeads($chainHeads, $entityManager->getConnection(), [
+                            $transaction,
+                            ...array_column($this->confirmedTransactions[$entityManagerId] ?? [], 0),
+                        ]);
+                    }
+
                     // a listener of the audit events may flush again: its entries are written in the same pass
                     for ($batch = $transaction; $batch instanceof Transaction; $batch = $this->nextConfirmedTransaction($entityManagerId)) {
                         $hasEntries = $hasEntries || !$this->isEmpty($batch);
                         $this->provider->getTransactionManager()->process($batch);
                     }
+
+                    $chainHeads?->save();
                 } finally {
                     // a listener may have committed another transaction while this one is processed
                     $this->provider->useInsertBuffer($previousBuffer);
+                    $this->provider->useChainHeads($previousChainHeads);
                     unset($this->runningFlushers[$entityManagerId], $this->confirmedTransactions[$entityManagerId], $this->flushers[$entityManagerId]);
                     if ($hasEntries) {
                         $this->addRollbackHandler($driver, $entityManager, $transaction->getTransactionId());

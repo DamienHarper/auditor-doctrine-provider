@@ -13,7 +13,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Fixtures;
  */
 final class StatementLog
 {
-    private const string PATTERN = '/^\s*(SELECT\b.*?\bFROM|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+[`"]?(\w+)/is';
+    private const string PATTERN = '/^\s*(SELECT\b.*?\bFROM|INSERT\s+(?:IGNORE\s+)?INTO|UPDATE|DELETE\s+FROM)\s+[`"]?(\w+)/is';
 
     /**
      * @var array<string, array{prepared: int, executed: int}>

@@ -141,11 +141,16 @@ final readonly class Snapshotter
     {
         $buffer = new AuditInsertBuffer($batchSize);
         $previous = $this->provider->useInsertBuffer($buffer);
+        // a chained audit table (integrity) is linked once per batch, its head locked until the COMMIT
+        $chainHeads = $this->provider->createChainHeads();
+        $previousChainHeads = $this->provider->useChainHeads($chainHeads);
 
         try {
             $count = $this->processor->snapshot($entityManager, $entities, $transactionId, $force);
+            $chainHeads?->save();
         } finally {
             $this->provider->useInsertBuffer($previous);
+            $this->provider->useChainHeads($previousChainHeads);
         }
 
         $buffer->flush();

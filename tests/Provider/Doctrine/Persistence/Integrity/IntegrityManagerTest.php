@@ -1,0 +1,709 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity;
+
+use DH\Auditor\Event\CheckpointCreatedEvent;
+use DH\Auditor\Event\LifecycleEvent;
+use DH\Auditor\Exception\InvalidArgumentException;
+use DH\Auditor\Integrity\Checkpoint;
+use DH\Auditor\Integrity\CheckpointKind;
+use DH\Auditor\Integrity\EntryHasher;
+use DH\Auditor\Integrity\IntegrityReport;
+use DH\Auditor\Integrity\KeyPair;
+use DH\Auditor\Integrity\Violation;
+use DH\Auditor\Integrity\ViolationKind;
+use DH\Auditor\Model\RetentionPolicy;
+use DH\Auditor\Provider\Doctrine\Auditing\Snapshot\Snapshotter;
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\DoctrineProvider;
+use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
+use DH\Auditor\Provider\Doctrine\Persistence\Retention\RetentionPruner;
+use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
+use DH\Auditor\Provider\Doctrine\Service\AuditingService;
+use DH\Auditor\Provider\Doctrine\Service\StorageService;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Bike;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
+use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Schema\Column;
+use Doctrine\ORM\EntityManagerInterface;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\TestCase;
+use Symfony\Component\Uid\Ulid;
+
+/**
+ * Chained audit tables of the Doctrine provider, end to end: entries written by flushes, verified, sealed, pruned and
+ * redacted.
+ *
+ * @internal
+ */
+#[Small]
+final class IntegrityManagerTest extends TestCase
+{
+    use SchemaSetupTrait;
+
+    private static ?KeyPair $keyPair = null;
+
+    /**
+     * @var array<string, mixed>
+     */
+    private array $options = ['integrity' => true];
+
+    /**
+     * @var array<string, array<string, mixed>>
+     */
+    private array $entityOptions = [];
+
+    #[DataProvider('provideFlushedEntriesFormIntactChainsCases')]
+    public function testFlushedEntriesFormIntactChains(int|string $batchSize): void
+    {
+        $this->rebuild(['batch_size' => $batchSize]);
+        $this->writeBlog();
+
+        foreach ([Author::class, Post::class, Comment::class, Tag::class] as $entity) {
+            $report = $this->verify($entity);
+            $this->assertTrue($report->isValid(), $entity.': '.json_encode($report->toArray()));
+            $this->assertGreaterThan(0, $report->entries);
+            $this->assertSame($this->head($entity), $report->lastHash);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{int|string}>
+     */
+    public static function provideFlushedEntriesFormIntactChainsCases(): iterable
+    {
+        yield 'one INSERT per entry' => [0];
+
+        yield 'multi-row INSERT' => [2];
+
+        yield 'auto' => ['auto'];
+    }
+
+    public function testEveryChainedEntryIsLinkedToTheOneBeforeIt(): void
+    {
+        $this->writeBlog();
+
+        $previous = EntryHasher::GENESIS;
+        foreach ($this->rows(Author::class) as $row) {
+            $this->assertSame($previous, $row['previous_hash']);
+            $this->assertSame(EntryHasher::hash($row, $previous), $row['hash']);
+            $this->assertMatchesRegularExpression('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', mb_substr((string) $row['created_at'], 0, 19));
+            $previous = $row['hash'];
+        }
+
+        $this->assertNotSame(EntryHasher::GENESIS, $previous);
+    }
+
+    public function testChainedEntriesAreStoredToTheSecond(): void
+    {
+        $this->writeBlog();
+
+        foreach ($this->rows(Post::class) as $row) {
+            $this->assertMatchesRegularExpression('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.0+)?$/', (string) $row['created_at']);
+        }
+    }
+
+    public function testAModifiedEntryIsFound(): void
+    {
+        $this->writeBlog();
+        $row = $this->rows(Author::class)[1];
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET blame_id = ? WHERE id = ?', $this->auditTable(Author::class)), ['42', $row['id']]);
+
+        $this->assertFindings([[ViolationKind::ModifiedEntry, (int) $row['id']]], $this->verify(Author::class));
+    }
+
+    public function testADeletedEntryIsFound(): void
+    {
+        $this->writeBlog();
+        $rows = $this->rows(Author::class);
+        $this->connection()->executeStatement(\sprintf('DELETE FROM %s WHERE id = ?', $this->auditTable(Author::class)), [$rows[1]['id']]);
+
+        $this->assertFindings([[ViolationKind::BrokenLink, (int) $rows[2]['id']]], $this->verify(Author::class));
+    }
+
+    public function testDeletedLastEntriesAreFoundByTheHead(): void
+    {
+        $this->writeBlog();
+        $rows = $this->rows(Author::class);
+        $this->connection()->executeStatement(\sprintf('DELETE FROM %s WHERE id = ?', $this->auditTable(Author::class)), [$rows[array_key_last($rows)]['id']]);
+
+        $this->assertFindings([[ViolationKind::HeadMismatch, null]], $this->verify(Author::class));
+    }
+
+    public function testEntriesWrittenBeforeTheTableWasChainedAreANotice(): void
+    {
+        $this->insertUnchainedEntry(Author::class);
+        $this->writeBlog();
+
+        $report = $this->verify(Author::class);
+        $this->assertTrue($report->isValid());
+        $this->assertSame(1, $report->entriesBeforeActivation);
+        $this->assertSame([ViolationKind::EntriesBeforeActivation], array_map(static fn (Violation $notice): ViolationKind => $notice->kind, $report->getNotices()));
+    }
+
+    public function testAnEntryDispatchedOutsideOfACommitIsChained(): void
+    {
+        $this->dispatchEntry(Author::class, '1', 'P1D');
+        $this->dispatchEntry(Author::class, '2', 'PT1H');
+        $this->assertFalse($this->connection()->isTransactionActive());
+
+        $report = $this->verify(Author::class);
+        $this->assertTrue($report->isValid());
+        $this->assertSame(2, $report->entries);
+    }
+
+    public function testAnEntryDispatchedInsideATransactionIsChained(): void
+    {
+        $this->connection()->transactional(function (): void {
+            $this->dispatchEntry(Author::class, '1', 'P1D');
+            $this->dispatchEntry(Author::class, '2', 'PT1H');
+        });
+
+        $this->assertTrue($this->verify(Author::class)->isValid());
+    }
+
+    public function testTablesOfEntitiesNotChainedHaveNoHashColumns(): void
+    {
+        $this->entityOptions = [Tag::class => ['integrity' => false]];
+        $this->rebuild();
+        $this->writeBlog();
+
+        $columns = $this->columns(Tag::class);
+        $this->assertNotContains('hash', $columns);
+        $this->assertContains('hash', $this->columns(Post::class));
+        $this->assertSame([], $this->connection()->fetchFirstColumn(\sprintf('SELECT audit_table FROM %s WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$this->auditTable(Tag::class)]));
+        $this->assertArrayNotHasKey($this->auditTable(Tag::class), new IntegrityManager($this->provider)->getChainedTables());
+    }
+
+    public function testAnEntityCanBeChainedAlone(): void
+    {
+        $this->options = [];
+        $this->entityOptions = [Post::class => ['integrity' => true]];
+        $this->rebuild();
+        $this->writeBlog();
+
+        $this->assertSame([$this->auditTable(Post::class)], array_keys(new IntegrityManager($this->provider)->getChainedTables()));
+        $this->assertNotContains('hash', $this->columns(Author::class));
+        $this->assertTrue($this->verify(Post::class)->isValid());
+    }
+
+    public function testTheHashColumnsOfATableNoLongerChainedAreKept(): void
+    {
+        $this->writeBlog();
+        $this->options = [];
+        $this->rebuild(keepSchema: true);
+
+        $this->assertSame([], array_merge(...array_values(new SchemaManager($this->provider)->getUpdateAuditSchemaSql())));
+        $this->assertContains('hash', $this->columns(Author::class));
+    }
+
+    public function testEntitiesSharingAnAuditTableMustAgree(): void
+    {
+        $this->entityOptions = [Car::class => ['integrity' => false]];
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('share the audit table');
+
+        $this->rebuild();
+    }
+
+    public function testAnInvalidIntegrityOptionIsRefused(): void
+    {
+        $this->entityOptions = [Post::class => ['integrity' => 'yes']];
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('"integrity" must be a boolean or null');
+
+        $this->rebuild();
+    }
+
+    public function testSealingSignsTheLastEntry(): void
+    {
+        $this->writeBlog();
+        $events = [];
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (CheckpointCreatedEvent $event) use (&$events): void {
+            $events[] = $event->checkpoint;
+        });
+        $manager = new IntegrityManager($this->provider);
+
+        $checkpoint = $manager->seal($this->auditTable(Author::class));
+
+        $rows = $this->rows(Author::class);
+        $this->assertInstanceOf(Checkpoint::class, $checkpoint);
+        $this->assertSame(CheckpointKind::Seal, $checkpoint->kind);
+        $this->assertSame((int) $rows[array_key_last($rows)]['id'], $checkpoint->entryId);
+        $this->assertSame($rows[array_key_last($rows)]['hash'], $checkpoint->entryHash);
+        $this->assertNull($checkpoint->previousHash);
+        $this->assertSame(KeyPair::keyId(self::keyPair()->publicKey), $checkpoint->keyId);
+        $this->assertNotNull($checkpoint->id);
+        $this->assertSame([$checkpoint], $events);
+        $this->assertNull($manager->seal($this->auditTable(Author::class)), 'Nothing new to seal.');
+        $stored = $manager->getCheckpoints($this->auditTable(Author::class));
+        $this->assertCount(1, $stored);
+        $this->assertSame([$checkpoint->id, $checkpoint->payload(), $checkpoint->signature], [$stored[0]->id, $stored[0]->payload(), $stored[0]->signature]);
+
+        $report = $this->verify(Author::class);
+        $this->assertTrue($report->isValid());
+        $this->assertSame(1, $report->checkpoints);
+    }
+
+    public function testSealsAreChained(): void
+    {
+        $manager = new IntegrityManager($this->provider);
+        $this->dispatchEntry(Author::class, '1', 'P1D');
+        $first = $manager->seal($this->auditTable(Author::class));
+        $this->dispatchEntry(Author::class, '2', 'PT1H');
+        $second = $manager->seal($this->auditTable(Author::class));
+
+        $this->assertInstanceOf(Checkpoint::class, $first);
+        $this->assertInstanceOf(Checkpoint::class, $second);
+        $this->assertSame($first->hash(), $second->previousHash);
+        $this->assertTrue($this->verify(Author::class)->isValid());
+    }
+
+    public function testAnEmptyTableIsSealedAtTheStartOfItsChain(): void
+    {
+        $checkpoint = new IntegrityManager($this->provider)->seal($this->auditTable(Author::class));
+
+        $this->assertInstanceOf(Checkpoint::class, $checkpoint);
+        $this->assertNull($checkpoint->entryId);
+        $this->assertSame(EntryHasher::GENESIS, $checkpoint->entryHash);
+        $this->assertTrue($this->verify(Author::class)->isValid());
+    }
+
+    public function testSealingNeedsASigningKey(): void
+    {
+        $this->options = ['integrity' => true, 'integrity_signing_key' => null];
+        $this->rebuild();
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('integrity_signing_key');
+
+        new IntegrityManager($this->provider)->seal($this->auditTable(Author::class));
+    }
+
+    public function testVerifyingFromTheLastSealReadsOnlyTheEntriesAfterIt(): void
+    {
+        $this->writeBlog();
+        $manager = new IntegrityManager($this->provider);
+        $manager->seal($this->auditTable(Author::class));
+        $sealed = $this->rows(Author::class);
+        $this->dispatchEntry(Author::class, '9', 'PT1M');
+
+        // an entry modified before the seal is not read again
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET blame_id = ? WHERE id = ?', $this->auditTable(Author::class)), ['42', $sealed[0]['id']]);
+
+        $report = $manager->verify($this->auditTable(Author::class), true);
+        $this->assertTrue($report->isValid());
+        $this->assertSame(1, $report->entries);
+        $this->assertFalse($manager->verify($this->auditTable(Author::class))->isValid());
+    }
+
+    public function testAModifiedSealedEntryIsFound(): void
+    {
+        $this->writeBlog();
+        $manager = new IntegrityManager($this->provider);
+        $seal = $manager->seal($this->auditTable(Author::class));
+        $this->assertInstanceOf(Checkpoint::class, $seal);
+
+        // the whole chain rewritten after the entry was modified, head included: only the seal tells
+        $this->rewriteChain(Author::class, static fn (array $row): array => ['blame_id' => '42'] + $row);
+
+        $this->assertFindings([[ViolationKind::CheckpointMismatch, $seal->entryId]], $this->verify(Author::class));
+    }
+
+    public function testAForgedCheckpointIsFound(): void
+    {
+        $this->writeBlog();
+        $seal = new IntegrityManager($this->provider)->seal($this->auditTable(Author::class));
+        $this->assertInstanceOf(Checkpoint::class, $seal);
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET entry_id = ? WHERE id = ?', $this->configuration()->getCheckpointTableName()), [1, $seal->id]);
+
+        $findings = array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getViolations());
+        $this->assertContains(ViolationKind::InvalidSignature, $findings);
+    }
+
+    public function testARedactionIsToldFromATampering(): void
+    {
+        $this->writeBlog();
+        $row = $this->rows(Author::class)[0];
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET blame = NULL, blame_id = NULL WHERE id = ?', $this->auditTable(Author::class)), [$row['id']]);
+        $this->assertFalse($this->verify(Author::class)->isValid());
+
+        $checkpoint = new IntegrityManager($this->provider)->recordRedaction($this->auditTable(Author::class), (int) $row['id']);
+
+        $this->assertSame(CheckpointKind::Redaction, $checkpoint->kind);
+        $this->assertSame($row['hash'], $checkpoint->entryHash);
+        $report = $this->verify(Author::class);
+        $this->assertTrue($report->isValid());
+        $this->assertSame(1, $report->redactedEntries);
+    }
+
+    public function testARedactionOfAnUnknownEntryIsRefused(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        new IntegrityManager($this->provider)->recordRedaction($this->auditTable(Author::class), 404);
+    }
+
+    public function testRetentionDeletesTheStartOfTheChainOnly(): void
+    {
+        $this->dispatchEntry(Author::class, 'older', 'P40D');
+        $this->dispatchEntry(Author::class, 'old', 'P35D');
+        $this->dispatchEntry(Author::class, 'kept', 'P1D');
+        $this->dispatchEntry(Author::class, 'late', 'P50D'); // written after, with an older date: it stays
+        $pruner = new RetentionPruner($this->provider);
+
+        $statements = $pruner->pruneEntity(Author::class, null, $pruner->now()->sub(new \DateInterval('P30D')));
+
+        $this->assertNotEmpty($statements);
+        $this->assertSame(['kept', 'late'], $this->objectIds(Author::class));
+        $checkpoints = new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class));
+        $this->assertCount(1, $checkpoints);
+        $this->assertSame(CheckpointKind::Prune, $checkpoints[0]->kind);
+        $this->assertSame(2, $checkpoints[0]->data['deleted']);
+        $this->assertSame((int) $this->rows(Author::class)[0]['id'], $checkpoints[0]->entryId);
+
+        $report = $this->verify(Author::class);
+        $this->assertTrue($report->isValid(), json_encode($report->toArray()));
+        $this->assertSame(2, $report->entries);
+    }
+
+    public function testRetentionByCountKeepsTheChainVerifiable(): void
+    {
+        foreach (['a' => 'P5D', 'b' => 'P4D', 'c' => 'P3D', 'd' => 'P2D'] as $objectId => $age) {
+            $this->dispatchEntry(Author::class, $objectId, $age);
+        }
+
+        new RetentionPruner($this->provider)->pruneEntity(Author::class, new RetentionPolicy(maxEntries: 2), null);
+
+        $this->assertSame(['c', 'd'], $this->objectIds(Author::class));
+        $this->assertTrue($this->verify(Author::class)->isValid());
+    }
+
+    public function testRetentionOfTheWholeTableKeepsTheChainGoing(): void
+    {
+        $this->dispatchEntry(Author::class, 'a', 'P40D');
+        $this->dispatchEntry(Author::class, 'b', 'P35D');
+        $pruner = new RetentionPruner($this->provider);
+        $pruner->pruneEntity(Author::class, null, $pruner->now()->sub(new \DateInterval('P30D')));
+        $this->assertSame([], $this->objectIds(Author::class));
+        $this->assertTrue($this->verify(Author::class)->isValid());
+
+        $this->dispatchEntry(Author::class, 'c', 'PT1M');
+
+        $checkpoints = new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class));
+        $this->assertNull($checkpoints[0]->entryId);
+        $this->assertTrue($this->verify(Author::class)->isValid());
+    }
+
+    public function testRetentionOfASingleTableInheritanceClassStopsAtTheEntriesOfAnother(): void
+    {
+        $this->dispatchEntry(Car::class, 'car1', 'P40D');
+        $this->dispatchEntry(Bike::class, 'bike1', 'P40D');
+        $this->dispatchEntry(Car::class, 'car2', 'P40D');
+        $pruner = new RetentionPruner($this->provider);
+
+        $pruner->pruneEntity(Car::class, null, $pruner->now()->sub(new \DateInterval('P30D')));
+
+        $this->assertSame(['bike1', 'car2'], $this->objectIds(Car::class));
+        $this->assertTrue($this->verify(Car::class)->isValid());
+    }
+
+    public function testRetentionOfEntriesWrittenBeforeTheChainNeedsNoCheckpoint(): void
+    {
+        $this->insertUnchainedEntry(Author::class, 'P40D');
+        $this->dispatchEntry(Author::class, 'kept', 'P1D');
+        $pruner = new RetentionPruner($this->provider);
+
+        $pruner->pruneEntity(Author::class, null, $pruner->now()->sub(new \DateInterval('P30D')));
+
+        $this->assertSame(['kept'], $this->objectIds(Author::class));
+        $this->assertSame([], new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class)));
+        $this->assertTrue($this->verify(Author::class)->isValid());
+    }
+
+    public function testADryRunOfTheRetentionDeletesNothing(): void
+    {
+        $this->dispatchEntry(Author::class, 'old', 'P40D');
+        $pruner = new RetentionPruner($this->provider);
+
+        $statements = $pruner->pruneEntity(Author::class, null, $pruner->now()->sub(new \DateInterval('P30D')), true);
+
+        $this->assertCount(1, $statements);
+        $this->assertStringStartsWith('DELETE FROM', $statements[0]);
+        $this->assertSame(['old'], $this->objectIds(Author::class));
+        $this->assertSame([], new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class)));
+    }
+
+    public function testSnapshotsAreChained(): void
+    {
+        $this->provider->getAuditor()->getConfiguration()->disable();
+        $em = $this->entityManager();
+        foreach (['a', 'b', 'c'] as $name) {
+            $em->persist(new Author()->setFullname($name)->setEmail($name.'@example.com'));
+        }
+
+        $em->flush();
+        $this->provider->getAuditor()->getConfiguration()->enable();
+
+        $result = new Snapshotter($this->provider)->snapshot(Author::class, 2);
+
+        $this->assertSame(3, $result->snapshotted);
+        $report = $this->verify(Author::class);
+        $this->assertTrue($report->isValid());
+        $this->assertSame(3, $report->entries);
+    }
+
+    public function testChainedTablesOfUnknownEntitiesAreRefused(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        new IntegrityManager($this->provider)->getChainedTables([\stdClass::class]);
+    }
+
+    /**
+     * An audit table stored on another connection than its entity manager would be written outside of the flushed
+     * transaction: the flush is refused and rolled back.
+     */
+    public function testEntriesStoredOnAnotherConnectionAreRefused(): void
+    {
+        $this->provider->registerStorageService(new StorageService('other', $this->createEntityManager(null, 'integrity_other', [
+            'driver' => 'pdo_sqlite',
+            'memory' => true,
+        ])));
+        $this->configuration()->setStorageMapper(
+            static fn (string $entity, array $services): StorageService => $services[Tag::class === $entity ? 'other' : 'default']
+        );
+        new SchemaManager($this->provider)->updateAuditSchema();
+
+        $em = $this->entityManager();
+        $em->persist(new Tag()->setTitle('elsewhere'));
+
+        try {
+            $em->flush();
+            $this->fail('The flush should have been refused.');
+        } catch (\Throwable $throwable) {
+            $this->assertStringContainsString('store the audit table on the connection of the entity manager it audits', $throwable->getMessage());
+        }
+
+        $this->assertSame(0, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM tag'));
+    }
+
+    private static function keyPair(): KeyPair
+    {
+        return self::$keyPair ??= KeyPair::generate();
+    }
+
+    private function createAndInitDoctrineProvider(): void
+    {
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration($this->options + [
+            'integrity_signing_key' => self::keyPair()->secretKey,
+        ]));
+    }
+
+    private function configureEntities(): void
+    {
+        $entities = [];
+        foreach ([Author::class, Post::class, Comment::class, Tag::class, Vehicle::class, Car::class, Bike::class] as $entity) {
+            $entities[$entity] = ['enabled' => true] + ($this->entityOptions[$entity] ?? []);
+        }
+
+        $this->provider->getConfiguration()->setEntities($entities);
+    }
+
+    /**
+     * Builds the provider and the schema again with other options; with $keepSchema, a provider with these options on
+     * the entity manager (and database) of the current one.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function rebuild(array $options = [], bool $keepSchema = false): void
+    {
+        $this->options = $options + $this->options;
+        if ($keepSchema) {
+            $entityManager = $this->entityManager();
+            $this->provider = new DoctrineProvider($this->createProviderConfiguration($this->options));
+            $this->createAuditor()->registerProvider($this->provider);
+            $this->provider->registerStorageService(new StorageService('default', $entityManager));
+            $this->provider->registerAuditingService(new AuditingService('default', $entityManager));
+            $this->configureEntities();
+
+            return;
+        }
+
+        $this->tearDown();
+        $this->createAndInitDoctrineProvider();
+        $this->configureEntities();
+        $this->setupEntitySchemas();
+        $this->setupAuditSchemas();
+    }
+
+    private function writeBlog(): void
+    {
+        $em = $this->entityManager();
+        $author = new Author()->setFullname('John')->setEmail('john@example.com');
+        $other = new Author()->setFullname('Chuck')->setEmail('chuck@example.com');
+        $tag = new Tag()->setTitle('php');
+        $post = new Post()->setTitle('First')->setBody('Body')->setCreatedAt(new \DateTimeImmutable())->setAuthor($author)->addTag($tag);
+        $comment = new Comment()->setBody('Nice')->setAuthor('Chuck')->setCreatedAt(new \DateTimeImmutable());
+        $post->addComment($comment);
+        foreach ([$author, $other, $tag, $post, $comment] as $entity) {
+            $em->persist($entity);
+        }
+
+        $em->flush();
+
+        $author->setFullname('John Doe');
+        $post->setTitle('First post');
+        $em->flush();
+
+        $em->getConnection()->transactional(static function () use ($em, $other, $post): void {
+            $other->setEmail('chuck.norris@example.com');
+            $em->flush();
+            $post->setBody('Another body');
+            $em->flush();
+        });
+
+        $em->remove($other);
+        $em->flush();
+    }
+
+    private function dispatchEntry(string $entity, string $objectId, string $age): void
+    {
+        $createdAt = new \DateTimeImmutable('now', new \DateTimeZone($this->provider->getAuditor()->getConfiguration()->timezone))->sub(new \DateInterval($age));
+        $this->provider->getAuditor()->getEventDispatcher()->dispatch(new LifecycleEvent([
+            'entity' => $entity,
+            'table' => $this->auditTable($entity),
+            'schema_version' => 2,
+            'type' => 'update',
+            'object_id' => $objectId,
+            'discriminator' => \in_array($entity, [Car::class, Bike::class], true) ? $entity : null,
+            'transaction_id' => (string) new Ulid(),
+            'diffs' => '{"source":{"id":"'.$objectId.'"},"changes":{"name":{"old":null,"new":"é/ü"}}}',
+            'extra_data' => null,
+            'blame_id' => '1',
+            'blame' => '{"username":"dark.vador","user_fqdn":null,"user_firewall":"main","ip":"1.2.3.4"}',
+            'created_at' => $createdAt->format('Y-m-d H:i:s'),
+        ]));
+    }
+
+    private function insertUnchainedEntry(string $entity, string $age = 'PT1M'): void
+    {
+        $jsonCast = $this->connection()->getDatabasePlatform() instanceof PostgreSQLPlatform ? '::jsonb' : '';
+        $createdAt = new \DateTimeImmutable('now', new \DateTimeZone($this->provider->getAuditor()->getConfiguration()->timezone))->sub(new \DateInterval($age));
+        $this->connection()->executeStatement(
+            \sprintf('INSERT INTO %s (schema_version, type, object_id, diffs, created_at) VALUES (?, ?, ?, ?%s, ?)', $this->auditTable($entity), $jsonCast),
+            [2, 'update', 'unchained', '{}', $createdAt->format('Y-m-d H:i:s')],
+        );
+    }
+
+    /**
+     * Rewrites every entry of the table with $change and links them again, head included.
+     *
+     * @param callable(array<string, mixed>): array<string, mixed> $change
+     */
+    private function rewriteChain(string $entity, callable $change): void
+    {
+        $previous = EntryHasher::GENESIS;
+        foreach ($this->rows($entity) as $row) {
+            $row = $change($row);
+            $hash = EntryHasher::hash($row, $previous);
+            $this->connection()->executeStatement(
+                \sprintf('UPDATE %s SET blame_id = ?, hash = ?, previous_hash = ? WHERE id = ?', $this->auditTable($entity)),
+                [$row['blame_id'], $hash, $previous, $row['id']],
+            );
+            $previous = $hash;
+        }
+
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET hash = ? WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$previous, $this->auditTable($entity)]);
+    }
+
+    private function verify(string $entity): IntegrityReport
+    {
+        return new IntegrityManager($this->provider)->verify($this->auditTable($entity));
+    }
+
+    /**
+     * @param list<array{ViolationKind, ?int}> $expected
+     */
+    private function assertFindings(array $expected, IntegrityReport $report): void
+    {
+        $this->assertSame(
+            $expected,
+            array_map(static fn (Violation $violation): array => [$violation->kind, $violation->entryId], $report->getViolations()),
+        );
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function rows(string $entity): array
+    {
+        $rows = $this->connection()->fetchAllAssociative(\sprintf('SELECT * FROM %s ORDER BY id', $this->auditTable($entity)));
+
+        return array_map(static fn (array $row): array => array_map(static fn (mixed $value): mixed => \is_string($value) ? mb_rtrim($value) : $value, array_change_key_case($row)), $rows);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function objectIds(string $entity): array
+    {
+        return array_map(strval(...), $this->connection()->fetchFirstColumn(\sprintf('SELECT object_id FROM %s ORDER BY id', $this->auditTable($entity))));
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function columns(string $entity): array
+    {
+        return array_map(
+            static fn (Column $column): string => mb_strtolower($column->getObjectName()->getIdentifier()->getValue()),
+            $this->connection()->createSchemaManager()->introspectTableColumnsByUnquotedName($this->auditTable($entity)),
+        );
+    }
+
+    private function head(string $entity): ?string
+    {
+        $head = $this->connection()->fetchOne(\sprintf('SELECT hash FROM %s WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$this->auditTable($entity)]);
+
+        return \is_string($head) ? mb_trim($head) : null;
+    }
+
+    private function auditTable(string $entity): string
+    {
+        $table = new SchemaManager($this->provider)->resolveAuditTableName($entity, $this->configuration());
+        \assert(\is_string($table));
+
+        return $table;
+    }
+
+    private function configuration(): Configuration
+    {
+        $configuration = $this->provider->getConfiguration();
+        $this->assertInstanceOf(Configuration::class, $configuration);
+
+        return $configuration;
+    }
+
+    private function entityManager(): EntityManagerInterface
+    {
+        return $this->provider->getAuditingServiceForEntity(Author::class)->getEntityManager();
+    }
+
+    private function connection(): Connection
+    {
+        return $this->entityManager()->getConnection();
+    }
+}

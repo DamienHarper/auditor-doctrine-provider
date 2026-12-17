@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine;
 
+use DH\Auditor\Exception\InvalidArgumentException;
+use DH\Auditor\Integrity\CheckpointSigner;
 use DH\Auditor\Provider\ConfigurationInterface;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Query;
@@ -64,6 +66,24 @@ final class Configuration implements ConfigurationInterface
     private readonly bool $compression;
 
     private readonly bool $skipDisabledEntities;
+
+    private readonly bool $integrity;
+
+    private readonly ?string $integritySigningKey;
+
+    /**
+     * @var list<string>
+     */
+    private readonly array $integrityVerifyKeys;
+
+    private ?CheckpointSigner $checkpointSigner = null;
+
+    /**
+     * Whether each audit table is chained, by lowercased table name (see getChainedAuditTables()).
+     *
+     * @var null|array<string, bool>
+     */
+    private ?array $chainedAuditTables = null;
 
     /**
      * Entities disabled by their configuration (before any runtime change), when "skip_disabled_entities" is on.
@@ -140,6 +160,14 @@ final class Configuration implements ConfigurationInterface
         $this->rootResolver = $config['root_resolver'];
         $this->entityLabelResolver = $config['entity_label_resolver'];
         $this->readScope = $config['read_scope'];
+        $this->integrity = $config['integrity'];
+        $this->integritySigningKey = $config['integrity_signing_key'];
+        $this->integrityVerifyKeys = array_values($config['integrity_verify_keys']);
+
+        if (null !== $this->integritySigningKey || [] !== $this->integrityVerifyKeys) {
+            // a malformed key fails when the provider is configured, not at the first checkpoint
+            $this->checkpointSigner = new CheckpointSigner($this->integritySigningKey, $this->integrityVerifyKeys);
+        }
     }
 
     public static function isViewerEnabledInConfig(mixed $config): bool
@@ -176,6 +204,7 @@ final class Configuration implements ConfigurationInterface
         $this->entities = $entities;
         $this->initialized = false;
         $this->skippedEntities = null;
+        $this->chainedAuditTables = null;
         $this->pendingEnabled = [];
 
         return $this;
@@ -304,6 +333,106 @@ final class Configuration implements ConfigurationInterface
         }
 
         return isset($this->getSkippedEntities()[$entity]);
+    }
+
+    /**
+     * Whether the audit entries of an entity are chained (see docs/providers/doctrine/integrity.md): its
+     * "integrity" option (#[Auditable(integrity: …)] or the entity configuration) when set, the "integrity" option of
+     * the provider otherwise. Entities sharing an audit table must agree: getChainedAuditTables() refuses otherwise.
+     *
+     * @throws InvalidArgumentException when the option of the entity is neither a boolean nor null
+     */
+    public function isIntegrityEnabled(string $entity): bool
+    {
+        $options = $this->getEntities()[$entity] ?? null;
+        $integrity = \is_array($options) ? ($options['integrity'] ?? null) : null;
+        if (null !== $integrity && !\is_bool($integrity)) {
+            throw new InvalidArgumentException(\sprintf('Entity "%s": "integrity" must be a boolean or null, %s given.', $entity, get_debug_type($integrity)));
+        }
+
+        return $integrity ?? $this->integrity;
+    }
+
+    /**
+     * Whether an audit table (a name as computeAuditTablename() returns it) is chained.
+     *
+     * @throws InvalidArgumentException when entities sharing the table do not agree
+     */
+    public function isChainedAuditTable(string $auditTable): bool
+    {
+        return $this->getChainedAuditTables()[mb_strtolower($auditTable)] ?? false;
+    }
+
+    /**
+     * Whether each audit table of the configured entities is chained, by lowercased table name.
+     *
+     * @return array<string, bool>
+     *
+     * @throws InvalidArgumentException when entities sharing an audit table (single table inheritance) do not agree
+     */
+    public function getChainedAuditTables(): array
+    {
+        if (null !== $this->chainedAuditTables) {
+            return $this->chainedAuditTables;
+        }
+
+        $entities = $this->getEntities();
+        $tables = [];
+        $owners = [];
+        foreach ($entities as $entity => $options) {
+            $auditTable = \is_array($options) ? ($options['computed_audit_table_name'] ?? null) : null;
+            if (!\is_string($auditTable) || '' === $auditTable) {
+                continue;
+            }
+
+            $key = mb_strtolower($auditTable);
+            $chained = $this->isIntegrityEnabled((string) $entity);
+            if (isset($tables[$key]) && $tables[$key] !== $chained) {
+                throw new InvalidArgumentException(\sprintf('"%s" and "%s" share the audit table "%s" but not the same "integrity" option: a table is chained for all its entities or for none.', $owners[$key], $entity, $auditTable));
+            }
+
+            $tables[$key] = $chained;
+            $owners[$key] = (string) $entity;
+        }
+
+        // computed once the entities are known: before that, the table names are not
+        if ($this->initialized) {
+            $this->chainedAuditTables = $tables;
+        }
+
+        return $tables;
+    }
+
+    /**
+     * Whether an audit table is chained, entity included, so that integrity can be checked anywhere.
+     */
+    public function hasIntegrity(): bool
+    {
+        return \in_array(true, $this->getChainedAuditTables(), true);
+    }
+
+    /**
+     * Signs and verifies the checkpoints, null without signing nor verify key.
+     */
+    public function getCheckpointSigner(): ?CheckpointSigner
+    {
+        return $this->checkpointSigner;
+    }
+
+    /**
+     * Name of the table that holds the head of the chain of each chained audit table.
+     */
+    public function getChainTableName(): string
+    {
+        return $this->tablePrefix.'audit_chain';
+    }
+
+    /**
+     * Name of the table of the integrity checkpoints.
+     */
+    public function getCheckpointTableName(): string
+    {
+        return $this->tablePrefix.'audit_checkpoint';
     }
 
     /**
@@ -680,6 +809,7 @@ final class Configuration implements ConfigurationInterface
     {
         $this->provider = $provider;
         $this->initialized = false;
+        $this->chainedAuditTables = null;
     }
 
     /**
@@ -754,6 +884,9 @@ final class Configuration implements ConfigurationInterface
                 'utf8_convert' => false,
                 'full_snapshot_on_remove' => false,
                 'mask_secret' => null,
+                'integrity' => false,
+                'integrity_signing_key' => null,
+                'integrity_verify_keys' => [],
                 'batch_size' => self::BATCH_SIZE_AUTO,
                 'skip_disabled_entities' => false,
                 'compression' => false,
@@ -773,6 +906,9 @@ final class Configuration implements ConfigurationInterface
             ->setAllowedTypes('utf8_convert', 'bool')
             ->setAllowedTypes('full_snapshot_on_remove', 'bool')
             ->setAllowedTypes('mask_secret', ['null', 'string'])
+            ->setAllowedTypes('integrity', 'bool')
+            ->setAllowedTypes('integrity_signing_key', ['null', 'string'])
+            ->setAllowedTypes('integrity_verify_keys', 'string[]')
             ->setAllowedValues('mask_secret', static fn (?string $value): bool => null === $value || mb_strlen($value, '8bit') >= self::MASK_SECRET_MIN_LENGTH)
             ->setAllowedTypes('batch_size', ['int', 'string'])
             ->setAllowedValues('batch_size', static fn (int|string $value): bool => \is_int($value) ? $value >= 0 : self::BATCH_SIZE_AUTO === $value)
@@ -794,6 +930,9 @@ final class Configuration implements ConfigurationInterface
             ->setInfo('utf8_convert', 'Converts string values to UTF-8 before storing them (see [UTF-8 Conversion](#-utf-8-conversion))')
             ->setInfo('full_snapshot_on_remove', 'Records every audited field of a removed entity (see [Full Snapshot on Remove](#-full-snapshot-on-remove))')
             ->setInfo('mask_secret', 'Secret of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` fields, at least 32 bytes (see [Masked Values](#-masked-values))')
+            ->setInfo('integrity', 'Chains the audit entries of every entity, unless its own `integrity` option says otherwise, so that a modified, deleted or inserted entry is detected (see [Integrity](integrity.md))')
+            ->setInfo('integrity_signing_key', 'Base64 encoded Ed25519 secret key signing the integrity checkpoints (see [Integrity](integrity.md#-signed-checkpoints))')
+            ->setInfo('integrity_verify_keys', 'Base64 encoded Ed25519 public keys accepted when verifying the checkpoints, besides the one of the signing key (see [Integrity](integrity.md#-signed-checkpoints))')
             ->setInfo('batch_size', "Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert))")
             ->setInfo('skip_disabled_entities', 'No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities))')
             ->setInfo('compression', 'Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression))')

@@ -1,5 +1,5 @@
 ---
-description: "Reference of the console commands of the Doctrine provider: audit schema update and migration, cleaning and retention, snapshots, export and root indexing."
+description: "Reference of the console commands of the Doctrine provider: audit schema update and migration, cleaning and retention, snapshots, export, root indexing and integrity verification."
 ---
 
 # Console Commands
@@ -23,6 +23,9 @@ When using auditor-bundle or the standalone `auditor-doctrine-provider`, these c
 | `audit:snapshot`         | Record the current state of existing entities        |
 | `audit:export`           | Export audit entries as NDJSON, JSON or CSV          |
 | `audit:roots:rebuild`    | Index existing entries under their audit roots       |
+| `audit:verify`           | Verify the chained audit tables (integrity)          |
+| `audit:checkpoint`       | Seal the chained audit tables with a signed checkpoint |
+| `audit:integrity:keygen` | Generate the key pair of the checkpoints             |
 
 ## 🛠️ `audit:schema:update`
 
@@ -408,6 +411,96 @@ php bin/console audit:roots:rebuild [--entity=FQCN ...] [--dry-run]
 
 See [Histories](https://damienharper.github.io/auditor-docs/auditor/history) and the
 [Doctrine provider history page](querying/history.md#rebuilding-the-index).
+
+---
+
+## 🔐 `audit:verify`
+
+Verifies the chained audit tables (see [Integrity](providers/doctrine/integrity.md)): every entry is hashed again
+and compared with the chain, the checkpoints are checked (signatures included when verify keys are configured), and
+the end of each chain is compared with its head. Read-only.
+
+### Usage
+
+```bash
+php bin/console audit:verify [<entities>...] [--from-last-seal] [--format=text|json]
+```
+
+### Arguments and options
+
+<!-- reference:command audit:verify -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `entities...` |  |  | Entities (FQCN) whose audit table is verified, every chained audit table by default |
+| `--from-last-seal` |  |  | Verify the entries written after the last seal of each table only (faster; the seal itself is checked) |
+| `--format=FORMAT` |  | `text` | Output format: "text" or "json" |
+<!-- /reference -->
+
+### Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| 0    | Every chain is intact (notices, such as entries written before the table was chained, do not count) |
+| 1    | A finding: a modified, deleted, inserted or unchained entry, a broken or unsigned checkpoint… |
+| 2    | Invalid `--format` |
+
+```bash
+# Every chained table, from the start of each chain
+php bin/console audit:verify
+
+# Only what was written since the last seal of each table (fast enough for a cron job)
+php bin/console audit:verify --from-last-seal
+
+# Machine-readable report, for monitoring
+php bin/console audit:verify --format=json
+```
+
+---
+
+## 🖋️ `audit:checkpoint`
+
+Seals each chained audit table: a checkpoint of the id and hash of its last entry, signed with the
+`integrity_signing_key` option and linked to the previous checkpoint of the table. A table whose last checkpoint
+already seals its last entry is left as it is. Without signing key, the command fails: an unsigned seal proves
+nothing. Each checkpoint dispatches a `CheckpointCreatedEvent`, to publish it outside the database.
+
+### Usage
+
+```bash
+php bin/console audit:checkpoint [<entities>...]
+```
+
+### Arguments and options
+
+<!-- reference:command audit:checkpoint -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `entities...` |  |  | Entities (FQCN) whose audit table is sealed, every chained audit table by default |
+<!-- /reference -->
+
+Run it on a schedule (every five minutes, every hour…): an entry can only be removed without a trace after the last
+checkpoint, by someone who can also rewrite the head of its table.
+
+---
+
+## 🔑 `audit:integrity:keygen`
+
+Generates an Ed25519 key pair (needs `ext-sodium`): the signing key goes in a secret of the application
+(`integrity_signing_key`), the verify key to whoever verifies the audit tables (`integrity_verify_keys`). Nothing is
+stored.
+
+### Usage
+
+```bash
+php bin/console audit:integrity:keygen
+```
+
+### Arguments and options
+
+<!-- reference:command audit:integrity:keygen -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+<!-- /reference -->
 
 ---
 
