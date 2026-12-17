@@ -835,7 +835,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
 
     /**
      * Persists an entry of a chained audit table outside of a commit: its chain head is locked and saved around it,
-     * in a database transaction of its own when none is active.
+     * in a database transaction of its own, or a savepoint of the current one.
      */
     private function persistLinked(LifecycleEvent $event, string $entity): void
     {
@@ -853,11 +853,8 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
             }
         };
 
-        if ($connection->isTransactionActive()) {
-            $persist();
-        } else {
-            $connection->transactional($persist);
-        }
+        // in the current database transaction, a savepoint: a failure leaves neither the entry nor a moved head
+        $connection->transactional($persist);
     }
 
     /**

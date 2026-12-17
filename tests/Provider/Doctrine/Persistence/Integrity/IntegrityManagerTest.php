@@ -356,6 +356,37 @@ final class IntegrityManagerTest extends TestCase
         new IntegrityManager($this->provider)->recordRedaction($this->auditTable(Author::class), 404);
     }
 
+    public function testARedactionOfAnUnchainedEntryIsRefused(): void
+    {
+        $this->insertUnchainedEntry(Author::class);
+        $id = (int) $this->rows(Author::class)[0]['id'];
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(\sprintf('Entry #%d of "%s" does not exist or is not chained.', $id, $this->auditTable(Author::class)));
+
+        new IntegrityManager($this->provider)->recordRedaction($this->auditTable(Author::class), $id);
+    }
+
+    public function testATableNotChainedIsRefused(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('"unknown_audit" is not a chained audit table.');
+
+        new IntegrityManager($this->provider)->verify('unknown_audit');
+    }
+
+    public function testRetentionThatDeletesNothingWritesNothing(): void
+    {
+        $this->dispatchEntry(Author::class, 'kept', 'P1D');
+        $pruner = new RetentionPruner($this->provider);
+
+        $statements = $pruner->pruneEntity(Author::class, null, $pruner->now()->sub(new \DateInterval('P30D')));
+
+        $this->assertSame([], $statements);
+        $this->assertSame(['kept'], $this->objectIds(Author::class));
+        $this->assertSame([], new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class)));
+    }
+
     public function testRetentionDeletesTheStartOfTheChainOnly(): void
     {
         $this->dispatchEntry(Author::class, 'older', 'P40D');

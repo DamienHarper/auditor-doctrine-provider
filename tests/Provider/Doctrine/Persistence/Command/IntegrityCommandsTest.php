@@ -124,6 +124,26 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertStringContainsString('integrity_signing_key', $tester->getDisplay());
     }
 
+    public function testWithoutChainedTableTheCommandsWarn(): void
+    {
+        $this->tearDown();
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration([
+            'integrity_signing_key' => self::keyPair()->secretKey,
+        ]));
+        $this->provider->getConfiguration()->setEntities([Author::class => ['enabled' => true]]);
+        $this->setupEntitySchemas();
+        $this->setupAuditSchemas();
+
+        foreach ([$this->verifyCommand(), $this->checkpointCommand()] as $command) {
+            $tester = new CommandTester($command);
+            $tester->execute([], ['capture_stderr_separately' => true]);
+
+            $tester->assertCommandIsSuccessful();
+            $this->assertStringContainsString('No audit table is chained', $tester->getErrorOutput());
+            $this->assertSame('', mb_trim($tester->getDisplay()));
+        }
+    }
+
     public function testKeygenPrintsAUsableKeyPair(): void
     {
         $tester = new CommandTester(new GenerateIntegrityKeyCommand());

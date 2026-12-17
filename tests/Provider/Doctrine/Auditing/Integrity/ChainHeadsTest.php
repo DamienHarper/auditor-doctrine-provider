@@ -11,6 +11,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 
@@ -78,6 +79,56 @@ final class ChainHeadsTest extends TestCase
         $this->expectExceptionMessage('holds no hash');
 
         $this->connection()->transactional(fn (Connection $connection) => $this->heads()->lock($connection, ['author_audit']));
+    }
+
+    public function testOnlyTheHeadsThatMovedAreSaved(): void
+    {
+        $row = ['schema_version' => 2, 'type' => 'insert', 'object_id' => '1', 'diffs' => '{}', 'created_at' => '2026-12-17 10:00:00'];
+
+        $this->connection()->transactional(function (Connection $connection) use ($row): void {
+            $heads = $this->heads();
+            $heads->lock($connection, ['author_audit', 'post_audit']);
+            $connection->executeStatement(\sprintf("UPDATE %s SET updated_at = '2000-01-01 00:00:00'", $this->chainTable()));
+
+            $heads->link($connection, 'author_audit', $row);
+            $heads->save();
+            $this->assertSame(['author_audit' => false, 'post_audit' => true], $this->untouchedHeads());
+
+            // saved heads are not written again
+            $connection->executeStatement(\sprintf("UPDATE %s SET updated_at = '2000-01-01 00:00:00'", $this->chainTable()));
+            $heads->save();
+            $this->assertSame(['author_audit' => true, 'post_audit' => true], $this->untouchedHeads());
+        });
+    }
+
+    public function testAHeadThatCannotBeCreatedIsReported(): void
+    {
+        $connection = $this->connection();
+        if (!$connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('The insert of the head is ignored by an SQLite trigger.');
+        }
+
+        $connection->executeStatement(\sprintf('CREATE TRIGGER ignore_heads BEFORE INSERT ON %s BEGIN SELECT RAISE(IGNORE); END', $this->chainTable()));
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('The chain head of "author_audit" could not be created.');
+
+        $connection->transactional(fn (Connection $connection) => $this->heads()->lock($connection, ['author_audit']));
+    }
+
+    /**
+     * Whether each head still has the updated_at written by the test.
+     *
+     * @return array<string, bool>
+     */
+    private function untouchedHeads(): array
+    {
+        $heads = [];
+        foreach ($this->connection()->fetchAllNumeric(\sprintf('SELECT audit_table, updated_at FROM %s ORDER BY audit_table', $this->chainTable())) as [$auditTable, $updatedAt]) {
+            $heads[(string) $auditTable] = str_starts_with((string) $updatedAt, '2000-01-01');
+        }
+
+        return $heads;
     }
 
     private function createAndInitDoctrineProvider(): void
