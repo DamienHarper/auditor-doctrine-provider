@@ -76,7 +76,9 @@ The entries are chained when they are written, at the commit of the audited tran
    heads together, or neither.
 
 SQLite has no `FOR UPDATE`: there, the heads are first written unchanged (one more statement), which takes the write
-lock of the database before they are read, so that concurrent writers wait for each other instead of failing.
+lock of the database before they are read, so that concurrent writers wait for each other instead of failing. A
+transaction that reads the database before its first write can still fail with "database is locked" when another one
+writes meanwhile: that is SQLite's own rule, with or without integrity (`BEGIN IMMEDIATE` avoids it).
 
 The cost is two statements per database transaction that writes chained entries (three on SQLite), whatever their number (about 0.5 to
 0.8 ms per flush on a database server, 0.05 ms on SQLite, plus 10 to 50 µs per entry), and the wait

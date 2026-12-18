@@ -151,6 +151,21 @@ final class ChainHeadsTest extends TestCase
         $this->assertFalse($known->has($connection, 'author_audit'), 'Created again: known once a later transaction finds it.');
     }
 
+    public function testAHeadFoundByANestedTransactionIsNotRemembered(): void
+    {
+        $known = new KnownHeads();
+        $connection = $this->connection();
+        $lock = fn () => $connection->transactional(fn (Connection $connection) => new ChainHeads($this->chainTable(), $known)->lock($connection, ['author_audit']));
+        $lock();
+
+        // the transaction around it may have created the head, and be rolled back
+        $connection->transactional($lock);
+        $this->assertFalse($known->has($connection, 'author_audit'));
+
+        $lock();
+        $this->assertTrue($known->has($connection, 'author_audit'));
+    }
+
     public function testAHeadCreatedByATransactionRolledBackIsCreatedAgain(): void
     {
         $known = new KnownHeads();

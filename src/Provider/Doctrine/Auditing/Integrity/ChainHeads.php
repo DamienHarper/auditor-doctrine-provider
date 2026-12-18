@@ -88,7 +88,12 @@ final class ChainHeads
             // here is rolled back with the transaction if it fails, and the next one creates it again. The known heads
             // are upserted too: an upsert locks an existing head at once (MySQL, MariaDB), so the heads are all locked
             // by the upserts, in byte order, never some by the upserts and the others by the locking read after them.
-            $this->known->add($connection, $this->createHeads($connection, $missing));
+            $existing = $this->createHeads($connection, $missing);
+            if (1 === $connection->getTransactionNestingLevel()) {
+                // remembered by the outermost transaction only, which commits once the entries are written: a nested
+                // one may find a head created by an earlier statement of the transaction around it, rolled back with it
+                $this->known->add($connection, $existing);
+            }
         }
 
         $missing = $this->read($connection, $missing);

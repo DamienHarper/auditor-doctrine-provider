@@ -11,6 +11,7 @@ use DH\Auditor\Provider\Doctrine\Auditing\Transaction\TransactionProcessor;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\Snapshot\SnapshotterTest;
+use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Component\Uid\Ulid;
 
@@ -117,7 +118,7 @@ final readonly class Snapshotter
             $batchSnapshotted = $dryRun
                 ? $this->processor->snapshot($entityManager, $entities, $transactionId, $force, true)
                 : (int) $storageConnection->transactional(
-                    fn (): int => $this->write($entityManager, $entities, $transactionId, $force, $batchSize)
+                    fn (): int => $this->write($entityManager, $storageConnection, $entities, $transactionId, $force, $batchSize)
                 );
 
             $entityManager->clear();
@@ -138,7 +139,7 @@ final readonly class Snapshotter
      * @param list<object> $entities
      * @param positive-int $batchSize
      */
-    private function write(EntityManagerInterface $entityManager, array $entities, string $transactionId, bool $force, int $batchSize): int
+    private function write(EntityManagerInterface $entityManager, Connection $storageConnection, array $entities, string $transactionId, bool $force, int $batchSize): int
     {
         // a chained audit table (integrity) is linked once per batch, its head locked until the COMMIT
         $chainHeads = $this->provider->createChainHeads();
@@ -150,13 +151,12 @@ final readonly class Snapshotter
             if ($chainHeads instanceof ChainHeads) {
                 // locked before the batch is read (on SQLite, a transaction that reads before it writes fails when
                 // another one writes meanwhile)
-                $connection = $this->provider->getStorageServiceForEntity($entities[0]::class)->getEntityManager()->getConnection();
                 $auditTables = [];
                 foreach ($entities as $entity) {
-                    $auditTables[] = $this->provider->chainedAuditTable($entity::class, $connection);
+                    $auditTables[] = $this->provider->chainedAuditTable($entity::class, $storageConnection);
                 }
 
-                $chainHeads->lock($connection, array_unique(array_filter($auditTables, is_string(...))));
+                $chainHeads->lock($storageConnection, array_unique(array_filter($auditTables, is_string(...))));
             }
 
             $count = $this->processor->snapshot($entityManager, $entities, $transactionId, $force);
