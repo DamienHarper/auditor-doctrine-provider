@@ -7,6 +7,8 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Command;
 use DH\Auditor\Event\CheckpointCreatedEvent;
 use DH\Auditor\Integrity\Anchor\NdjsonCheckpointLog;
 use DH\Auditor\Integrity\KeyPair;
+use DH\Auditor\Integrity\Timestamp\Timestamp;
+use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\AdoptAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CreateCheckpointCommand;
@@ -135,6 +137,28 @@ final class IntegrityCommandsTest extends TestCase
         $tester->assertCommandIsSuccessful();
         $this->assertStringContainsString('already sealed', $tester->getDisplay());
         $this->assertCount(2, new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class))[0]->timestamps);
+    }
+
+    public function testATableThatCannotBeTimestampedIsStillListed(): void
+    {
+        $this->rebuild([new class implements TimestampAuthorityInterface {
+            public function getName(): string
+            {
+                return 'broken';
+            }
+
+            public function timestamp(string $hash): Timestamp
+            {
+                throw new \UnexpectedValueException('Unexpected answer.');
+            }
+        }]);
+        $this->writeAuthors();
+
+        $tester = new CommandTester($this->checkpointCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $this->assertMatchesRegularExpression('/'.$this->auditTable(Author::class).'\s+\d+\s+\d+\s+[0-9a-f]{16}\s+0\s/', $tester->getDisplay(), 'sealed, no timestamp');
+        $this->assertStringContainsString('could not be timestamped: Unexpected answer.', self::flat($tester->getErrorOutput()));
     }
 
     public function testVerifyComparesWithTheAnchoredCopy(): void

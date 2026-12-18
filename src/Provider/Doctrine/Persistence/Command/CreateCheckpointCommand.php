@@ -88,7 +88,13 @@ final class CreateCheckpointCommand extends Command
             }
 
             // the checkpoints of the table not timestamped yet, this one and those an earlier run could not timestamp
-            [$timestamped, $timestampFailures] = $manager->timestamp($auditTable);
+            try {
+                [$timestamped, $timestampFailures] = $manager->timestamp($auditTable);
+            } catch (\Throwable $throwable) {
+                [$timestamped, $timestampFailures] = [[], []];
+                $failures[] = \sprintf('The checkpoints of "%s" could not be timestamped: %s', $auditTable, $throwable->getMessage());
+            }
+
             foreach ($timestampFailures as $timestampFailure) {
                 $failures[] = \sprintf('The checkpoints of "%s" could not all be timestamped: %s', $auditTable, $timestampFailure->getMessage());
             }
