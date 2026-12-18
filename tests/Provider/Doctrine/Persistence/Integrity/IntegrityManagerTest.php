@@ -208,6 +208,15 @@ final class IntegrityManagerTest extends TestCase
         $this->assertTrue($this->verify(Post::class)->isValid());
     }
 
+    public function testTheSchemaOfChainedTablesIsStable(): void
+    {
+        $this->assertSame([], array_merge(...array_values(new SchemaManager($this->provider)->getUpdateAuditSchemaSql())));
+
+        $entityManager = $this->entityManager();
+        $sqls = new SchemaTool($entityManager)->getUpdateSchemaSql($entityManager->getMetadataFactory()->getAllMetadata());
+        $this->assertSame([], array_values(array_filter($sqls, static fn (string $sql): bool => str_contains($sql, 'audit'))));
+    }
+
     public function testTurningTheIntegrityOfAChainedTableOffIsRefused(): void
     {
         $this->writeBlog();
