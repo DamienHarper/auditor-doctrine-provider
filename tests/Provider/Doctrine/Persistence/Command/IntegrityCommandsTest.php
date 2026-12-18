@@ -19,6 +19,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\FakeTimestampAuthority;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Command\Command;
@@ -125,6 +126,7 @@ final class IntegrityCommandsTest extends TestCase
 
         $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
         $this->assertStringContainsString('Timestamps added', $tester->getDisplay());
+        $this->assertMatchesRegularExpression('/'.$this->auditTable(Author::class).'\s+\d+\s+\d+\s+[0-9a-f]{16}\s+1\s/', $tester->getDisplay(), 'one timestamp added, by the authority that is up');
         $this->assertStringContainsString('could not all be timestamped: The timestamp authority down cannot be reached.', self::flat($tester->getErrorOutput()));
 
         // the authority is back: the next run timestamps the checkpoint it missed
@@ -165,7 +167,7 @@ final class IntegrityCommandsTest extends TestCase
 
     public function testAdoptChainsTheOldEntries(): void
     {
-        $this->connection()->executeStatement(\sprintf("INSERT INTO %s (schema_version, type, object_id, diffs, created_at) VALUES (2, 'update', 'old', '{}', '2026-01-01 00:00:00')", $this->auditTable(Author::class)));
+        $this->insertOldEntry();
         $this->writeAuthors();
         $tester = new CommandTester($this->adoptCommand());
 
@@ -181,6 +183,8 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertTrue($report->isValid());
         $this->assertSame(3, $report->entries);
         $this->assertSame(1, $report->checkpoints);
+        $this->assertStringContainsString('run audit:verify to check the tables', self::flat($tester->getDisplay()));
+        $this->assertStringNotContainsString('seal the tables', self::flat($tester->getDisplay()));
 
         // sealed: a second run is refused
         $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
@@ -198,6 +202,78 @@ final class IntegrityCommandsTest extends TestCase
 
         $tester->assertCommandIsSuccessful();
         $this->assertStringContainsString('seal the tables (audit:checkpoint)', $tester->getDisplay());
+    }
+
+    public function testAdoptRefusesToSealWithoutSigningKey(): void
+    {
+        $this->tearDown();
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration());
+        $this->configureEntities();
+        $this->setupEntitySchemas();
+        $this->setupAuditSchemas();
+        $this->insertOldEntry();
+        $tester = new CommandTester($this->adoptCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['--seal' => true], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString('integrity_signing_key', $tester->getErrorOutput());
+        $this->assertSame(1, new IntegrityManager($this->provider)->verify($this->auditTable(Author::class))->entriesBeforeActivation, 'nothing is adopted');
+
+        // a dry run seals nothing, and needs no key
+        $tester->execute(['--seal' => true, '--dry-run' => true]);
+        $tester->assertCommandIsSuccessful();
+        $this->assertMatchesRegularExpression('/'.$this->auditTable(Author::class).'\s+1\s+0\s+-/', $tester->getDisplay());
+    }
+
+    public function testATableThatCannotBeAdoptedDoesNotStopTheOthers(): void
+    {
+        $this->provider->getConfiguration()->setEntities([
+            Author::class => ['enabled' => true, 'integrity' => true],
+            Post::class => ['enabled' => true, 'integrity' => true],
+        ]);
+        $this->setupAuditSchemas();
+        $this->insertOldEntry();
+        $this->writeAuthors();
+        $postTable = $this->auditTable(Post::class);
+        new IntegrityManager($this->provider)->seal($postTable);
+        $tester = new CommandTester($this->adoptCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString(\sprintf('The audit table "%s" could not be adopted:', $postTable), self::flat($tester->getErrorOutput()));
+        $this->assertMatchesRegularExpression('/'.$this->auditTable(Author::class).'\s+1\s+2\s+-/', $tester->getDisplay());
+        $this->assertStringNotContainsString($postTable, $tester->getDisplay(), 'The table that was not adopted is not listed.');
+        $this->assertSame(0, new IntegrityManager($this->provider)->verify($this->auditTable(Author::class))->entriesBeforeActivation);
+    }
+
+    public function testAnAdoptedTableWhoseSealIsNotPublishedIsListedWithItsCheckpoint(): void
+    {
+        $this->writeAuthors();
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (): void {
+            throw new \RuntimeException('Unreachable storage.');
+        });
+        $tester = new CommandTester($this->adoptCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['--seal' => true], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString('a listener of CheckpointCreatedEvent failed: Unreachable storage.', self::flat($tester->getErrorOutput()));
+        $checkpoints = new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class));
+        $this->assertCount(1, $checkpoints);
+        $this->assertMatchesRegularExpression(\sprintf('/%s\s+0\s+0\s+#%d/', $this->auditTable(Author::class), $checkpoints[0]->id), $tester->getDisplay());
+    }
+
+    public function testAnAdoptedTableThatCannotBeSealedIsReported(): void
+    {
+        if (!$this->connection()->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('The failure is played by an SQLite trigger.');
+        }
+
+        $this->insertOldEntry();
+        $this->writeAuthors();
+        $this->connection()->executeStatement(\sprintf("CREATE TRIGGER no_room BEFORE INSERT ON %s BEGIN SELECT RAISE(ABORT, 'no room left'); END", $this->checkpointTable()));
+        $tester = new CommandTester($this->adoptCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['--seal' => true], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString(\sprintf('The audit table "%s" was adopted but could not be sealed:', $this->auditTable(Author::class)), self::flat($tester->getErrorOutput()));
+        $this->assertMatchesRegularExpression('/'.$this->auditTable(Author::class).'\s+1\s+2\s+failed/', $tester->getDisplay());
+        $this->assertSame(0, new IntegrityManager($this->provider)->verify($this->auditTable(Author::class))->entriesBeforeActivation, 'the table is adopted');
     }
 
     public function testCheckpointFailsWithoutSigningKey(): void
@@ -318,6 +394,11 @@ final class IntegrityCommandsTest extends TestCase
             Author::class => ['enabled' => true, 'integrity' => true],
             Post::class => ['enabled' => true],
         ]);
+    }
+
+    private function insertOldEntry(): void
+    {
+        $this->connection()->executeStatement(\sprintf("INSERT INTO %s (schema_version, type, object_id, diffs, created_at) VALUES (2, 'update', 'old', '{}', '2026-01-01 00:00:00')", $this->auditTable(Author::class)));
     }
 
     private function writeAuthors(): void

@@ -164,7 +164,7 @@ final readonly class AuditAdopter
             foreach ($rows as $row) {
                 $hash = \is_string($row['hash'] ?? null) ? mb_trim($row['hash']) : '';
                 $previous = \is_string($row['previous_hash'] ?? null) ? mb_trim($row['previous_hash']) : '';
-                if ($previous !== $expected || !EntryHasher::isHash($hash) || EntryHasher::hash($row, $previous) !== $hash) {
+                if ($previous !== $expected || EntryHasher::hash($row, $previous) !== $hash) {
                     throw new \LogicException(\sprintf('The chain of "%s" is broken at entry #%s: run audit:verify, adopting would hide it.', $auditTable, self::int($row['id']) ?? '?'));
                 }
 

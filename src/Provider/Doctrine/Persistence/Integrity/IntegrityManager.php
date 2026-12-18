@@ -391,8 +391,8 @@ final readonly class IntegrityManager
     }
 
     /**
-     * Stores a timestamp of $authority with the checkpoint, whatever another process adds meanwhile (the column is
-     * replaced only if it is still the one read).
+     * Stores a timestamp of $authority with the checkpoint, whatever another process adds meanwhile: the column is
+     * replaced only if it still holds what was read (compared as stored, not as this version would write it).
      *
      * @throws TimestampException
      */
@@ -402,25 +402,28 @@ final readonly class IntegrityManager
         $table = $this->configuration->getCheckpointTableName();
 
         for ($attempt = 0; $attempt < 5; ++$attempt) {
-            $current = $checkpoint->timestampsColumn();
-            $updated = $checkpoint->withTimestamp($timestamp);
-            $changed = null === $current
-                ? $connection->executeStatement(\sprintf('UPDATE %s SET timestamps = ? WHERE id = ? AND timestamps IS NULL', $table), [$updated->timestampsColumn(), $checkpoint->id], [ParameterType::STRING, ParameterType::INTEGER])
-                : $connection->executeStatement(\sprintf('UPDATE %s SET timestamps = ? WHERE id = ? AND timestamps = ?', $table), [$updated->timestampsColumn(), $checkpoint->id, $current], [ParameterType::STRING, ParameterType::INTEGER, ParameterType::STRING]);
-            if (1 === (int) $changed) {
-                return $updated;
-            }
-
-            // another process added a timestamp: start again from what it wrote
             $row = $connection->fetchAssociative(\sprintf('SELECT * FROM %s WHERE id = ?', $table), [$checkpoint->id], [ParameterType::INTEGER]);
             if (false === $row) {
                 throw new TimestampException(\sprintf('Checkpoint #%s disappeared while it was timestamped.', $checkpoint->id ?? '?'));
             }
 
-            $checkpoint = Checkpoint::fromRow(array_change_key_case($row));
-            if ($checkpoint->isTimestampedBy($authority->getName())) {
-                return $checkpoint;
+            $row = array_change_key_case($row);
+            $stored = Checkpoint::fromRow($row);
+            if ($stored->isTimestampedBy($authority->getName())) {
+                // another process timestamped it with this authority meanwhile
+                return $stored;
             }
+
+            $current = $row['timestamps'] ?? null;
+            $updated = $stored->withTimestamp($timestamp);
+            $changed = \is_string($current)
+                ? $connection->executeStatement(\sprintf('UPDATE %s SET timestamps = ? WHERE id = ? AND timestamps = ?', $table), [$updated->timestampsColumn(), $checkpoint->id, $current], [ParameterType::STRING, ParameterType::INTEGER, ParameterType::STRING])
+                : $connection->executeStatement(\sprintf('UPDATE %s SET timestamps = ? WHERE id = ? AND timestamps IS NULL', $table), [$updated->timestampsColumn(), $checkpoint->id], [ParameterType::STRING, ParameterType::INTEGER]);
+            if (1 === (int) $changed) {
+                return $updated;
+            }
+
+            // another process changed the column between the read and the update: read it again
         }
 
         throw new TimestampException(\sprintf('Checkpoint #%s could not be updated with its timestamp.', $checkpoint->id ?? '?'));

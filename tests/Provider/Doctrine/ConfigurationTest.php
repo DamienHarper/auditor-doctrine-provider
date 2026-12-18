@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Tests\Provider\Doctrine;
 
 use DH\Auditor\Attribute\Security;
+use DH\Auditor\Integrity\Timestamp\TimestampVerifier;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
@@ -40,6 +41,22 @@ final class ConfigurationTest extends TestCase
         $configuration = $this->createProviderConfiguration();
 
         $this->assertNotInstanceOf(DoctrineProvider::class, $configuration->getProvider(), 'provider is null by default.');
+    }
+
+    public function testTheTimestampVerifierGetsTheCertificates(): void
+    {
+        $verifier = $this->createProviderConfiguration([
+            'integrity_timestamp_trusted_certificates' => ['/etc/tsa/root.pem'],
+            'integrity_timestamp_untrusted_certificates' => ['/etc/tsa/intermediate.pem'],
+        ])->getTimestampVerifier();
+
+        $this->assertInstanceOf(TimestampVerifier::class, $verifier);
+        $this->assertTrue($verifier->canVerifyAuthorities());
+        $this->assertSame(['/etc/tsa/intermediate.pem'], new \ReflectionProperty(TimestampVerifier::class, 'untrustedCertificates')->getValue($verifier));
+
+        $verifier = $this->createProviderConfiguration()->getTimestampVerifier();
+        $this->assertInstanceOf(TimestampVerifier::class, $verifier);
+        $this->assertFalse($verifier->canVerifyAuthorities(), 'Without trusted certificates, the timestamps are reported as not verified.');
     }
 
     public function testCompressionIsDisabledByDefault(): void
