@@ -17,6 +17,18 @@ There are several reasons to store audits in a separate database:
 - **Retention policies** — Apply different backup and archiving strategies to audits
 - **Compliance** — Keep audit data in a separate system with stricter access controls
 
+A dedicated database pays off when the audit has to be administered apart from the application: another team owns
+it, the administrators of the application database must not be able to change it, its backups or its retention
+differ, or its writes weigh on the main database. Otherwise, keep the audit tables next to the data: one connection,
+one transaction, nothing to clean up after a rollback (see the transactions section below).
+
+> [!NOTE]
+> A [chained](integrity.md) audit table is always stored on the connection of the entity manager it audits: the provider
+> refuses a storage mapper that stores it elsewhere. Chain the entities whose history is evidence and keep their audit
+> tables in the application database (with their own permissions, and the checkpoints sent outside of it), and store
+> the others in the dedicated one. See
+> [Integrity and a dedicated storage](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#integrity-and-a-dedicated-storage).
+
 ## 🏗️ Overview
 
 Multi-database setups involve:

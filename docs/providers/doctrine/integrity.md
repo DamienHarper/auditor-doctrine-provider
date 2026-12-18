@@ -15,7 +15,10 @@ Ed25519 signature of a checkpoint without the signing key.
 The principles, the threat model and the canonical form of an entry are described in
 [Integrity](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity) (core documentation); how they
 map to GDPR, ISO 27001, PCI DSS or NIS2 requirements in
-[Compliance](https://damienharper.github.io/auditor-docs/auditor/compliance). This page covers the Doctrine provider.
+[Compliance](https://damienharper.github.io/auditor-docs/auditor/compliance); which tables to chain, and why a
+chained table cannot be in a dedicated database, in
+[When to use it](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#-when-to-use-it). This page
+covers the Doctrine provider.
 
 ## 🔗 Enabling it
 
@@ -29,7 +32,8 @@ $configuration = new Configuration([
 ]);
 ```
 
-An entity can also choose for itself, whatever the provider option:
+An entity can also choose for itself, whatever the provider option (chaining only the entities whose history
+is evidence is usually the better choice, see [When to use it](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#-when-to-use-it)):
 
 ```php
 #[Auditable(integrity: true)]
@@ -81,7 +85,7 @@ transaction that reads the database before its first write can still fail with "
 writes meanwhile: that is SQLite's own rule, with or without integrity (`BEGIN IMMEDIATE` avoids it).
 
 The cost is two statements per database transaction that writes chained entries (three on SQLite), whatever their number (about 0.5 to
-0.8 ms per flush on a database server, 0.05 ms on SQLite, plus 10 to 50 µs per entry), and the wait
+0.8 ms per flush on a database server, 0.05 to 0.1 ms on SQLite, plus 10 to 50 µs per entry), and the wait
 for the lock when concurrent transactions write to the same table: they write their entries one after the other.
 See [Performance](performance.md).
 
