@@ -6,6 +6,7 @@ namespace DH\Auditor\Provider\Doctrine\Auditing\Snapshot;
 
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditInsertBuffer;
+use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\TransactionProcessor;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
@@ -146,6 +147,18 @@ final readonly class Snapshotter
         $previousChainHeads = $this->provider->useChainHeads($chainHeads);
 
         try {
+            if ($chainHeads instanceof ChainHeads) {
+                // locked before the batch is read (on SQLite, a transaction that reads before it writes fails when
+                // another one writes meanwhile)
+                $connection = $this->provider->getStorageServiceForEntity($entities[0]::class)->getEntityManager()->getConnection();
+                $auditTables = [];
+                foreach ($entities as $entity) {
+                    $auditTables[] = $this->provider->chainedAuditTable($entity::class, $connection);
+                }
+
+                $chainHeads->lock($connection, array_unique(array_filter($auditTables, is_string(...))));
+            }
+
             $count = $this->processor->snapshot($entityManager, $entities, $transactionId, $force);
             $chainHeads?->save();
         } finally {

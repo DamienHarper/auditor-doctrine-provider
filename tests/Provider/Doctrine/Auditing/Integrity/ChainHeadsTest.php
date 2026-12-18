@@ -6,6 +6,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\Integrity;
 
 use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
+use DH\Auditor\Provider\Doctrine\Auditing\Integrity\KnownHeads;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
@@ -133,6 +134,39 @@ final class ChainHeadsTest extends TestCase
         $this->expectExceptionMessage('needs MySQL, MariaDB, PostgreSQL or SQLite');
 
         $this->heads()->lock($connection, ['author_audit']);
+    }
+
+    public function testAHeadDeletedSinceItWasFoundIsCreatedAgain(): void
+    {
+        $known = new KnownHeads();
+        $connection = $this->connection();
+        $lock = fn () => $connection->transactional(fn (Connection $connection) => new ChainHeads($this->chainTable(), $known)->lock($connection, ['author_audit']));
+        $lock();
+        $lock();
+        $this->assertTrue($known->has($connection, 'author_audit'));
+        $connection->executeStatement(\sprintf('DELETE FROM %s', $this->chainTable()));
+
+        $lock();
+        $this->assertSame([['author_audit', EntryHasher::GENESIS]], $this->storedHeads());
+        $this->assertFalse($known->has($connection, 'author_audit'), 'Created again: known once a later transaction finds it.');
+    }
+
+    public function testAHeadCreatedByATransactionRolledBackIsCreatedAgain(): void
+    {
+        $known = new KnownHeads();
+        $connection = $this->connection();
+        $connection->beginTransaction();
+        new ChainHeads($this->chainTable(), $known)->lock($connection, ['author_audit']);
+        $connection->rollBack();
+
+        $this->assertFalse($known->has($connection, 'author_audit'), 'A head created by this transaction is not known yet.');
+        $lock = fn () => $connection->transactional(fn (Connection $connection) => new ChainHeads($this->chainTable(), $known)->lock($connection, ['author_audit']));
+        $lock();
+        $this->assertSame([['author_audit', EntryHasher::GENESIS]], $this->storedHeads());
+        $this->assertFalse($known->has($connection, 'author_audit'));
+
+        $lock();
+        $this->assertTrue($known->has($connection, 'author_audit'), 'Found existing, then known.');
     }
 
     public function testAHeadThatCannotBeCreatedIsReported(): void

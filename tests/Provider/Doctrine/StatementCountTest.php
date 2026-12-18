@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine;
 
+use DH\Auditor\Provider\Doctrine\Auditing\Snapshot\Snapshotter;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
@@ -385,6 +386,8 @@ final class StatementCountTest extends TestCase
     public function testChainedFlushesInOneTransaction(int|string $batchSize, array $expected): void
     {
         $this->useBatchSize($batchSize, true);
+        // the head created, then found (known from then on)
+        $this->flushAuthors(1);
         $this->flushAuthors(1);
         $this->record();
 
@@ -433,6 +436,13 @@ final class StatementCountTest extends TestCase
         }
 
         $em->flush();
+        // the heads created, then found (known from then on)
+        $post->setTitle('Post 2');
+        foreach ($tags as $tag) {
+            $tag->setTitle($tag->getTitle().' 2');
+        }
+
+        $em->flush();
         $this->record();
 
         foreach ($tags as $tag) {
@@ -466,6 +476,31 @@ final class StatementCountTest extends TestCase
     }
 
     /**
+     * A provider with this batch size and its schema, then the statements counted from now on (record() starts again).
+     */
+    /**
+     * A snapshot of a chained table locks the head before it reads the audit table: on SQLite, a transaction that reads
+     * before it writes fails when another one writes meanwhile.
+     */
+    public function testASnapshotLocksTheHeadBeforeItReads(): void
+    {
+        $this->useBatchSize(Configuration::BATCH_SIZE_AUTO, true);
+        $this->provider->getAuditor()->getConfiguration()->disable();
+        $this->flushAuthors(2);
+        $this->provider->getAuditor()->getConfiguration()->enable();
+        $this->record();
+
+        $this->assertSame(2, new Snapshotter($this->provider)->snapshot(Author::class)->snapshotted);
+
+        $this->assertInstanceOf(StatementLog::class, $this->log);
+        $lock = $this->log->firstExecution('SELECT audit_chain');
+        $read = $this->log->firstExecution('SELECT author_audit');
+        $this->assertNotNull($lock);
+        $this->assertNotNull($read);
+        $this->assertLessThan($read, $lock);
+    }
+
+    /**
      * @return array{prepared: int, executed: int}
      */
     private static function statements(int $prepared, int $executed): array
@@ -492,9 +527,6 @@ final class StatementCountTest extends TestCase
         ));
     }
 
-    /**
-     * A provider with this batch size and its schema, then the statements counted from now on (record() starts again).
-     */
     private function useBatchSize(int|string $batchSize, bool $integrity = false): void
     {
         $this->tearDownEntitySchemas();

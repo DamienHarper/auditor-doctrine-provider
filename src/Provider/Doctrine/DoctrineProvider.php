@@ -336,9 +336,6 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
      */
     public function lockChainHeads(ChainHeads $chainHeads, Connection $connection, iterable $transactions): void
     {
-        \assert($this->configuration instanceof Configuration);   // helps PHPStan
-        $entities = $this->configuration->getEntities();
-
         $auditTables = [];
         $classes = [];
         foreach ($transactions as $transaction) {
@@ -357,15 +354,29 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         }
 
         foreach (array_keys($classes) as $class) {
-            $class = DoctrineHelper::getRealClassName($class);
-            $auditTable = \is_array($entities[$class] ?? null) ? ($entities[$class]['computed_audit_table_name'] ?? null) : null;
-            if (\is_string($auditTable) && $this->configuration->isChainedAuditTable($auditTable)
-                && $this->getStorageServiceForEntity($class)->getEntityManager()->getConnection() === $connection) {
+            $auditTable = $this->chainedAuditTable($class, $connection);
+            if (null !== $auditTable) {
                 $auditTables[] = $auditTable;
             }
         }
 
         $chainHeads->lock($connection, $auditTables);
+    }
+
+    /**
+     * The audit table of an entity class when it is chained and stored on $connection, null otherwise.
+     *
+     * @internal
+     */
+    public function chainedAuditTable(string $class, Connection $connection): ?string
+    {
+        \assert($this->configuration instanceof Configuration);   // helps PHPStan
+        $class = DoctrineHelper::getRealClassName($class);
+        $entities = $this->configuration->getEntities();
+        $auditTable = \is_array($entities[$class] ?? null) ? ($entities[$class]['computed_audit_table_name'] ?? null) : null;
+
+        return \is_string($auditTable) && $this->configuration->isChainedAuditTable($auditTable)
+            && $this->getStorageServiceForEntity($class)->getEntityManager()->getConnection() === $connection ? $auditTable : null;
     }
 
     /**

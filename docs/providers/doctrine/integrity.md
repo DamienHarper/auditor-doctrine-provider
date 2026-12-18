@@ -68,8 +68,8 @@ The entries are chained when they are written, at the commit of the audited tran
 
 1. Before writing its first entry, the transaction locks the heads of the chained tables it writes to
    (`SELECT … FOR UPDATE`, one statement for all of them, in the byte order of their names, so that two transactions
-   never wait for each other). The first time a process writes to a table, it also creates its head when missing (a
-   statement that leaves an existing head as it is).
+   never wait for each other). Until a process has found the head of a table existing, it also creates it when
+   missing (a statement that leaves an existing head as it is).
 2. Each entry gets the hash of its canonical form linked to the previous hash (SHA-256), whether it is written alone
    or with a multi-row `INSERT` (`batch_size`). An entry written alone moves the head once its `INSERT` succeeded.
 3. The heads are moved (one `UPDATE` statement, executed once per table), then the transaction commits: entries and

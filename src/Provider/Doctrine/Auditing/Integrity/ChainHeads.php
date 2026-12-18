@@ -84,9 +84,9 @@ final class ChainHeads
         if ([] !== $unknown) {
             // A table chained for the first time (or created by a migration, which writes no rows) gets its head at
             // the start of the chain; an existing head is left as it is. A concurrent transaction creating the same
-            // head waits for this one, then creates nothing.
-            $this->createHeads($connection, $unknown);
-            $this->known->add($connection, $unknown);
+            // head waits for this one, then creates nothing. Only the heads found existing become known: one created
+            // here is rolled back with the transaction if it fails, and the next one creates it again.
+            $this->known->add($connection, $this->createHeads($connection, $unknown));
         }
 
         $missing = $this->read($connection, $missing);
@@ -94,16 +94,13 @@ final class ChainHeads
             return;
         }
 
-        // deleted since they were found: created again
+        // deleted since they were found: created again (known again once a later transaction finds them)
         $this->known->forget($connection, $missing);
         $this->createHeads($connection, $missing);
-        $recreated = $missing;
         $missing = $this->read($connection, $missing);
         if ([] !== $missing) {
             throw new \LogicException(\sprintf('The chain head of "%s" could not be created.', implode('", "', $missing)));
         }
-
-        $this->known->add($connection, $recreated);
     }
 
     /**
@@ -238,25 +235,34 @@ final class ChainHeads
     }
 
     /**
-     * Creates the missing heads at the start of their chain. On MySQL and MariaDB, the row found is locked for update
-     * at once: the shared lock INSERT IGNORE takes on a row created meanwhile would deadlock with the FOR UPDATE that
-     * follows.
+     * Creates the missing heads at the start of their chain, and returns the tables whose head already existed. On
+     * MySQL and MariaDB, the row found is locked for update at once: the shared lock INSERT IGNORE takes on a row
+     * created meanwhile would deadlock with the FOR UPDATE that follows.
      *
      * @param array<string, string> $auditTables
+     *
+     * @return list<string>
      */
-    private function createHeads(Connection $connection, array $auditTables): void
+    private function createHeads(Connection $connection, array $auditTables): array
     {
         $conflict = $connection->getDatabasePlatform() instanceof AbstractMySQLPlatform
             ? ' ON DUPLICATE KEY UPDATE hash = hash'
             : ' ON CONFLICT (audit_table) DO NOTHING';   // PostgreSQL, SQLite
 
         $updatedAt = new \DateTimeImmutable('now', new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+        $existing = [];
         foreach ($auditTables as $auditTable) {
-            $connection->executeStatement(
+            $inserted = $connection->executeStatement(
                 \sprintf('INSERT INTO %s (audit_table, hash, updated_at) VALUES (?, ?, ?)%s', $this->chainTable, $conflict),
                 [$auditTable, EntryHasher::GENESIS, $updatedAt],
             );
+            // no row inserted: it existed (on MySQL with PDO::MYSQL_ATTR_FOUND_ROWS, 1 either way: never known, then)
+            if (0 === (int) $inserted) {
+                $existing[] = $auditTable;
+            }
         }
+
+        return $existing;
     }
 
     private function assertTransaction(Connection $connection): void
