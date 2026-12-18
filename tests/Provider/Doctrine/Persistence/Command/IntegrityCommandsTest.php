@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Command;
 
+use DH\Auditor\Event\CheckpointCreatedEvent;
 use DH\Auditor\Integrity\KeyPair;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CreateCheckpointCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\GenerateIntegrityKeyCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\VerifyAuditLogsCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
@@ -122,6 +124,30 @@ final class IntegrityCommandsTest extends TestCase
 
         $this->assertSame(Command::FAILURE, $tester->execute([]));
         $this->assertStringContainsString('integrity_signing_key', $tester->getDisplay());
+    }
+
+    public function testATableThatCannotBeSealedDoesNotStopTheOthers(): void
+    {
+        $this->provider->getConfiguration()->setEntities([
+            Author::class => ['enabled' => true, 'integrity' => true],
+            Post::class => ['enabled' => true, 'integrity' => true],
+        ]);
+        $this->setupAuditSchemas();
+        $this->writeAuthors();
+        $authorTable = $this->auditTable(Author::class);
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (CheckpointCreatedEvent $event) use ($authorTable): void {
+            if ($event->checkpoint->auditTable === $authorTable) {
+                throw new \RuntimeException('Unreachable storage.');
+            }
+        });
+
+        $tester = new CommandTester($this->checkpointCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $errors = preg_replace('/\s+/', ' ', $tester->getErrorOutput());
+        $this->assertStringContainsString(\sprintf('The audit table "%s" could not be sealed: Unreachable storage.', $authorTable), (string) $errors);
+        $this->assertStringContainsString($this->auditTable(Post::class), $tester->getDisplay());
+        $this->assertCount(1, new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Post::class)));
     }
 
     public function testWithoutChainedTableTheCommandsWarn(): void

@@ -125,6 +125,19 @@ final readonly class IntegrityManager
     }
 
     /**
+     * Refuses to seal without signing key: anyone could write an unsigned seal.
+     *
+     * @throws \LogicException
+     */
+    public function assertCanSeal(): void
+    {
+        $signer = $this->configuration->getCheckpointSigner();
+        if (!$signer instanceof CheckpointSigner || !$signer->canSign()) {
+            throw new \LogicException('Sealing an audit table needs the "integrity_signing_key" option: an unsigned seal proves nothing.');
+        }
+    }
+
+    /**
      * Seals the last entry of an audit table: a signed checkpoint of its id and hash. Returns null when the last
      * checkpoint of the table already seals it.
      *
@@ -132,10 +145,7 @@ final readonly class IntegrityManager
      */
     public function seal(string $auditTable): ?Checkpoint
     {
-        $signer = $this->configuration->getCheckpointSigner();
-        if (!$signer instanceof CheckpointSigner || !$signer->canSign()) {
-            throw new \LogicException('Sealing an audit table needs the "integrity_signing_key" option: an unsigned seal proves nothing.');
-        }
+        $this->assertCanSeal();
 
         return $this->write($auditTable, function (Connection $connection, string $head, ?Checkpoint $last) use ($auditTable): ?Checkpoint {
             $entry = $connection->createQueryBuilder()

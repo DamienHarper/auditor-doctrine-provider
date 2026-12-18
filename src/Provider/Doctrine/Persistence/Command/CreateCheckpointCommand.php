@@ -55,12 +55,8 @@ final class CreateCheckpointCommand extends Command
 
         try {
             $tables = $manager->getChainedTables($entities);
-            $rows = [];
-            foreach (array_keys($tables) as $auditTable) {
-                $checkpoint = $manager->seal($auditTable);
-                $rows[] = $checkpoint instanceof Checkpoint
-                    ? [$auditTable, $checkpoint->id ?? '-', $checkpoint->entryId ?? '-', $checkpoint->keyId ?? '-']
-                    : [$auditTable, 'already sealed', '-', '-'];
+            if ([] !== $tables) {
+                $manager->assertCanSeal();
             }
         } catch (InvalidArgumentException|\LogicException $exception) {
             $io->getErrorStyle()->error($exception->getMessage());
@@ -68,13 +64,38 @@ final class CreateCheckpointCommand extends Command
             return Command::FAILURE;
         }
 
-        if ([] === $rows) {
+        if ([] === $tables) {
             $io->getErrorStyle()->warning('No audit table is chained: enable the "integrity" option of the provider or of an entity.');
 
             return Command::SUCCESS;
         }
 
-        $io->table(['Audit table', 'Checkpoint', 'Sealed entry', 'Key'], $rows);
+        // a table that cannot be sealed does not stop the others
+        $rows = [];
+        $failures = [];
+        foreach (array_keys($tables) as $auditTable) {
+            try {
+                $checkpoint = $manager->seal($auditTable);
+            } catch (\Throwable $throwable) {
+                $failures[] = \sprintf('The audit table "%s" could not be sealed: %s', $auditTable, $throwable->getMessage());
+
+                continue;
+            }
+
+            $rows[] = $checkpoint instanceof Checkpoint
+                ? [$auditTable, $checkpoint->id ?? '-', $checkpoint->entryId ?? '-', $checkpoint->keyId ?? '-']
+                : [$auditTable, 'already sealed', '-', '-'];
+        }
+
+        if ([] !== $rows) {
+            $io->table(['Audit table', 'Checkpoint', 'Sealed entry', 'Key'], $rows);
+        }
+
+        if ([] !== $failures) {
+            $io->getErrorStyle()->error($failures);
+
+            return Command::FAILURE;
+        }
 
         return Command::SUCCESS;
     }

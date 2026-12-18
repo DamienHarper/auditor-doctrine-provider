@@ -462,7 +462,9 @@ php bin/console audit:verify --format=json
 Seals each chained audit table: a checkpoint of the id and hash of its last entry, signed with the
 `integrity_signing_key` option and linked to the previous checkpoint of the table. A table whose last checkpoint
 already seals its last entry is left as it is. Without signing key, the command fails: an unsigned seal proves
-nothing. Each checkpoint dispatches a `CheckpointCreatedEvent`, to publish it outside the database.
+nothing. A table that cannot be sealed (or whose `CheckpointCreatedEvent` listener fails) is reported and does not stop
+the others; the command then exits with a failure. Each checkpoint dispatches a `CheckpointCreatedEvent`, to publish it
+outside the database.
 
 ### Usage
 
