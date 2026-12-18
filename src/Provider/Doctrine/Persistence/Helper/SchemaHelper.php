@@ -270,7 +270,16 @@ abstract class SchemaHelper
                 ],
             ],
             'key_id' => $string(16, false, true),
-            'signature' => $string(88, false),
+            'algorithm' => $string(32, false),
+            // TEXT: a post-quantum signature takes kilobytes (ML-DSA-65: 3,309 bytes)
+            'signature' => [
+                'type' => Types::TEXT,
+                'options' => [
+                    'notnull' => false,
+                    'default' => null,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
             'created_at' => [
                 'type' => Types::DATETIME_IMMUTABLE,
                 'options' => [

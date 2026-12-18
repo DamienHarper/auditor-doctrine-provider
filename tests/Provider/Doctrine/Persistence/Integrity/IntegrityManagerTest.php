@@ -348,7 +348,7 @@ final class IntegrityManagerTest extends TestCase
         $this->assertNull($manager->seal($this->auditTable(Author::class)), 'Nothing new to seal.');
         $stored = $manager->getCheckpoints($this->auditTable(Author::class));
         $this->assertCount(1, $stored);
-        $this->assertSame([$checkpoint->id, $checkpoint->payload(), $checkpoint->signature], [$stored[0]->id, $stored[0]->payload(), $stored[0]->signature]);
+        $this->assertSame([$checkpoint->id, $checkpoint->payload(), $checkpoint->signature, 'ed25519'], [$stored[0]->id, $stored[0]->payload(), $stored[0]->signature, $stored[0]->algorithm]);
 
         $report = $this->verify(Author::class);
         $this->assertTrue($report->isValid());
@@ -439,6 +439,21 @@ final class IntegrityManagerTest extends TestCase
         $this->rewriteChain(Author::class, static fn (array $row): array => ['blame_id' => '42'] + $row);
 
         $this->assertFindings([[ViolationKind::CheckpointMismatch, $seal->entryId]], $this->verify(Author::class));
+    }
+
+    public function testACheckpointOfAnotherAlgorithmIsStoredWhole(): void
+    {
+        $this->writeBlog();
+        $seal = new IntegrityManager($this->provider)->seal($this->auditTable(Author::class));
+        $this->assertInstanceOf(Checkpoint::class, $seal);
+        // the size of a post-quantum signature (ML-DSA-65, base64 encoded)
+        $signature = base64_encode(random_bytes(3_309));
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET algorithm = ?, signature = ? WHERE id = ?', $this->configuration()->getCheckpointTableName()), ['ml-dsa-65', $signature, $seal->id]);
+
+        $stored = new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class));
+        $this->assertSame(['ml-dsa-65', $signature], [$stored[0]->algorithm, $stored[0]->signature]);
+        $findings = array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getViolations());
+        $this->assertSame([ViolationKind::UnsupportedAlgorithm], $findings);
     }
 
     public function testAForgedCheckpointIsFound(): void
