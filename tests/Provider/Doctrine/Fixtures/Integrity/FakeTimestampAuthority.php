@@ -18,10 +18,21 @@ final class FakeTimestampAuthority implements TimestampAuthorityInterface
      */
     public array $hashes = [];
 
+    /**
+     * Run once, the next time the name is read: another process acting meanwhile.
+     */
+    public ?\Closure $whenNamed = null;
+
     public function __construct(private readonly string $name = 'fake', public bool $fails = false) {}
 
     public function getName(): string
     {
+        if ($this->whenNamed instanceof \Closure) {
+            $whenNamed = $this->whenNamed;
+            $this->whenNamed = null;
+            $whenNamed();
+        }
+
         return $this->name;
     }
 

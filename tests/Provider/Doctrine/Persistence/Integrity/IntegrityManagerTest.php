@@ -571,6 +571,37 @@ final class IntegrityManagerTest extends TestCase
         $this->assertSame(['theirs', 'mine'], array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($seal->auditTable)[0]->timestamps));
     }
 
+    /**
+     * @param ?list<string> $before
+     */
+    #[DataProvider('provideATimestampAddedByAnotherProcessBetweenTheReadAndTheUpdateIsKeptCases')]
+    public function testATimestampAddedByAnotherProcessBetweenTheReadAndTheUpdateIsKept(?array $before): void
+    {
+        [$manager, $seal, $authority] = $this->timestampedSeal();
+        $read = $seal;
+        foreach ($before ?? [] as $name) {
+            $read = $read->withTimestamp(new Timestamp('fake', $name, 'dG9rZW4='));
+        }
+
+        $this->writeTimestamps($seal, null === $before ? null : $read->timestampsColumn());
+        // another process timestamps the checkpoint once this one has read it
+        $authority->whenNamed = fn () => $this->writeTimestamps($seal, $read->withTimestamp(new Timestamp('fake', 'theirs', 'dG9rZW4='))->timestampsColumn());
+
+        $this->addTimestamp($manager, $seal, $authority);
+
+        $this->assertSame([...$before ?? [], 'theirs', 'mine'], array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($seal->auditTable)[0]->timestamps));
+    }
+
+    /**
+     * @return iterable<string, array{?list<string>}>
+     */
+    public static function provideATimestampAddedByAnotherProcessBetweenTheReadAndTheUpdateIsKeptCases(): iterable
+    {
+        yield 'no timestamp yet' => [null];
+
+        yield 'a timestamp already' => [['first']];
+    }
+
     public function testACheckpointDeletedWhileItIsTimestampedFails(): void
     {
         [$manager, $seal, $authority] = $this->timestampedSeal();
