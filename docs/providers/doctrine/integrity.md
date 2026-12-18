@@ -108,7 +108,7 @@ The audit table must be stored on the connection of the entity manager it audits
 [storage mapper](multi-database.md) that stores it elsewhere, its entries would be written outside of the audited
 transaction, and the provider refuses to chain them.
 
-## 🖋️ Signed checkpoints
+## ✍️ Signed checkpoints
 
 A checkpoint is a statement on a chain, signed with an Ed25519 key (`ext-sodium`) and linked to the previous checkpoint
 of the table:
@@ -283,3 +283,4 @@ redacted instead of modified. The chain is not rewritten: the following entries 
 - [Console commands](../../commands.md#-auditverify)
 - [Configuration](configuration.md)
 - [Performance](performance.md)
+- [Integrity in production](https://damienharper.github.io/auditor-docs/auditor/guides/integrity-in-production): the rollout, step by step, and the [Integrity FAQ](https://damienharper.github.io/auditor-docs/auditor/guides/integrity-faq)

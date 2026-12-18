@@ -462,7 +462,7 @@ php bin/console audit:verify --anchor=/mnt/worm/checkpoints.ndjson
 
 ---
 
-## 🖋️ `audit:checkpoint`
+## ✍️ `audit:checkpoint`
 
 Seals each chained audit table: a checkpoint of the id and hash of its last entry, signed with the
 `integrity_signing_key` option and linked to the previous checkpoint of the table. A table whose last checkpoint
