@@ -277,12 +277,12 @@ final readonly class IntegrityManager
         $checkpoint = $connection->transactional(function (Connection $connection) use ($auditTable, $build): ?Checkpoint {
             $chainHeads = $this->provider->newChainHeads();
             $chainHeads->lock($connection, [$auditTable]);
-            // read by the locking read: a plain SELECT could read a snapshot older than a head just created
-            $head = $chainHeads->head($connection, $auditTable);
+            $head = $connection->fetchOne(\sprintf('SELECT hash FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
+            \assert(\is_string($head));
 
             $checkpoints = $this->getCheckpoints($auditTable);
             $last = [] === $checkpoints ? null : $checkpoints[array_key_last($checkpoints)];
-            $checkpoint = $build($connection, $head, $last);
+            $checkpoint = $build($connection, mb_trim($head), $last);
             if (!$checkpoint instanceof Checkpoint) {
                 return null;
             }

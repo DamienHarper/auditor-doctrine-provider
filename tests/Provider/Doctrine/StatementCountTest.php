@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine;
 
-use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
@@ -12,8 +11,6 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\StatementLog;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
-use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
-use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
@@ -346,8 +343,7 @@ final class StatementCountTest extends TestCase
     }
 
     /**
-     * The first chained entry of a table written by a provider looks for its head (without lock) and creates it if
-     * missing, then locks it and moves it.
+     * The first chained entry of a table written by a provider creates its head if missing, then locks it and moves it.
      *
      * @param array<string, array{prepared: int, executed: int}> $expected
      */
@@ -355,11 +351,6 @@ final class StatementCountTest extends TestCase
     public function testTheFirstChainedFlushCreatesTheHead(int|string $batchSize, array $expected): void
     {
         $this->useBatchSize($batchSize, true);
-        $platform = $this->entityManager()->getConnection()->getDatabasePlatform();
-        if ($platform instanceof AbstractMySQLPlatform && !$platform instanceof MariaDBPlatform) {
-            // created on a connection of its own
-            unset($expected['INSERT audit_chain']);
-        }
 
         $this->flushAuthors(1);
 
@@ -374,41 +365,7 @@ final class StatementCountTest extends TestCase
         $expected = [
             'INSERT audit_chain' => self::statements(1, 1),
             'INSERT author_audit' => self::statements(1, 1),
-            'SELECT audit_chain' => self::statements(2, 2),
-            'UPDATE audit_chain' => self::statements(1, 1),
-        ];
-
-        yield 'batch_size 0' => [0, $expected];
-
-        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, $expected];
-    }
-
-    /**
-     * A head that exists (written by another process) is not created again: the rows of the heads are only locked by
-     * the locking read, in the order of the database.
-     *
-     * @param array<string, array{prepared: int, executed: int}> $expected
-     */
-    #[DataProvider('provideAnExistingHeadIsNotCreatedAgainCases')]
-    public function testAnExistingHeadIsNotCreatedAgain(int|string $batchSize, array $expected): void
-    {
-        $this->useBatchSize($batchSize, true);
-        $this->entityManager()->getConnection()->insert('audit_chain', ['audit_table' => 'author_audit', 'hash' => EntryHasher::GENESIS, 'updated_at' => '2026-12-17 10:00:00']);
-        $this->record();
-
-        $this->flushAuthors(1);
-
-        $this->assertStatements($expected);
-    }
-
-    /**
-     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
-     */
-    public static function provideAnExistingHeadIsNotCreatedAgainCases(): iterable
-    {
-        $expected = [
-            'INSERT author_audit' => self::statements(1, 1),
-            'SELECT audit_chain' => self::statements(2, 2),
+            'SELECT audit_chain' => self::statements(1, 1),
             'UPDATE audit_chain' => self::statements(1, 1),
         ];
 

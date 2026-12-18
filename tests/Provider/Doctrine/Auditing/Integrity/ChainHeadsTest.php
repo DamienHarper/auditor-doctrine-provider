@@ -11,9 +11,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
-use Doctrine\DBAL\Platforms\MariaDBPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use PHPUnit\Framework\Attributes\Small;
@@ -105,22 +103,20 @@ final class ChainHeadsTest extends TestCase
         });
     }
 
-    public function testOnMySqlTheHeadsAreCreatedOnAConnectionOfTheirOwn(): void
+    public function testTheDatabaseSortsTheHeadsInTheOrderTheyAreLocked(): void
     {
         $connection = $this->connection();
-        $platform = $connection->getDatabasePlatform();
-        if (!$platform instanceof AbstractMySQLPlatform || $platform instanceof MariaDBPlatform) {
-            $this->markTestSkipped('MySQL only.');
+        if ($connection->getDatabasePlatform() instanceof PostgreSQLPlatform) {
+            $this->markTestSkipped('PostgreSQL locks no row on a conflict: the order of the upserts does not matter.');
         }
 
-        $other = DriverManager::getConnection($connection->getParams(), $connection->getConfiguration());
-        $connection->transactional(function (Connection $connection) use ($other): void {
-            $this->heads()->lock($connection, ['author_audit']);
+        // "_" sorts before the digits in most collations, after them in bytes
+        $tables = ['a_audit', 'a1_audit', 'A2_audit', 'ab_audit'];
+        $connection->transactional(fn (Connection $connection) => $this->heads()->lock($connection, $tables));
 
-            // committed before the audited transaction: nothing of it is locked by the upsert
-            $this->assertSame('author_audit', $other->fetchOne(\sprintf('SELECT audit_table FROM %s', $this->chainTable())));
-        });
-        $other->close();
+        $sorted = $tables;
+        usort($sorted, strcmp(...));
+        $this->assertSame($sorted, $connection->fetchFirstColumn(\sprintf('SELECT audit_table FROM %s ORDER BY audit_table', $this->chainTable())));
     }
 
     public function testAnUnsupportedPlatformIsRefused(): void

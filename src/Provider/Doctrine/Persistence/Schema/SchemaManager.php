@@ -16,6 +16,7 @@ use DH\Auditor\Provider\Doctrine\Service\StorageService;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Schema\SchemaManagerTest;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Schema\Column;
@@ -717,8 +718,15 @@ final readonly class SchemaManager
         $configuration = $this->provider->getConfiguration();
         $platformOptions = PlatformHelper::getColumnPlatformOptions($connection);
 
+        $chainColumns = SchemaHelper::getChainTableColumns($platformOptions);
+        if ($connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+            // binary: the index, in which the heads are locked, follows the byte order ChainHeads sorts the names in
+            $charset = \is_string($platformOptions['charset'] ?? null) ? $platformOptions['charset'] : 'utf8mb4';
+            $chainColumns['audit_table']['options']['platformOptions'] = ['charset' => $charset, 'collation' => $charset.'_bin'];
+        }
+
         return [
-            $configuration->getChainTableName() => [SchemaHelper::getChainTableColumns($platformOptions), SchemaHelper::getChainTableIndices()],
+            $configuration->getChainTableName() => [$chainColumns, SchemaHelper::getChainTableIndices()],
             $configuration->getCheckpointTableName() => [SchemaHelper::getCheckpointTableColumns($platformOptions), SchemaHelper::getCheckpointTableIndices($configuration->getCheckpointTableName())],
         ];
     }

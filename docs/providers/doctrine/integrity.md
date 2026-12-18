@@ -67,9 +67,9 @@ Entries written before the table was chained are left as they are: `audit:verify
 The entries are chained when they are written, at the commit of the audited transaction:
 
 1. Before writing its first entry, the transaction locks the heads of the chained tables it writes to
-   (`SELECT … FOR UPDATE`, one statement for all of them, in the order of their names, so that two transactions never
-   wait for each other). The first time a process writes to a table, it also looks for its head without lock, and
-   creates it when missing (on MySQL, on a connection of its own, committed at once).
+   (`SELECT … FOR UPDATE`, one statement for all of them, in the byte order of their names, so that two transactions
+   never wait for each other). The first time a process writes to a table, it also creates its head when missing (a
+   statement that leaves an existing head as it is).
 2. Each entry gets the hash of its canonical form linked to the previous hash (SHA-256), whether it is written alone
    or with a multi-row `INSERT` (`batch_size`). An entry written alone moves the head once its `INSERT` succeeded.
 3. The heads are moved (one `UPDATE` statement, executed once per table), then the transaction commits: entries and
