@@ -148,6 +148,77 @@ authority…) and a rewrite of the checkpoints themselves is found too. A listen
 checkpoint: `IntegrityManager` throws a `DH\Auditor\Exception\CheckpointDispatchException`, whose `$checkpoint` is the
 stored checkpoint, to publish again.
 
+## ⏰ Timestamps
+
+A timestamp authority outside the application can prove that each checkpoint existed at a date: the proof no longer
+depends on the clock or the key of the application. `Rfc3161TimestampAuthority` (core) asks an RFC 3161 authority
+over HTTP through any PSR-18 client; with a qualified authority (eIDAS), the date has a legal presumption of accuracy.
+
+```php
+use DH\Auditor\Integrity\Timestamp\Rfc3161TimestampAuthority;
+use Symfony\Component\HttpClient\Psr18Client;
+
+$client = new Psr18Client();
+$configuration = new Configuration([
+    'integrity' => true,
+    'integrity_signing_key' => $_ENV['AUDITOR_INTEGRITY_SIGNING_KEY'],
+    'integrity_timestamp_authorities' => [new Rfc3161TimestampAuthority('https://freetsa.org/tsr', $client, $client, $client)],
+    'integrity_timestamp_trusted_certificates' => [__DIR__.'/config/tsa/freetsa-cacert.pem'],
+]);
+```
+
+`audit:checkpoint` timestamps each checkpoint of a table once per authority, right after sealing it, the earlier
+checkpoints that have no timestamp of that authority included (a checkpoint written by `audit:clean`, or one the
+authority missed while it was down): an authority that fails is reported (exit code 1), the checkpoint stays, the next
+run tries again. The authorities are called outside any transaction.
+
+The tokens are stored in the `timestamps` column of the checkpoint (a JSON list of `{type, authority, token}`), outside
+its signed payload. `audit:verify` checks each token (CMS signature, certificate chain up to
+`integrity_timestamp_trusted_certificates`, time-stamping usage, message imprint) and prints the date of the latest;
+without trusted certificate, or for a kind of timestamp it does not know, it reports the `unverified_timestamps`
+notice. Once the certificate of an authority has expired, its tokens are reported as `untrusted_timestamp`: timestamp
+with a second authority to keep the checkpoints provable. See
+[Timestamps](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#-timestamps).
+
+## 📌 Anchored copy
+
+A copy of the checkpoints kept outside the database finds what the database alone cannot: the last checkpoints
+deleted, then the entries after the last one left rewritten. `NdjsonCheckpointLog` (core) appends each checkpoint to
+a file, one JSON object per line; put it on a write-once storage, or commit it to a Git repository:
+
+```php
+use DH\Auditor\Event\CheckpointCreatedEvent;
+use DH\Auditor\Integrity\Anchor\NdjsonCheckpointLog;
+
+$log = new NdjsonCheckpointLog('/mnt/worm/checkpoints.ndjson');
+$auditor->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static fn (CheckpointCreatedEvent $event) => $log->publish($event->checkpoint));
+```
+
+```bash
+php bin/console audit:verify --anchor=/mnt/worm/checkpoints.ndjson
+```
+
+Every checkpoint of the copy must be in the database, unchanged (`anchor_mismatch` otherwise); the checkpoints written
+after the last one of the copy are reported by the `unanchored_checkpoints` notice. Any other store (an S3 bucket with
+Object Lock, a transparency log) implements `CheckpointPublisherInterface`.
+
+## 📥 Adopting existing entries
+
+The entries written before a table was chained are left out of the chain (the `entries_before_activation` notice).
+`audit:integrity:adopt` chains them, in id order, then links the entries chained since the activation after them:
+
+```bash
+php bin/console audit:integrity:adopt --dry-run   # what would be chained
+php bin/console audit:integrity:adopt --seal      # chain, then seal right away
+```
+
+It freezes those entries as they are when it runs: a change made before proves nothing. Run it right after enabling
+`integrity`, before the first checkpoint: it is refused once a table has one, whose hashes would change. The old
+entries are chained by batches (`--batch-size`, 1,000 by default), one transaction each, while the application keeps
+writing; an interrupted run goes on where it stopped. The entries chained since the activation are then linked again
+with the head of the table locked, each checked first (a broken chain is refused, not laundered): the writes to the
+table wait meanwhile. It updates the `hash` and `previous_hash` columns: run it with a user allowed to.
+
 ## ✅ Verifying
 
 ```bash
@@ -204,7 +275,8 @@ redacted instead of modified. The chain is not rewritten: the following entries 
 | The last entries deleted and the head rewritten                 | A seal of a deleted entry (`checkpoint_mismatch`) |
 | A whole chain rewritten, head included                          | A seal (`checkpoint_mismatch`) |
 | A checkpoint modified, deleted or forged                        | The checkpoint chain and the signatures |
-| Everything rewritten, checkpoints included, with the signing key | Only a copy of the checkpoints kept outside of the database |
+| The last checkpoints deleted, the entries after the last one left rewritten | The [anchored copy](#-anchored-copy) (`anchor_mismatch`) |
+| Everything rewritten, checkpoints included, with the signing key | The anchored copy, and the [timestamps](#-timestamps) of the checkpoints |
 
 ## Next Steps
 

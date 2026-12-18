@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Event\CheckpointCreatedEvent;
+use DH\Auditor\Integrity\Anchor\NdjsonCheckpointLog;
 use DH\Auditor\Integrity\KeyPair;
 use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\AdoptAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CreateCheckpointCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\GenerateIntegrityKeyCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\VerifyAuditLogsCommand;
@@ -14,6 +16,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\FakeTimestampAuthority;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use PHPUnit\Framework\Attributes\Small;
@@ -22,7 +25,7 @@ use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 
 /**
- * audit:verify, audit:checkpoint and audit:integrity:keygen.
+ * audit:verify, audit:checkpoint, audit:integrity:adopt and audit:integrity:keygen.
  *
  * @internal
  */
@@ -112,6 +115,91 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertStringContainsString('already sealed', $tester->getDisplay());
     }
 
+    public function testCheckpointTimestampsTheCheckpoints(): void
+    {
+        $down = new FakeTimestampAuthority('down', fails: true);
+        $this->rebuild([new FakeTimestampAuthority('up'), $down]);
+        $this->writeAuthors();
+
+        $tester = new CommandTester($this->checkpointCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString('Timestamps added', $tester->getDisplay());
+        $this->assertStringContainsString('could not all be timestamped: The timestamp authority down cannot be reached.', self::flat($tester->getErrorOutput()));
+
+        // the authority is back: the next run timestamps the checkpoint it missed
+        $down->fails = false;
+        $tester->execute([]);
+        $tester->assertCommandIsSuccessful();
+        $this->assertStringContainsString('already sealed', $tester->getDisplay());
+        $this->assertCount(2, new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class))[0]->timestamps);
+    }
+
+    public function testVerifyComparesWithTheAnchoredCopy(): void
+    {
+        $path = sys_get_temp_dir().'/dh_auditor_anchor_'.bin2hex(random_bytes(4)).'.ndjson';
+        $log = new NdjsonCheckpointLog($path);
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (CheckpointCreatedEvent $event) use ($log): void {
+            $log->publish($event->checkpoint);
+        });
+
+        try {
+            $this->writeAuthors();
+            new CommandTester($this->checkpointCommand())->execute([]);
+            $tester = new CommandTester($this->verifyCommand());
+
+            $tester->execute(['--anchor' => $path]);
+            $tester->assertCommandIsSuccessful();
+            $this->assertStringContainsString('1 checkpoints, 1 found in the anchored copy', $tester->getDisplay());
+
+            $this->connection()->executeStatement('DELETE FROM '.$this->checkpointTable());
+            $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path]));
+            $this->assertStringContainsString('anchor_mismatch', $tester->getDisplay());
+
+            $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path.'.missing'], ['capture_stderr_separately' => true]));
+            $this->assertStringContainsString('cannot be read', $tester->getErrorOutput());
+        } finally {
+            @unlink($path);
+        }
+    }
+
+    public function testAdoptChainsTheOldEntries(): void
+    {
+        $this->connection()->executeStatement(\sprintf("INSERT INTO %s (schema_version, type, object_id, diffs, created_at) VALUES (2, 'update', 'old', '{}', '2026-01-01 00:00:00')", $this->auditTable(Author::class)));
+        $this->writeAuthors();
+        $tester = new CommandTester($this->adoptCommand());
+
+        $tester->execute(['--dry-run' => true]);
+        $tester->assertCommandIsSuccessful();
+        $this->assertStringContainsString('Old entries to chain', $tester->getDisplay());
+        $this->assertSame(1, new IntegrityManager($this->provider)->verify($this->auditTable(Author::class))->entriesBeforeActivation);
+
+        $tester->execute(['entities' => [Author::class], '--seal' => true, '--batch-size' => '1']);
+        $tester->assertCommandIsSuccessful();
+        $this->assertMatchesRegularExpression('/'.$this->auditTable(Author::class).'\s+1\s+2\s+#\d+/', $tester->getDisplay());
+        $report = new IntegrityManager($this->provider)->verify($this->auditTable(Author::class));
+        $this->assertTrue($report->isValid());
+        $this->assertSame(3, $report->entries);
+        $this->assertSame(1, $report->checkpoints);
+
+        // sealed: a second run is refused
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString('has checkpoints', self::flat($tester->getErrorOutput()));
+
+        $this->assertSame(Command::INVALID, $tester->execute(['--batch-size' => '0'], ['capture_stderr_separately' => true]));
+    }
+
+    public function testAdoptWithoutSealSaysToSeal(): void
+    {
+        $this->writeAuthors();
+        $tester = new CommandTester($this->adoptCommand());
+
+        $tester->execute([]);
+
+        $tester->assertCommandIsSuccessful();
+        $this->assertStringContainsString('seal the tables (audit:checkpoint)', $tester->getDisplay());
+    }
+
     public function testCheckpointFailsWithoutSigningKey(): void
     {
         $this->tearDown();
@@ -182,7 +270,7 @@ final class IntegrityCommandsTest extends TestCase
         $this->setupEntitySchemas();
         $this->setupAuditSchemas();
 
-        foreach ([$this->verifyCommand(), $this->checkpointCommand()] as $command) {
+        foreach ([$this->verifyCommand(), $this->checkpointCommand(), $this->adoptCommand()] as $command) {
             $tester = new CommandTester($command);
             $tester->execute([], ['capture_stderr_separately' => true]);
 
@@ -202,6 +290,14 @@ final class IntegrityCommandsTest extends TestCase
         $keyPair = KeyPair::fromSecretKey(mb_trim($lines[1]));
         $this->assertSame($keyPair->publicKey, mb_trim($lines[4]));
         $this->assertStringContainsString('Key id: '.KeyPair::keyId($keyPair->publicKey), $tester->getDisplay());
+    }
+
+    /**
+     * The output on one line, as the console wraps it.
+     */
+    private static function flat(string $output): string
+    {
+        return (string) preg_replace('/\s+/', ' ', $output);
     }
 
     private static function keyPair(): KeyPair
@@ -235,6 +331,36 @@ final class IntegrityCommandsTest extends TestCase
     private function verifyCommand(): VerifyAuditLogsCommand
     {
         return new VerifyAuditLogsCommand()->setAuditor($this->provider->getAuditor());
+    }
+
+    private function adoptCommand(): AdoptAuditLogsCommand
+    {
+        return new AdoptAuditLogsCommand()->setAuditor($this->provider->getAuditor());
+    }
+
+    /**
+     * Builds the provider again with timestamp authorities.
+     *
+     * @param list<FakeTimestampAuthority> $authorities
+     */
+    private function rebuild(array $authorities): void
+    {
+        $this->tearDown();
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration([
+            'integrity_signing_key' => self::keyPair()->secretKey,
+            'integrity_timestamp_authorities' => $authorities,
+        ]));
+        $this->configureEntities();
+        $this->setupEntitySchemas();
+        $this->setupAuditSchemas();
+    }
+
+    private function checkpointTable(): string
+    {
+        $configuration = $this->provider->getConfiguration();
+        $this->assertInstanceOf(Configuration::class, $configuration);
+
+        return $configuration->getCheckpointTableName();
     }
 
     private function checkpointCommand(): CreateCheckpointCommand

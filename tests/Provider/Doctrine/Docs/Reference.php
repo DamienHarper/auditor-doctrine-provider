@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Tests\Provider\Doctrine\Docs;
 
 use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\AdoptAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CleanAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CreateCheckpointCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\ExportAuditLogsCommand;
@@ -33,6 +34,7 @@ final class Reference
         ExportAuditLogsCommand::class,
         RebuildRootsCommand::class,
         VerifyAuditLogsCommand::class,
+        AdoptAuditLogsCommand::class,
         CreateCheckpointCommand::class,
         GenerateIntegrityKeyCommand::class,
     ];

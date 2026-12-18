@@ -7,12 +7,14 @@ namespace DH\Auditor\Provider\Doctrine\Persistence\Integrity;
 use DH\Auditor\Event\CheckpointCreatedEvent;
 use DH\Auditor\Exception\CheckpointDispatchException;
 use DH\Auditor\Exception\InvalidArgumentException;
+use DH\Auditor\Exception\TimestampException;
 use DH\Auditor\Integrity\ChainVerifier;
 use DH\Auditor\Integrity\Checkpoint;
 use DH\Auditor\Integrity\CheckpointKind;
 use DH\Auditor\Integrity\CheckpointSigner;
 use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Integrity\IntegrityReport;
+use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
@@ -95,11 +97,15 @@ final readonly class IntegrityManager
     }
 
     /**
-     * Verifies the chain of an audit table and its checkpoints: from its start, or from its last seal.
+     * Verifies the chain of an audit table and its checkpoints: from its start, or from its last seal; and against
+     * the copy of the checkpoints kept outside the database when one is given (of every table, see
+     * NdjsonCheckpointLog).
      *
      * The head is read first: entries written during the verification continue the chain after it.
+     *
+     * @param null|list<Checkpoint> $anchored
      */
-    public function verify(string $auditTable, bool $fromLastSeal = false): IntegrityReport
+    public function verify(string $auditTable, bool $fromLastSeal = false, ?array $anchored = null): IntegrityReport
     {
         $connection = $this->connection($auditTable);
         $head = $connection->fetchOne(\sprintf('SELECT hash FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
@@ -116,13 +122,47 @@ final readonly class IntegrityManager
             }
         }
 
-        return new ChainVerifier($this->configuration->getCheckpointSigner())->verify(
+        return new ChainVerifier($this->configuration->getCheckpointSigner(), $this->configuration->getTimestampVerifier())->verify(
             $auditTable,
             $this->entries($connection, $auditTable, $from instanceof Checkpoint ? (int) $from->entryId : 0),
             $checkpoints,
             \is_string($head) ? $head : null,
             $from,
+            $anchored,
         );
+    }
+
+    /**
+     * Timestamps the checkpoints of an audit table that a configured authority has not timestamped yet, and stores
+     * each timestamp as soon as it is obtained. The authorities are called outside any transaction: nothing waits on
+     * them. Returns the checkpoints timestamped and the failures (an authority that fails does not stop the others,
+     * the next run tries again).
+     *
+     * @return array{list<Checkpoint>, list<TimestampException>}
+     */
+    public function timestamp(string $auditTable): array
+    {
+        $connection = $this->connection($auditTable);
+        $timestamped = [];
+        $failures = [];
+        foreach ($this->configuration->getTimestampAuthorities() as $authority) {
+            foreach ($this->getCheckpoints($auditTable) as $checkpoint) {
+                if ($checkpoint->isTimestampedBy($authority->getName())) {
+                    continue;
+                }
+
+                try {
+                    $timestamped[] = $this->addTimestamp($connection, $checkpoint, $authority);
+                } catch (TimestampException $timestampException) {
+                    $failures[] = $timestampException;
+
+                    // the authority is likely down: the next run tries again
+                    continue 2;
+                }
+            }
+        }
+
+        return [$timestamped, $failures];
     }
 
     /**
@@ -270,6 +310,19 @@ final readonly class IntegrityManager
     }
 
     /**
+     * Chains the entries written before the audit table was chained (see AuditAdopter).
+     *
+     * @return array{int, int} the number of old entries chained and of entries linked again after them (to chain and
+     *                         to link again, with $dryRun)
+     *
+     * @throws \LogicException when the table cannot be adopted (it has checkpoints, its chain is broken…)
+     */
+    public function adopt(string $auditTable, int $batchSize = AuditAdopter::BATCH_SIZE, bool $dryRun = false): array
+    {
+        return new AuditAdopter($this->provider, $this->configuration)->adopt($this->connection($auditTable), $auditTable, $batchSize, $dryRun);
+    }
+
+    /**
      * Every checkpoint of an audit table, in the order they were written.
      *
      * @return list<Checkpoint>
@@ -334,6 +387,42 @@ final readonly class IntegrityManager
         }
 
         return $checkpoint;
+    }
+
+    /**
+     * Stores a timestamp of $authority with the checkpoint, whatever another process adds meanwhile (the column is
+     * replaced only if it is still the one read).
+     *
+     * @throws TimestampException
+     */
+    private function addTimestamp(Connection $connection, Checkpoint $checkpoint, TimestampAuthorityInterface $authority): Checkpoint
+    {
+        $timestamp = $authority->timestamp($checkpoint->hash());
+        $table = $this->configuration->getCheckpointTableName();
+
+        for ($attempt = 0; $attempt < 5; ++$attempt) {
+            $current = $checkpoint->timestampsColumn();
+            $updated = $checkpoint->withTimestamp($timestamp);
+            $changed = null === $current
+                ? $connection->executeStatement(\sprintf('UPDATE %s SET timestamps = ? WHERE id = ? AND timestamps IS NULL', $table), [$updated->timestampsColumn(), $checkpoint->id], [ParameterType::STRING, ParameterType::INTEGER])
+                : $connection->executeStatement(\sprintf('UPDATE %s SET timestamps = ? WHERE id = ? AND timestamps = ?', $table), [$updated->timestampsColumn(), $checkpoint->id, $current], [ParameterType::STRING, ParameterType::INTEGER, ParameterType::STRING]);
+            if (1 === (int) $changed) {
+                return $updated;
+            }
+
+            // another process added a timestamp: start again from what it wrote
+            $row = $connection->fetchAssociative(\sprintf('SELECT * FROM %s WHERE id = ?', $table), [$checkpoint->id], [ParameterType::INTEGER]);
+            if (false === $row) {
+                throw new TimestampException(\sprintf('Checkpoint #%s disappeared while it was timestamped.', $checkpoint->id ?? '?'));
+            }
+
+            $checkpoint = Checkpoint::fromRow(array_change_key_case($row));
+            if ($checkpoint->isTimestampedBy($authority->getName())) {
+                return $checkpoint;
+            }
+        }
+
+        throw new TimestampException(\sprintf('Checkpoint #%s could not be updated with its timestamp.', $checkpoint->id ?? '?'));
     }
 
     /**

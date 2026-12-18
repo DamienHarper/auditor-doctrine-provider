@@ -6,6 +6,7 @@ namespace DH\Auditor\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Auditor;
 use DH\Auditor\Exception\InvalidArgumentException;
+use DH\Auditor\Integrity\Anchor\NdjsonCheckpointLog;
 use DH\Auditor\Integrity\IntegrityReport;
 use DH\Auditor\Integrity\Violation;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
@@ -42,6 +43,7 @@ final class VerifyAuditLogsCommand extends Command
         $this
             ->addArgument('entities', InputArgument::OPTIONAL | InputArgument::IS_ARRAY, 'Entities (FQCN) whose audit table is verified, every chained audit table by default')
             ->addOption('from-last-seal', null, InputOption::VALUE_NONE, 'Verify the entries written after the last seal of each table only (faster; the seal itself is checked)')
+            ->addOption('anchor', null, InputOption::VALUE_REQUIRED, 'Copy of the checkpoints kept outside the database (an NDJSON file): every checkpoint it holds must be in the database, unchanged')
             ->addOption('format', null, InputOption::VALUE_REQUIRED, 'Output format: "text" or "json"', 'text')
         ;
     }
@@ -77,9 +79,21 @@ final class VerifyAuditLogsCommand extends Command
             return 'json' === $format ? $this->json($output, []) : Command::SUCCESS;
         }
 
+        $anchored = null;
+        $anchor = $input->getOption('anchor');
+        if (\is_string($anchor) && '' !== $anchor) {
+            try {
+                $anchored = new NdjsonCheckpointLog($anchor)->read();
+            } catch (InvalidArgumentException $invalidArgumentException) {
+                $io->getErrorStyle()->error($invalidArgumentException->getMessage());
+
+                return Command::FAILURE;
+            }
+        }
+
         $reports = [];
         foreach (array_keys($tables) as $auditTable) {
-            $reports[] = $manager->verify($auditTable, (bool) $input->getOption('from-last-seal'));
+            $reports[] = $manager->verify($auditTable, (bool) $input->getOption('from-last-seal'), $anchored);
         }
 
         if ('json' === $format) {
@@ -111,9 +125,11 @@ final class VerifyAuditLogsCommand extends Command
     {
         $io->section($report->auditTable);
         $io->writeln(\sprintf(
-            '%d chained entries, %d checkpoints%s%s.',
+            '%d chained entries, %d checkpoints%s%s%s%s.',
             $report->entries,
             $report->checkpoints,
+            $report->timestampedCheckpoints > 0 ? \sprintf(' (%d timestamped, the latest on %s UTC)', $report->timestampedCheckpoints, $report->lastTimestamp?->format('Y-m-d H:i:s')) : '',
+            $report->anchoredCheckpoints > 0 ? \sprintf(', %d found in the anchored copy', $report->anchoredCheckpoints) : '',
             $report->redactedEntries > 0 ? \sprintf(', %d redacted entries', $report->redactedEntries) : '',
             null === $report->lastEntryId ? '' : \sprintf(', last entry #%d', $report->lastEntryId),
         ));

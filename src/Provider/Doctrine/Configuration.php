@@ -6,6 +6,8 @@ namespace DH\Auditor\Provider\Doctrine;
 
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Integrity\CheckpointSigner;
+use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
+use DH\Auditor\Integrity\Timestamp\TimestampVerifier;
 use DH\Auditor\Provider\ConfigurationInterface;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Query;
@@ -77,6 +79,21 @@ final class Configuration implements ConfigurationInterface
     private readonly array $integrityVerifyKeys;
 
     private ?CheckpointSigner $checkpointSigner = null;
+
+    /**
+     * @var list<TimestampAuthorityInterface>
+     */
+    private readonly array $timestampAuthorities;
+
+    /**
+     * @var list<string>
+     */
+    private readonly array $timestampTrustedCertificates;
+
+    /**
+     * @var list<string>
+     */
+    private readonly array $timestampUntrustedCertificates;
 
     /**
      * Whether each audit table is chained, by lowercased table name (see getChainedAuditTables()).
@@ -163,6 +180,9 @@ final class Configuration implements ConfigurationInterface
         $this->integrity = $config['integrity'];
         $this->integritySigningKey = $config['integrity_signing_key'];
         $this->integrityVerifyKeys = array_values($config['integrity_verify_keys']);
+        $this->timestampAuthorities = array_values($config['integrity_timestamp_authorities']);
+        $this->timestampTrustedCertificates = array_values($config['integrity_timestamp_trusted_certificates']);
+        $this->timestampUntrustedCertificates = array_values($config['integrity_timestamp_untrusted_certificates']);
 
         if (null !== $this->integritySigningKey || [] !== $this->integrityVerifyKeys) {
             // a malformed key fails when the provider is configured, not at the first checkpoint
@@ -417,6 +437,24 @@ final class Configuration implements ConfigurationInterface
     public function getCheckpointSigner(): ?CheckpointSigner
     {
         return $this->checkpointSigner;
+    }
+
+    /**
+     * The authorities that timestamp the checkpoints (see docs/providers/doctrine/integrity.md).
+     *
+     * @return list<TimestampAuthorityInterface>
+     */
+    public function getTimestampAuthorities(): array
+    {
+        return $this->timestampAuthorities;
+    }
+
+    /**
+     * Verifies the timestamps of the checkpoints against the trusted certificates; null without ext-openssl.
+     */
+    public function getTimestampVerifier(): ?TimestampVerifier
+    {
+        return \extension_loaded('openssl') ? new TimestampVerifier($this->timestampTrustedCertificates, $this->timestampUntrustedCertificates) : null;
     }
 
     /**
@@ -887,6 +925,9 @@ final class Configuration implements ConfigurationInterface
                 'integrity' => false,
                 'integrity_signing_key' => null,
                 'integrity_verify_keys' => [],
+                'integrity_timestamp_authorities' => [],
+                'integrity_timestamp_trusted_certificates' => [],
+                'integrity_timestamp_untrusted_certificates' => [],
                 'batch_size' => self::BATCH_SIZE_AUTO,
                 'skip_disabled_entities' => false,
                 'compression' => false,
@@ -909,6 +950,9 @@ final class Configuration implements ConfigurationInterface
             ->setAllowedTypes('integrity', 'bool')
             ->setAllowedTypes('integrity_signing_key', ['null', 'string'])
             ->setAllowedTypes('integrity_verify_keys', 'string[]')
+            ->setAllowedTypes('integrity_timestamp_authorities', TimestampAuthorityInterface::class.'[]')
+            ->setAllowedTypes('integrity_timestamp_trusted_certificates', 'string[]')
+            ->setAllowedTypes('integrity_timestamp_untrusted_certificates', 'string[]')
             ->setAllowedValues('mask_secret', static fn (?string $value): bool => null === $value || mb_strlen($value, '8bit') >= self::MASK_SECRET_MIN_LENGTH)
             ->setAllowedTypes('batch_size', ['int', 'string'])
             ->setAllowedValues('batch_size', static fn (int|string $value): bool => \is_int($value) ? $value >= 0 : self::BATCH_SIZE_AUTO === $value)
@@ -933,6 +977,9 @@ final class Configuration implements ConfigurationInterface
             ->setInfo('integrity', 'Chains the audit entries of every entity, unless its own `integrity` option says otherwise, so that a modified, deleted or inserted entry is detected (see [Integrity](integrity.md))')
             ->setInfo('integrity_signing_key', 'Base64 encoded Ed25519 secret key signing the integrity checkpoints (see [Integrity](integrity.md#-signed-checkpoints))')
             ->setInfo('integrity_verify_keys', 'Base64 encoded Ed25519 public keys accepted when verifying the checkpoints, besides the one of the signing key (see [Integrity](integrity.md#-signed-checkpoints))')
+            ->setInfo('integrity_timestamp_authorities', 'Authorities (`TimestampAuthorityInterface`, such as `Rfc3161TimestampAuthority`) that timestamp each checkpoint with `audit:checkpoint` (see [Integrity](integrity.md#-timestamps))')
+            ->setInfo('integrity_timestamp_trusted_certificates', 'PEM files of the root certificates of the timestamp authorities, to verify the timestamps (see [Integrity](integrity.md#-timestamps))')
+            ->setInfo('integrity_timestamp_untrusted_certificates', 'PEM files of intermediate certificates the timestamps do not include (see [Integrity](integrity.md#-timestamps))')
             ->setInfo('batch_size', "Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert))")
             ->setInfo('skip_disabled_entities', 'No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities))')
             ->setInfo('compression', 'Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression))')

@@ -280,6 +280,16 @@ abstract class SchemaHelper
                     'platformOptions' => $defaultTableOptions,
                 ],
             ],
+            // proofs of existence given by authorities outside the application (JSON list), added after the
+            // checkpoint is stored: not covered by its signature
+            'timestamps' => [
+                'type' => Types::TEXT,
+                'options' => [
+                    'notnull' => false,
+                    'default' => null,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
             'created_at' => [
                 'type' => Types::DATETIME_IMMUTABLE,
                 'options' => [

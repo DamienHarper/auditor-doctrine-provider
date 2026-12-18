@@ -57,6 +57,9 @@ $configuration = new Configuration([
 | `integrity` | `bool` | `false` | Chains the audit entries of every entity, unless its own `integrity` option says otherwise, so that a modified, deleted or inserted entry is detected (see [Integrity](integrity.md)) |
 | `integrity_signing_key` | `null\|string` | `null` | Base64 encoded Ed25519 secret key signing the integrity checkpoints (see [Integrity](integrity.md#-signed-checkpoints)) |
 | `integrity_verify_keys` | `string[]` | `[]` | Base64 encoded Ed25519 public keys accepted when verifying the checkpoints, besides the one of the signing key (see [Integrity](integrity.md#-signed-checkpoints)) |
+| `integrity_timestamp_authorities` | `DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface[]` | `[]` | Authorities (`TimestampAuthorityInterface`, such as `Rfc3161TimestampAuthority`) that timestamp each checkpoint with `audit:checkpoint` (see [Integrity](integrity.md#-timestamps)) |
+| `integrity_timestamp_trusted_certificates` | `string[]` | `[]` | PEM files of the root certificates of the timestamp authorities, to verify the timestamps (see [Integrity](integrity.md#-timestamps)) |
+| `integrity_timestamp_untrusted_certificates` | `string[]` | `[]` | PEM files of intermediate certificates the timestamps do not include (see [Integrity](integrity.md#-timestamps)) |
 | `batch_size` | `int\|string` | `'auto'` | Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert)) |
 | `skip_disabled_entities` | `bool` | `false` | No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities)) |
 | `compression` | `bool` | `false` | Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression)) |

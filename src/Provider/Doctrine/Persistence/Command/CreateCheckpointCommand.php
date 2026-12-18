@@ -23,7 +23,7 @@ use Symfony\Component\Console\Style\SymfonyStyle;
  */
 #[AsCommand(
     name: 'audit:checkpoint',
-    description: 'Seals the chained audit tables with a signed checkpoint of their last entry',
+    description: 'Seals the chained audit tables with a signed checkpoint of their last entry, then timestamps the checkpoints',
 )]
 final class CreateCheckpointCommand extends Command
 {
@@ -87,13 +87,20 @@ final class CreateCheckpointCommand extends Command
                 continue;
             }
 
-            $rows[] = $checkpoint instanceof Checkpoint
+            // the checkpoints of the table not timestamped yet, this one and those an earlier run could not timestamp
+            [$timestamped, $timestampFailures] = $manager->timestamp($auditTable);
+            foreach ($timestampFailures as $timestampFailure) {
+                $failures[] = \sprintf('The checkpoints of "%s" could not all be timestamped: %s', $auditTable, $timestampFailure->getMessage());
+            }
+
+            $row = $checkpoint instanceof Checkpoint
                 ? [$auditTable, $checkpoint->id ?? '-', $checkpoint->entryId ?? '-', $checkpoint->keyId ?? '-']
                 : [$auditTable, 'already sealed', '-', '-'];
+            $rows[] = [...$row, \count($timestamped)];
         }
 
         if ([] !== $rows) {
-            $io->table(['Audit table', 'Checkpoint', 'Sealed entry', 'Key'], $rows);
+            $io->table(['Audit table', 'Checkpoint', 'Sealed entry', 'Key', 'Timestamps added'], $rows);
         }
 
         if ([] !== $failures) {
