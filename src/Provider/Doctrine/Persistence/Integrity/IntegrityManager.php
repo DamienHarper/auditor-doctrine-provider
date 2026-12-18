@@ -220,8 +220,9 @@ final readonly class IntegrityManager
     public function recordRedaction(string $auditTable, int $entryId): Checkpoint
     {
         $checkpoint = $this->write($auditTable, function (Connection $connection, string $head, ?Checkpoint $last) use ($auditTable, $entryId): Checkpoint {
+            // every column: the legacy ones of a table upgraded in place are hashed when they hold a value
             $entry = $connection->createQueryBuilder()
-                ->select('id', 'hash', 'previous_hash', ...EntryHasher::COLUMNS)
+                ->select('*')
                 ->from($auditTable)
                 ->where('id = :id')
                 ->setParameter('id', $entryId, ParameterType::INTEGER)
@@ -433,8 +434,9 @@ final readonly class IntegrityManager
     private function entries(Connection $connection, string $auditTable, int $afterId): \Generator
     {
         do {
+            // every column: the legacy ones of a table upgraded in place are hashed when they hold a value
             $rows = $connection->createQueryBuilder()
-                ->select('id', 'hash', 'previous_hash', ...EntryHasher::COLUMNS)
+                ->select('*')
                 ->from($auditTable)
                 ->where('id > :after')
                 ->setParameter('after', $afterId, ParameterType::INTEGER)
