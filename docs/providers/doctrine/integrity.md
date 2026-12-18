@@ -134,7 +134,9 @@ Seal the tables on a schedule, every few minutes:
 Entries can only be removed or rewritten without a trace after the last seal, by someone who can also rewrite the head
 of the table. A `CheckpointCreatedEvent` is dispatched (on the auditor's event dispatcher) after each checkpoint is
 committed: publish the checkpoint outside of the database (object storage with a retention lock, a timestamping
-authority…) and a rewrite of the checkpoints themselves is found too.
+authority…) and a rewrite of the checkpoints themselves is found too. A listener that fails does not undo the
+checkpoint: `IntegrityManager` throws a `DH\Auditor\Exception\CheckpointDispatchException`, whose `$checkpoint` is the
+stored checkpoint, to publish again.
 
 ## ✅ Verifying
 

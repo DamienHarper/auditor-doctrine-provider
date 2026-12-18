@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Integrity;
 
 use DH\Auditor\Event\CheckpointCreatedEvent;
+use DH\Auditor\Exception\CheckpointDispatchException;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Integrity\ChainVerifier;
 use DH\Auditor\Integrity\Checkpoint;
@@ -141,7 +142,8 @@ final readonly class IntegrityManager
      * Seals the last entry of an audit table: a signed checkpoint of its id and hash. Returns null when the last
      * checkpoint of the table already seals it.
      *
-     * @throws \LogicException without signing key: anyone could write an unsigned seal
+     * @throws \LogicException             without signing key: anyone could write an unsigned seal
+     * @throws CheckpointDispatchException when a listener of CheckpointCreatedEvent fails: the checkpoint is stored
      */
     public function seal(string $auditTable): ?Checkpoint
     {
@@ -172,7 +174,8 @@ final readonly class IntegrityManager
      * Records that an entry was redacted (e.g. personal data erased): a checkpoint of its hash as written and of the
      * hash of its content now, so that the verification tells this change from a tampering. The chain is not rewritten.
      *
-     * @throws InvalidArgumentException when the entry does not exist or is not chained
+     * @throws InvalidArgumentException    when the entry does not exist or is not chained
+     * @throws CheckpointDispatchException when a listener of CheckpointCreatedEvent fails: the checkpoint is stored
      */
     public function recordRedaction(string $auditTable, int $entryId): Checkpoint
     {
@@ -210,6 +213,8 @@ final readonly class IntegrityManager
      * @param array<string, int|string> $parameters
      *
      * @return array{int, list<string>}
+     *
+     * @throws CheckpointDispatchException when a listener of CheckpointCreatedEvent fails: the checkpoint is stored
      */
     public function prunePrefix(string $auditTable, string $condition, array $parameters, bool $dryRun = false): array
     {
@@ -289,6 +294,9 @@ final readonly class IntegrityManager
      * CheckpointCreatedEvent once committed.
      *
      * @param callable(Connection, string, ?Checkpoint): ?Checkpoint $build receives the head and the last checkpoint
+     *
+     * @throws InvalidArgumentException    when $build refuses
+     * @throws CheckpointDispatchException when a listener fails: the checkpoint is stored
      */
     private function write(string $auditTable, callable $build): ?Checkpoint
     {
@@ -318,7 +326,11 @@ final readonly class IntegrityManager
         });
 
         if ($checkpoint instanceof Checkpoint) {
-            $this->provider->getAuditor()->getEventDispatcher()->dispatch(new CheckpointCreatedEvent($checkpoint));
+            try {
+                $this->provider->getAuditor()->getEventDispatcher()->dispatch(new CheckpointCreatedEvent($checkpoint));
+            } catch (\Throwable $throwable) {
+                throw new CheckpointDispatchException($checkpoint, $throwable);
+            }
         }
 
         return $checkpoint;

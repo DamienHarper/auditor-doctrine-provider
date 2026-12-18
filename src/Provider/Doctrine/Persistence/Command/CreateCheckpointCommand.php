@@ -5,11 +5,12 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Auditor;
+use DH\Auditor\Exception\CheckpointDispatchException;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Integrity\Checkpoint;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
-use DH\Auditor\Tests\Provider\Doctrine\Persistence\Command\CreateCheckpointCommandTest;
+use DH\Auditor\Tests\Provider\Doctrine\Persistence\Command\IntegrityCommandsTest;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
@@ -18,7 +19,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
- * @see CreateCheckpointCommandTest
+ * @see IntegrityCommandsTest
  */
 #[AsCommand(
     name: 'audit:checkpoint',
@@ -76,6 +77,10 @@ final class CreateCheckpointCommand extends Command
         foreach (array_keys($tables) as $auditTable) {
             try {
                 $checkpoint = $manager->seal($auditTable);
+            } catch (CheckpointDispatchException $checkpointDispatchException) {
+                // sealed: only its publication failed
+                $checkpoint = $checkpointDispatchException->checkpoint;
+                $failures[] = $checkpointDispatchException->getMessage();
             } catch (\Throwable $throwable) {
                 $failures[] = \sprintf('The audit table "%s" could not be sealed: %s', $auditTable, $throwable->getMessage());
 

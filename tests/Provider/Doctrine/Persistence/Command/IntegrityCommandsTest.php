@@ -145,8 +145,30 @@ final class IntegrityCommandsTest extends TestCase
 
         $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
         $errors = preg_replace('/\s+/', ' ', $tester->getErrorOutput());
-        $this->assertStringContainsString(\sprintf('The audit table "%s" could not be sealed: Unreachable storage.', $authorTable), (string) $errors);
+        $this->assertStringContainsString(\sprintf('The seal checkpoint #1 of the audit table "%s" is stored, but a listener of CheckpointCreatedEvent failed: Unreachable storage.', $authorTable), (string) $errors);
         $this->assertStringContainsString($this->auditTable(Post::class), $tester->getDisplay());
+        $this->assertMatchesRegularExpression(\sprintf('/%s\s+1\s/', $authorTable), $tester->getDisplay(), 'The table whose checkpoint is stored is listed with it.');
+        $this->assertCount(1, new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Post::class)));
+    }
+
+    public function testATableThatFailsToBeSealedIsReported(): void
+    {
+        $this->provider->getConfiguration()->setEntities([
+            Author::class => ['enabled' => true, 'integrity' => true],
+            Post::class => ['enabled' => true, 'integrity' => true],
+        ]);
+        $this->setupAuditSchemas();
+        $this->writeAuthors();
+        $authorTable = $this->auditTable(Author::class);
+        // a hash that no checkpoint can hold
+        $this->connection()->executeStatement(\sprintf("UPDATE %s SET hash = 'not a hash'", $authorTable));
+
+        $tester = new CommandTester($this->checkpointCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $errors = preg_replace('/\s+/', ' ', $tester->getErrorOutput());
+        $this->assertStringContainsString(\sprintf('The audit table "%s" could not be sealed:', $authorTable), (string) $errors);
+        $this->assertCount(0, new IntegrityManager($this->provider)->getCheckpoints($authorTable));
         $this->assertCount(1, new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Post::class)));
     }
 

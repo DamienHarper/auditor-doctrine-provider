@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Integrity\KeyPair;
-use DH\Auditor\Tests\Provider\Doctrine\Persistence\Command\GenerateIntegrityKeyCommandTest;
+use DH\Auditor\Tests\Provider\Doctrine\Persistence\Command\IntegrityCommandsTest;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -13,7 +13,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
- * @see GenerateIntegrityKeyCommandTest
+ * @see IntegrityCommandsTest
  */
 #[AsCommand(
     name: 'audit:integrity:keygen',

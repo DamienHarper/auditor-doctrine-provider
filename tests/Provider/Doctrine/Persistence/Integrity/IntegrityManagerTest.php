@@ -6,6 +6,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity;
 
 use DH\Auditor\Event\CheckpointCreatedEvent;
 use DH\Auditor\Event\LifecycleEvent;
+use DH\Auditor\Exception\CheckpointDispatchException;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Integrity\Checkpoint;
 use DH\Auditor\Integrity\CheckpointKind;
@@ -352,6 +353,27 @@ final class IntegrityManagerTest extends TestCase
         $report = $this->verify(Author::class);
         $this->assertTrue($report->isValid());
         $this->assertSame(1, $report->checkpoints);
+    }
+
+    public function testAListenerThatFailsLeavesTheCheckpointStored(): void
+    {
+        $this->dispatchEntry(Author::class, '1', 'P1D');
+        $failure = new \RuntimeException('Unreachable storage.');
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function () use ($failure): never {
+            throw $failure;
+        });
+        $manager = new IntegrityManager($this->provider);
+
+        try {
+            $manager->seal($this->auditTable(Author::class));
+            $this->fail('The failure of the listener is reported.');
+        } catch (CheckpointDispatchException $checkpointDispatchException) {
+            $this->assertSame($failure, $checkpointDispatchException->getPrevious());
+            $stored = $manager->getCheckpoints($this->auditTable(Author::class));
+            $this->assertCount(1, $stored);
+            $this->assertSame($stored[0]->id, $checkpointDispatchException->checkpoint->id);
+            $this->assertSame($stored[0]->payload(), $checkpointDispatchException->checkpoint->payload());
+        }
     }
 
     public function testSealsAreChained(): void

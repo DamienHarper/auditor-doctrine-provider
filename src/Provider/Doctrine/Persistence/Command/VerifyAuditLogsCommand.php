@@ -10,7 +10,7 @@ use DH\Auditor\Integrity\IntegrityReport;
 use DH\Auditor\Integrity\Violation;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
-use DH\Auditor\Tests\Provider\Doctrine\Persistence\Command\VerifyAuditLogsCommandTest;
+use DH\Auditor\Tests\Provider\Doctrine\Persistence\Command\IntegrityCommandsTest;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
@@ -20,7 +20,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
- * @see VerifyAuditLogsCommandTest
+ * @see IntegrityCommandsTest
  */
 #[AsCommand(
     name: 'audit:verify',
