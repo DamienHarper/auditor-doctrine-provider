@@ -117,6 +117,10 @@ final class ChainHeadsTest extends TestCase
         $sorted = $tables;
         usort($sorted, strcmp(...));
         $this->assertSame($sorted, $connection->fetchFirstColumn(\sprintf('SELECT audit_table FROM %s ORDER BY audit_table', $this->chainTable())));
+        if ($connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            // the heads were created (upserted) in that order too
+            $this->assertSame($sorted, $connection->fetchFirstColumn(\sprintf('SELECT audit_table FROM %s ORDER BY rowid', $this->chainTable())));
+        }
     }
 
     public function testAnUnsupportedPlatformIsRefused(): void
