@@ -198,6 +198,6 @@ redacted instead of modified. The chain is not rewritten: the following entries 
 
 ## Next Steps
 
-- [Console commands](../../commands.md#-audit-verify)
+- [Console commands](../../commands.md#-auditverify)
 - [Configuration](configuration.md)
 - [Performance](performance.md)
