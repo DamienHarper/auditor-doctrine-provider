@@ -479,6 +479,27 @@ final class StatementCountTest extends TestCase
      * A provider with this batch size and its schema, then the statements counted from now on (record() starts again).
      */
     /**
+     * A transaction that writes to a table whose head is known and to one whose head is not upserts both, so that
+     * the heads are all locked in one order (an upsert locks an existing head at once on MySQL and MariaDB).
+     */
+    public function testKnownHeadsAreUpsertedWithANewOne(): void
+    {
+        $this->useBatchSize(0, true);
+        // the head of author_audit created, then found (known from then on)
+        $this->flushAuthors(1);
+        $this->flushAuthors(1);
+        $this->record();
+
+        $em = $this->entityManager();
+        $em->persist(new Author()->setFullname('Author')->setEmail('author@example.com'));
+        $em->persist(new Post()->setTitle('Post')->setBody('Body')->setCreatedAt(new \DateTimeImmutable('2020-01-17 22:17:34')));
+        $em->flush();
+
+        $this->assertInstanceOf(StatementLog::class, $this->log);
+        $this->assertSame(['prepared' => 2, 'executed' => 2], $this->log->counts()['INSERT audit_chain'] ?? null);
+    }
+
+    /**
      * A snapshot of a chained table locks the head before it reads the audit table: on SQLite, a transaction that reads
      * before it writes fails when another one writes meanwhile.
      */

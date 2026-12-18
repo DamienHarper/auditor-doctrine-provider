@@ -85,8 +85,10 @@ final class ChainHeads
             // A table chained for the first time (or created by a migration, which writes no rows) gets its head at
             // the start of the chain; an existing head is left as it is. A concurrent transaction creating the same
             // head waits for this one, then creates nothing. Only the heads found existing become known: one created
-            // here is rolled back with the transaction if it fails, and the next one creates it again.
-            $this->known->add($connection, $this->createHeads($connection, $unknown));
+            // here is rolled back with the transaction if it fails, and the next one creates it again. The known heads
+            // are upserted too: an upsert locks an existing head at once (MySQL, MariaDB), so the heads are all locked
+            // by the upserts, in byte order, never some by the upserts and the others by the locking read after them.
+            $this->known->add($connection, $this->createHeads($connection, $missing));
         }
 
         $missing = $this->read($connection, $missing);
