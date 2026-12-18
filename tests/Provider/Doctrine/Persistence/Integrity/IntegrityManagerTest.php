@@ -574,6 +574,37 @@ final class IntegrityManagerTest extends TestCase
         $this->assertSame([], new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class)));
     }
 
+    /**
+     * @param list<string> $ages
+     */
+    #[DataProvider('provideADryRunShowsTheStatementsOfTheRunCases')]
+    public function testADryRunShowsTheStatementsOfTheRun(array $ages): void
+    {
+        foreach ($ages as $i => $age) {
+            $this->dispatchEntry(Author::class, 'entry'.$i, $age);
+        }
+
+        $pruner = new RetentionPruner($this->provider);
+        $cutoff = $pruner->now()->sub(new \DateInterval('P30D'));
+
+        $dryRun = $pruner->pruneEntity(Author::class, null, $cutoff, true);
+        $this->assertNotSame([], $dryRun);
+        $this->assertSame($pruner->pruneEntity(Author::class, null, $cutoff), $dryRun);
+
+        // nothing left to delete
+        $this->assertSame([], $pruner->pruneEntity(Author::class, null, $cutoff, true));
+    }
+
+    /**
+     * @return iterable<string, array{list<string>}>
+     */
+    public static function provideADryRunShowsTheStatementsOfTheRunCases(): iterable
+    {
+        yield 'the start of the chain' => [['P40D', 'P35D', 'P1D']];
+
+        yield 'the whole table' => [['P40D', 'P35D']];
+    }
+
     public function testSnapshotsAreChained(): void
     {
         $this->provider->getAuditor()->getConfiguration()->disable();

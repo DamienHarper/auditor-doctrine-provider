@@ -196,7 +196,7 @@ in cron jobs). `audit:export` takes an optional `entity` argument and `--format`
 ## Integrity (hash chain)
 
 - `integrity` chains the entries at the commit of the audited transaction: the heads are locked (`SELECT … FOR UPDATE`,
-  sorted) before the first entry, +2 statements per transaction. Run `audit:schema:update` after enabling it.
+  sorted) before the first entry, +2 statements per transaction (+3 on SQLite). Run `audit:schema:update` after enabling it.
 - Isolation: PostgreSQL READ COMMITTED (default); MariaDB 11.6+ READ COMMITTED or `innodb_snapshot_isolation=OFF`;
   MySQL any level. MySQL, MariaDB, PostgreSQL and SQLite only. An audit table stored on another connection than its
   entity manager (`storage_mapper`) is refused. A chained table stays chained: `audit:schema:update` refuses to turn its

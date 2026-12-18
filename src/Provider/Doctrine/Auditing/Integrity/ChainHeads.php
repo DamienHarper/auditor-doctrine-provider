@@ -30,8 +30,9 @@ use Doctrine\DBAL\Platforms\SQLitePlatform;
  * transactions create it, and they would deadlock (InnoDB). A head not known to exist yet (KnownHeads, per provider)
  * is first created if missing, by a statement that leaves an existing one as it is.
  *
- * SQLite has no row lock: a transaction that has written to the database holds its write lock until the COMMIT,
- * which serializes the writers the same way.
+ * SQLite has no row lock: the heads are "locked" by a statement that writes them unchanged, which takes the write lock
+ * of the database before they are read (a transaction that reads first, then writes, fails when another one writes
+ * meanwhile, busy timeout or not); held until the COMMIT, it serializes the writers the same way.
  *
  * @internal
  *
@@ -211,7 +212,10 @@ final class ChainHeads
     private function read(Connection $connection, array $auditTables): array
     {
         $sql = \sprintf('SELECT audit_table, hash FROM %s WHERE audit_table IN (?) ORDER BY audit_table', $this->chainTable);
-        if (!$connection->getDatabasePlatform() instanceof SQLitePlatform) {
+        if ($connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            // the write lock of the database, taken (or waited for) before the heads are read
+            $connection->executeStatement(\sprintf('UPDATE %s SET hash = hash WHERE audit_table IN (?)', $this->chainTable), [array_values($auditTables)], [ArrayParameterType::STRING]);
+        } else {
             $sql .= ' FOR UPDATE';
         }
 

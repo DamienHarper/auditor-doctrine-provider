@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /*
- * Writes audited entities to the database of DATABASE_URL, with the integrity option on, for ConcurrentWritesTest:
+ * Writes audited entities to the database of DATABASE_URL (a server, or an SQLite file), with the integrity option on, for ConcurrentWritesTest:
  * several of these processes run at once on the same chained audit tables.
  *
  * Usage: php concurrent-writer.php <iterations> <batch size> <seed>
@@ -21,6 +21,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\User\User;
 use Doctrine\DBAL\Configuration as DBALConfiguration;
 use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Tools\DsnParser;
 use Doctrine\DBAL\TransactionIsolationLevel;
 use Doctrine\ORM\EntityManager;
@@ -44,7 +45,7 @@ $params = new DsnParser(['mysql' => 'pdo_mysql', 'pgsql' => 'pdo_pgsql', 'sqlite
 $dbalConfiguration = new DBALConfiguration();
 $dbalConfiguration->setMiddlewares([new AuditorMiddleware()]);
 $connection = DriverManager::getConnection($params, $dbalConfiguration);
-if (str_contains((string) $connection->fetchOne('SELECT VERSION()'), 'MariaDB')) {
+if (!$connection->getDatabasePlatform() instanceof SQLitePlatform && str_contains((string) $connection->fetchOne('SELECT VERSION()'), 'MariaDB')) {
     // MariaDB 11.6+ (innodb_snapshot_isolation) refuses, in REPEATABLE READ, a locking read of a row changed since the
     // snapshot of the transaction: chained tables need READ COMMITTED there, as on PostgreSQL
     $connection->setTransactionIsolation(TransactionIsolationLevel::READ_COMMITTED);
@@ -78,7 +79,10 @@ for ($i = 0; $i < (int) $iterations; ++$i) {
     } else {
         $em->wrapInTransaction(static function () use ($em, $entities): void {
             // a read first, as most transactions do: on MariaDB, it opens the snapshot the locking reads are checked against
-            $em->getConnection()->fetchOne('SELECT COUNT(*) FROM author');
+            // (not on SQLite, where a transaction that reads before it writes fails when another one writes meanwhile)
+            if (!$em->getConnection()->getDatabasePlatform() instanceof SQLitePlatform) {
+                $em->getConnection()->fetchOne('SELECT COUNT(*) FROM author');
+            }
             foreach ($entities as $entity) {
                 $em->persist($entity);
                 $em->flush();

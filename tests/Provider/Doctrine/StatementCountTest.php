@@ -11,6 +11,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\StatementLog;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
@@ -478,6 +479,13 @@ final class StatementCountTest extends TestCase
     private function assertStatements(array $expected): void
     {
         $this->assertInstanceOf(StatementLog::class, $this->log);
+        if (isset($expected['SELECT audit_chain']) && $this->entityManager()->getConnection()->getDatabasePlatform() instanceof SQLitePlatform) {
+            // SQLite has no FOR UPDATE: each locking read of the heads writes them unchanged first
+            $locks = $expected['SELECT audit_chain'];
+            $update = $expected['UPDATE audit_chain'] ?? self::statements(0, 0);
+            $expected['UPDATE audit_chain'] = self::statements($update['prepared'] + $locks['prepared'], $update['executed'] + $locks['executed']);
+        }
+
         ksort($expected);
         $this->assertSame($expected, $this->log->counts(
             static fn (string $verb, string $table): bool => 'SELECT' === $verb || str_ends_with($table, '_audit') || \in_array($table, ['audit_root', 'audit_chain'], true)

@@ -204,24 +204,33 @@ final readonly class IntegrityManager
     public function prunePrefix(string $auditTable, string $condition, array $parameters, bool $dryRun = false): array
     {
         $connection = $this->connection($auditTable);
-        $firstKeptSql = \sprintf('SELECT MIN(id) FROM %s WHERE CASE WHEN %s THEN 0 ELSE 1 END = 1', $auditTable, $condition);
+
+        // every entry of the prefix matches the condition: the whole table when none is kept
+        /** @return array{?int, string, array<string, int>} the first entry kept, the WHERE clause of the prefix and its parameters */
+        $prefix = static function (Connection $connection) use ($auditTable, $condition, $parameters): array {
+            $firstKept = $connection->fetchOne(\sprintf('SELECT MIN(id) FROM %s WHERE CASE WHEN %s THEN 0 ELSE 1 END = 1', $auditTable, $condition), $parameters);
+            $firstKept = is_numeric($firstKept) ? (int) $firstKept : null;
+
+            return null === $firstKept ? [null, '', []] : [$firstKept, ' WHERE id < :first_kept', ['first_kept' => $firstKept]];
+        };
+
+        /** @param array<string, int> $boundParameters */
+        $readLastDeleted = static fn (Connection $connection, string $bound, array $boundParameters): array|false => $connection->fetchAssociative(
+            $connection->getDatabasePlatform()->modifyLimitQuery(\sprintf('SELECT id, hash FROM %s%s ORDER BY id DESC', $auditTable, $bound), 1),
+            $boundParameters,
+        );
 
         if ($dryRun) {
-            return [0, [$this->inline($connection, \sprintf('DELETE FROM %s WHERE id < (%s)', $auditTable, $firstKeptSql), $parameters)]];
+            // the statement the real run would execute now
+            [, $bound, $boundParameters] = $prefix($connection);
+
+            return [0, false === $readLastDeleted($connection, $bound, $boundParameters) ? [] : [$this->inline($connection, \sprintf('DELETE FROM %s%s', $auditTable, $bound), $boundParameters)]];
         }
 
         $result = [0, []];
-        $this->write($auditTable, function (Connection $connection, string $head, ?Checkpoint $last) use ($auditTable, $condition, $parameters, $firstKeptSql, &$result): ?Checkpoint {
-            $firstKept = $connection->fetchOne($firstKeptSql, $parameters);
-            $firstKept = is_numeric($firstKept) ? (int) $firstKept : null;
-            $bound = null === $firstKept ? '' : ' WHERE id < :first_kept';
-            $boundParameters = null === $firstKept ? [] : ['first_kept' => $firstKept];
-
-            // every entry of the prefix matches the condition: the whole table when none is kept
-            $lastDeleted = $connection->fetchAssociative(
-                $connection->getDatabasePlatform()->modifyLimitQuery(\sprintf('SELECT id, hash FROM %s%s ORDER BY id DESC', $auditTable, $bound), 1),
-                $boundParameters,
-            );
+        $this->write($auditTable, function (Connection $connection, string $head, ?Checkpoint $last) use ($auditTable, $condition, $parameters, $prefix, $readLastDeleted, &$result): ?Checkpoint {
+            [$firstKept, $bound, $boundParameters] = $prefix($connection);
+            $lastDeleted = $readLastDeleted($connection, $bound, $boundParameters);
             if (false === $lastDeleted) {
                 return null;
             }

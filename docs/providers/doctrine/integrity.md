@@ -75,7 +75,10 @@ The entries are chained when they are written, at the commit of the audited tran
 3. The heads are moved (one `UPDATE` statement, executed once per table), then the transaction commits: entries and
    heads together, or neither.
 
-The cost is two statements per database transaction that writes chained entries, whatever their number (about 0.5 to
+SQLite has no `FOR UPDATE`: there, the heads are first written unchanged (one more statement), which takes the write
+lock of the database before they are read, so that concurrent writers wait for each other instead of failing.
+
+The cost is two statements per database transaction that writes chained entries (three on SQLite), whatever their number (about 0.5 to
 0.8 ms per flush on a database server, 0.05 ms on SQLite, plus 10 to 50 µs per entry), and the wait
 for the lock when concurrent transactions write to the same table: they write their entries one after the other.
 See [Performance](performance.md).

@@ -19,7 +19,7 @@ use Symfony\Component\Process\Process;
 
 /**
  * Processes writing to the same chained audit tables at once: the head locks keep one chain per table, without
- * deadlock. Needs a database server (DATABASE_URL).
+ * deadlock. Needs a database server or an SQLite file (DATABASE_URL).
  *
  * @internal
  */
@@ -35,8 +35,9 @@ final class ConcurrentWritesTest extends TestCase
     #[DataProvider('provideConcurrentWritersKeepTheChainsWholeCases')]
     public function testConcurrentWritersKeepTheChainsWhole(string $batchSize): void
     {
-        if (false === getenv('DATABASE_URL') || $this->provider->getStorageServiceForEntity(Author::class)->getEntityManager()->getConnection()->getDatabasePlatform() instanceof SQLitePlatform) {
-            $this->markTestSkipped('Concurrent writers need a database server (DATABASE_URL).');
+        $connection = $this->provider->getStorageServiceForEntity(Author::class)->getEntityManager()->getConnection();
+        if (false === getenv('DATABASE_URL') || ($connection->getDatabasePlatform() instanceof SQLitePlatform && (true === ($connection->getParams()['memory'] ?? false) || ':memory:' === ($connection->getParams()['path'] ?? ':memory:')))) {
+            $this->markTestSkipped('Concurrent writers need a database server or an SQLite file (DATABASE_URL).');
         }
 
         $php = new PhpExecutableFinder()->find();
