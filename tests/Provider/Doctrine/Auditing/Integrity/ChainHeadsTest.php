@@ -11,6 +11,9 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use PHPUnit\Framework\Attributes\Small;
@@ -100,6 +103,24 @@ final class ChainHeadsTest extends TestCase
             $heads->save();
             $this->assertSame(['author_audit' => true, 'post_audit' => true], $this->untouchedHeads());
         });
+    }
+
+    public function testOnMySqlTheHeadsAreCreatedOnAConnectionOfTheirOwn(): void
+    {
+        $connection = $this->connection();
+        $platform = $connection->getDatabasePlatform();
+        if (!$platform instanceof AbstractMySQLPlatform || $platform instanceof MariaDBPlatform) {
+            $this->markTestSkipped('MySQL only.');
+        }
+
+        $other = DriverManager::getConnection($connection->getParams(), $connection->getConfiguration());
+        $connection->transactional(function (Connection $connection) use ($other): void {
+            $this->heads()->lock($connection, ['author_audit']);
+
+            // committed before the audited transaction: nothing of it is locked by the upsert
+            $this->assertSame('author_audit', $other->fetchOne(\sprintf('SELECT audit_table FROM %s', $this->chainTable())));
+        });
+        $other->close();
     }
 
     public function testAnUnsupportedPlatformIsRefused(): void

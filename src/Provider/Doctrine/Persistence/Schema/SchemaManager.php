@@ -335,7 +335,7 @@ final readonly class SchemaManager
             $schema = $schema->edit()->addTable($this->buildRootIndexTable($connection, $schemaConfig))->create();
         }
 
-        $isChained = $this->isChained($entity);
+        $isChained = $this->isChained($entity, connection: $connection);
         if ($isChained) {
             foreach ($this->integrityTables($connection) as $tablename => [$columns, $indices]) {
                 if (!$schema->hasTable($tablename)) {
@@ -383,7 +383,7 @@ final readonly class SchemaManager
             );
         }
 
-        $isChained = $this->isChained($entity);
+        $isChained = $this->isChained($entity, connection: $connection);
         if ($isChained) {
             foreach ($this->integrityTables($connection) as $tablename => [$columns, $indices]) {
                 if (!$schema->hasTable($tablename)) {
@@ -649,7 +649,7 @@ final readonly class SchemaManager
      *
      * @throws InvalidArgumentException when the existing table is chained and the option is off
      */
-    private function isChained(string $entity, ?Table $currentTable = null): bool
+    private function isChained(string $entity, ?Table $currentTable = null, ?Connection $connection = null): bool
     {
         /** @var Configuration $configuration */
         $configuration = $this->provider->getConfiguration();
@@ -657,7 +657,10 @@ final readonly class SchemaManager
             return true;
         }
 
-        if (true === $currentTable?->hasColumn('hash')) {
+        $hasHashColumns = $currentTable instanceof Table
+            ? $currentTable->hasColumn('hash')
+            : $connection instanceof Connection && $this->hasHashColumns($connection, $entity);
+        if ($hasHashColumns) {
             throw new InvalidArgumentException(\sprintf(
                 'The audit table "%s" of "%s" is chained, but its "integrity" option is off: its new entries would be written without hash, and reported as unchained. Turn the option on again, or stop chaining the table: drop its "hash" and "previous_hash" columns and its row of "%s" (seal it and keep a copy of its checkpoints first).',
                 $this->resolveAuditTableName($entity, $configuration),
@@ -667,6 +670,26 @@ final readonly class SchemaManager
         }
 
         return false;
+    }
+
+    /**
+     * Whether the existing audit table of an entity has the hash columns: the schema built for Doctrine (migrations,
+     * doctrine:schema:update) must not drop them. A database that cannot be read has none.
+     */
+    private function hasHashColumns(Connection $connection, string $entity): bool
+    {
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+        $auditTablename = $this->resolveAuditTableName($entity, $configuration);
+        if (null === $auditTablename) {
+            return false;
+        }
+
+        try {
+            return \in_array('hash', SchemaHelper::getTableColumnNames($connection, $auditTablename), true);
+        } catch (Exception) {
+            return false;
+        }
     }
 
     /**

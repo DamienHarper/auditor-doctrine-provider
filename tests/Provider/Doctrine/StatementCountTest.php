@@ -12,6 +12,8 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\StatementLog;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
@@ -353,6 +355,11 @@ final class StatementCountTest extends TestCase
     public function testTheFirstChainedFlushCreatesTheHead(int|string $batchSize, array $expected): void
     {
         $this->useBatchSize($batchSize, true);
+        $platform = $this->entityManager()->getConnection()->getDatabasePlatform();
+        if ($platform instanceof AbstractMySQLPlatform && !$platform instanceof MariaDBPlatform) {
+            // created on a connection of its own
+            unset($expected['INSERT audit_chain']);
+        }
 
         $this->flushAuthors(1);
 

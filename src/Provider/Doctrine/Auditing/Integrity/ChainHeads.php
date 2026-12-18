@@ -9,8 +9,10 @@ use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\Integrity\ChainHeadsTest;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 
@@ -79,8 +81,8 @@ final class ChainHeads
         if ([] !== $unknown) {
             // A table chained for the first time (or created by a migration, which writes no rows) gets its head at
             // the start of the chain. The heads found by a read without lock are left to the locking read below, so
-            // that the rows of existing heads are only ever locked in one order, the one of the database. A
-            // concurrent transaction creating the same head waits for this one, then creates nothing.
+            // that the rows of existing heads are only ever locked in one order, the one of the database (see
+            // createHeads() for MySQL). A concurrent transaction creating the same head creates nothing.
             $absent = array_diff_key($unknown, $this->existing($connection, $unknown));
             if ([] !== $absent) {
                 $this->createHeads($connection, $absent);
@@ -143,6 +145,19 @@ final class ChainHeads
         $previous = $this->heads[$key][2];
 
         return [EntryHasher::hash($row, $previous), $previous];
+    }
+
+    /**
+     * The hash of the head of a locked table.
+     */
+    public function head(Connection $connection, string $auditTable): string
+    {
+        $key = $this->key($connection, $auditTable);
+        if (!isset($this->heads[$key])) {
+            throw new \LogicException(\sprintf('The chain head of "%s" is not locked.', $auditTable));
+        }
+
+        return $this->heads[$key][2];
     }
 
     /**
@@ -256,18 +271,48 @@ final class ChainHeads
     }
 
     /**
-     * Creates the missing heads at the start of their chain. On MySQL and MariaDB, the row found is locked for update
-     * at once: the shared lock INSERT IGNORE takes on a row created meanwhile would deadlock with the FOR UPDATE that
-     * follows.
+     * Creates the missing heads at the start of their chain.
      *
-     * @param array<string, string> $auditTables
+     * On MySQL, the heads are created and committed on a connection of their own, among the ones it does not find:
+     * an upsert in the audited transaction would lock the row of a head created meanwhile (hidden by the snapshot of
+     * REPEATABLE READ) out of the order of the locking read, and two transactions could deadlock. MariaDB refuses to
+     * lock in REPEATABLE READ a row committed after the snapshot of the transaction: there, as on PostgreSQL and
+     * SQLite (which lock no row on a conflict), they are created in the audited transaction.
+     *
+     * @param array<string, string> $auditTables by lowercased name
      */
     private function createHeads(Connection $connection, array $auditTables): void
     {
-        $conflict = $connection->getDatabasePlatform() instanceof AbstractMySQLPlatform
-            ? ' ON DUPLICATE KEY UPDATE hash = hash'
-            : ' ON CONFLICT (audit_table) DO NOTHING';   // PostgreSQL, SQLite
+        $platform = $connection->getDatabasePlatform();
+        if (!$platform instanceof AbstractMySQLPlatform) {
+            $this->insertHeads($connection, $auditTables, ' ON CONFLICT (audit_table) DO NOTHING');
 
+            return;
+        }
+
+        if ($platform instanceof MariaDBPlatform) {
+            $this->insertHeads($connection, $auditTables, ' ON DUPLICATE KEY UPDATE hash = hash');
+
+            return;
+        }
+
+        $creator = DriverManager::getConnection($connection->getParams(), $connection->getConfiguration());
+
+        try {
+            $absent = array_diff_key($auditTables, $this->existing($creator, $auditTables));
+            if ([] !== $absent) {
+                $this->insertHeads($creator, $absent, ' ON DUPLICATE KEY UPDATE hash = hash');
+            }
+        } finally {
+            $creator->close();
+        }
+    }
+
+    /**
+     * @param array<string, string> $auditTables
+     */
+    private function insertHeads(Connection $connection, array $auditTables, string $conflict): void
+    {
         $updatedAt = new \DateTimeImmutable('now', new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
         foreach ($auditTables as $auditTable) {
             $connection->executeStatement(

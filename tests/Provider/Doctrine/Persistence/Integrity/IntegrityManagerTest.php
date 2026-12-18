@@ -37,6 +37,7 @@ use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Schema\Column;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Tools\SchemaTool;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
@@ -221,6 +222,19 @@ final class IntegrityManagerTest extends TestCase
         }
 
         $this->assertContains('hash', $this->columns(Author::class));
+    }
+
+    public function testTheDoctrineSchemaToolsDoNotDropTheChainOfATableTurnedOff(): void
+    {
+        $this->writeBlog();
+        $this->options = [];
+        $this->rebuild(keepSchema: true);
+        $entityManager = $this->entityManager();
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('is chained, but its "integrity" option is off');
+
+        new SchemaTool($entityManager)->getUpdateSchemaSql($entityManager->getMetadataFactory()->getAllMetadata());
     }
 
     public function testEntitiesSharingAnAuditTableMustAgree(): void
