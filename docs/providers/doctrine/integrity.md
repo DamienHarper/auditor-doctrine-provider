@@ -179,7 +179,8 @@ without trusted certificate, or for a kind of timestamp it does not know, it rep
 notice. Once the certificate of an authority has expired, its tokens are reported as `untrusted_timestamp`, unless
 another authority timestamped the checkpoint (the `superseded_timestamps` notice then): timestamp with a second
 authority to keep the checkpoints provable. The checkpoints written after the first timestamped one that have no
-timestamp are the `untimestamped_checkpoints` notice (an authority that failed, or checkpoints signed again). See
+timestamp are the `untimestamped_checkpoints` notice (an authority that failed, or checkpoints signed again), and those
+timestamped more than a day after their date the `late_timestamps` notice (the same causes). See
 [Timestamps](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#-timestamps).
 
 ## 📌 Anchored copy
