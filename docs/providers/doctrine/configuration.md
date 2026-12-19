@@ -1,5 +1,5 @@
 ---
-description: "All DoctrineProvider options: audit table prefix and suffix, ignored and audited columns, entity options, batch INSERT, compression, mask secret, storage mapper."
+description: "All DoctrineProvider options: audit table prefix and suffix, ignored and audited columns, entity options, batch INSERT, compression, mask secret, integrity, storage mapper."
 ---
 
 # DoctrineProvider Configuration
@@ -25,6 +25,9 @@ $configuration = new Configuration([
     'utf8_convert'    => false,
     'full_snapshot_on_remove' => false,
     'mask_secret'     => null,
+    'integrity'       => false,
+    'integrity_signing_key' => null,
+    'integrity_verify_keys' => [],
     'batch_size'      => 'auto',
     'skip_disabled_entities' => false,
     'compression'     => false,
@@ -51,6 +54,12 @@ $configuration = new Configuration([
 | `utf8_convert` | `bool` | `false` | Converts string values to UTF-8 before storing them (see [UTF-8 Conversion](#-utf-8-conversion)) |
 | `full_snapshot_on_remove` | `bool` | `false` | Records every audited field of a removed entity (see [Full Snapshot on Remove](#-full-snapshot-on-remove)) |
 | `mask_secret` | `null\|string` | `null` | Secret of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` fields, at least 32 bytes (see [Masked Values](#-masked-values)) |
+| `integrity` | `bool` | `false` | Chains the audit entries of every entity, unless its own `integrity` option says otherwise, so that a modified, deleted or inserted entry is detected (see [Integrity](integrity.md)) |
+| `integrity_signing_key` | `null\|string` | `null` | Base64 encoded Ed25519 secret key signing the integrity checkpoints (see [Integrity](integrity.md#-signed-checkpoints)) |
+| `integrity_verify_keys` | `string[]` | `[]` | Base64 encoded Ed25519 public keys accepted when verifying the checkpoints, besides the one of the signing key (see [Integrity](integrity.md#-signed-checkpoints)) |
+| `integrity_timestamp_authorities` | `DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface[]` | `[]` | Authorities (`TimestampAuthorityInterface`, such as `Rfc3161TimestampAuthority`) that timestamp each checkpoint with `audit:checkpoint` (see [Integrity](integrity.md#-timestamps)) |
+| `integrity_timestamp_trusted_certificates` | `string[]` | `[]` | PEM files of the root certificates of the timestamp authorities, to verify the timestamps (see [Integrity](integrity.md#-timestamps)) |
+| `integrity_timestamp_untrusted_certificates` | `string[]` | `[]` | PEM files of intermediate certificates the timestamps do not include (see [Integrity](integrity.md#-timestamps)) |
 | `batch_size` | `int\|string` | `'auto'` | Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert)) |
 | `skip_disabled_entities` | `bool` | `false` | No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities)) |
 | `compression` | `bool` | `false` | Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression)) |
@@ -252,6 +261,7 @@ $configuration = new Configuration([
 | `max_age`         | `?string`  | `null`  | Retention: ISO 8601 duration applied by `audit:clean` instead of the global cutoff |
 | `max_entries`     | `?int`     | `null`  | Retention: number of most recent entries kept by `audit:clean` |
 | `roots`           | `list<string>` | `[]` | Audit root paths, merged with `#[AuditRoot]` (see [Histories](../../querying/history.md)) |
+| `integrity`       | `?bool`    | `null`  | Chains the entries of this entity, or not, whatever the `integrity` option of the provider (see [Integrity](integrity.md)) |
 
 `max_age` and `max_entries` take precedence over the `#[Auditable(maxAge: ..., maxEntries: ...)]` values, key by key:
 setting only `max_age` keeps the attribute `maxEntries`, and an explicit `null` disables the attribute value.
@@ -265,6 +275,8 @@ For an entity marked `#[Auditable]`, the configured options combine with the att
   `view` key keeps the attribute value.
 - `ignored_columns` and `roots` are added to the `#[Ignore]` and `#[AuditRoot]` ones; `audited_columns` only exists
   in the configuration.
+- `integrity: true` or `false` takes precedence over `#[Auditable(integrity: ...)]`; `null` keeps the attribute value,
+  then the `integrity` option of the provider.
 
 ## 👁️ Viewer Configuration
 

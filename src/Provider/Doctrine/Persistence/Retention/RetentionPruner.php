@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Persistence\Retention;
 
+use DH\Auditor\Exception\CheckpointDispatchException;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Model\RetentionPolicy;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
+use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Retention\RetentionPrunerTest;
 use Doctrine\DBAL\Connection;
@@ -132,6 +134,10 @@ final readonly class RetentionPruner
      * @param bool                    $dryRun        when true, statements are computed but not executed
      *
      * @return list<string> the DELETE statements, parameters inlined, for display purposes
+     *
+     * @throws CheckpointDispatchException when the prune checkpoint of a chained table is stored but a listener of
+     *                                     CheckpointCreatedEvent failed: the entries are deleted all the same, the
+     *                                     statements run are in the exception
      */
     public function pruneEntity(string $entity, ?RetentionPolicy $policy, ?\DateTimeImmutable $defaultCutoff, bool $dryRun = false): array
     {
@@ -142,6 +148,10 @@ final readonly class RetentionPruner
         $auditTable = new SchemaManager($this->provider)->resolveAuditTableName($entity, $configuration);
         \assert(\is_string($auditTable));
         $discriminator = $this->isSingleTableInheritance($entity) ? $entity : null;
+
+        if ($configuration->isChainedAuditTable($auditTable)) {
+            return $this->pruneChain($connection, $auditTable, $policy, $defaultCutoff, $discriminator, $dryRun);
+        }
 
         $statements = [];
 
@@ -194,6 +204,77 @@ final readonly class RetentionPruner
 
         if ([] !== $statements && $this->hasRootIndex($connection, $configuration)) {
             $statements[] = $this->pruneRootIndex($connection, $configuration->getRootIndexTableName(), $auditTable, $dryRun);
+        }
+
+        return $statements;
+    }
+
+    /**
+     * Prunes a chained audit table (integrity): only the start of its chain, up to the first entry the rules keep, so
+     * that the chain stays whole; a prune checkpoint records it. An entry the rules select after one they keep stays.
+     *
+     * @return list<string>
+     */
+    private function pruneChain(Connection $connection, string $auditTable, ?RetentionPolicy $policy, ?\DateTimeImmutable $defaultCutoff, ?string $discriminator, bool $dryRun): array
+    {
+        $conditions = [];
+        $parameters = [];
+
+        $cutoff = $policy?->getCutoff($this->now()) ?? $defaultCutoff;
+        if ($cutoff instanceof \DateTimeImmutable) {
+            $conditions[] = 'created_at < :until';
+            $parameters['until'] = $cutoff->setTimezone($this->getTimezone())->format(self::DATE_FORMAT);
+        }
+
+        if (null !== $policy?->maxEntries) {
+            $boundaryQuery = $connection->createQueryBuilder()
+                ->select('created_at', 'id')
+                ->from($auditTable)
+                ->orderBy('created_at', 'DESC')
+                ->addOrderBy('id', 'DESC')
+                ->setFirstResult($policy->maxEntries)
+                ->setMaxResults(1)
+            ;
+            $this->restrictToDiscriminator($boundaryQuery, $discriminator);
+
+            $boundary = $boundaryQuery->executeQuery()->fetchAssociative();
+            if (false !== $boundary) {
+                \assert(\is_string($boundary['created_at']));
+                \assert(is_numeric($boundary['id']));
+                $conditions[] = '(created_at < :boundary_created_at OR (created_at = :boundary_created_at AND id <= :boundary_id))';
+                $parameters['boundary_created_at'] = $boundary['created_at'];
+                $parameters['boundary_id'] = (int) $boundary['id'];
+            }
+        }
+
+        if ([] === $conditions) {
+            return [];
+        }
+
+        $condition = '('.implode(' OR ', $conditions).')';
+        if (null !== $discriminator) {
+            $condition .= ' AND discriminator = :discriminator';
+            $parameters['discriminator'] = $discriminator;
+        }
+
+        $failure = null;
+
+        try {
+            [, $statements] = new IntegrityManager($this->provider)->prunePrefix($auditTable, $condition, $parameters, $dryRun);
+        } catch (CheckpointDispatchException $checkpointDispatchException) {
+            // the entries are deleted and the checkpoint stored, only its publication failed: the index is pruned too
+            $failure = $checkpointDispatchException;
+            $statements = $checkpointDispatchException->statements;
+        }
+
+        $configuration = $this->provider->getConfiguration();
+        \assert($configuration instanceof Configuration);
+        if ([] !== $statements && $this->hasRootIndex($connection, $configuration)) {
+            $statements[] = $this->pruneRootIndex($connection, $configuration->getRootIndexTableName(), $auditTable, $dryRun);
+        }
+
+        if ($failure instanceof CheckpointDispatchException) {
+            throw $failure->withStatements($statements);
         }
 
         return $statements;

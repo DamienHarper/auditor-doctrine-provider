@@ -49,6 +49,11 @@ final class AuditInsertBuffer implements \Countable
     ];
 
     /**
+     * Columns of a chained audit table (integrity) written for each audit entry: COLUMNS first, then the hashes.
+     */
+    public const array CHAINED_COLUMNS = [...self::COLUMNS, 'hash', 'previous_hash'];
+
+    /**
      * JSON columns: PostgreSQL requires an explicit ::jsonb cast of their placeholders (the driver otherwise
      * infers the placeholder type as text, causing a type mismatch).
      */

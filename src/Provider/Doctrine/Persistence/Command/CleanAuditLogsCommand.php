@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Auditor;
+use DH\Auditor\Exception\CheckpointDispatchException;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Model\RetentionPolicy;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
@@ -145,10 +146,20 @@ final class CleanAuditLogsCommand extends Command
             $progressBar->start();
 
             $queries = [];
+            $failures = [];
 
+            // an entity that cannot be cleaned (a chained table being adopted, say) does not stop the others
             foreach ($entities as $entity) {
-                $statements = $pruner->pruneEntity($entity, $policies[$entity] ?? null, $until, $dryRun);
-                array_push($queries, ...$statements);
+                try {
+                    $statements = $pruner->pruneEntity($entity, $policies[$entity] ?? null, $until, $dryRun);
+                    array_push($queries, ...$statements);
+                } catch (CheckpointDispatchException $checkpointDispatchException) {
+                    // deleted all the same: only the publication of the prune checkpoint failed
+                    array_push($queries, ...$checkpointDispatchException->statements);
+                    $failures[] = \sprintf('The audit entries of %s were cleaned, but their prune checkpoint was not published: %s', $entity, $checkpointDispatchException->getMessage());
+                } catch (\Throwable $throwable) {
+                    $failures[] = \sprintf('The audit entries of %s could not be cleaned: %s', $entity, $throwable->getMessage());
+                }
 
                 $progressBar->setMessage(\sprintf('Cleaning audit tables... (<info>%s</info>)', $entity));
                 $progressBar->advance();
@@ -167,6 +178,13 @@ final class CleanAuditLogsCommand extends Command
             }
 
             $io->newLine();
+            if ([] !== $failures) {
+                $this->release();
+                $io->getErrorStyle()->error($failures);
+
+                return Command::FAILURE;
+            }
+
             $io->success('Success.');
         } else {
             $io->success('Cancelled.');

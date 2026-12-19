@@ -20,7 +20,7 @@
   "prefer-stable": true,
   "require": {
     "php": ">=8.4",
-    "damienharper/auditor": "^5.2",
+    "damienharper/auditor": "^5.3@dev",
     "doctrine/dbal": "^4.6",
     "doctrine/orm": "^3.7",
     "psr/log": "^1.1 || ^2.0 || ^3.0",
@@ -29,6 +29,7 @@
   },
   "suggest": {
     "damienharper/auditor-bundle": "Integrate auditor library in your Symfony projects.",
+    "ext-sodium": "Sign and verify the integrity checkpoints (Ed25519).",
     "gedmo/doctrine-extensions": "Required for soft-delete support."
   },
   "autoload": {

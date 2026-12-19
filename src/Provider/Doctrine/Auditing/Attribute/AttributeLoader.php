@@ -101,6 +101,7 @@ final readonly class AttributeLoader
             'masks' => $masks,
             'max_age' => $auditableAttribute->maxAge,
             'max_entries' => $auditableAttribute->maxEntries,
+            'integrity' => $auditableAttribute->integrity,
         ];
     }
 
