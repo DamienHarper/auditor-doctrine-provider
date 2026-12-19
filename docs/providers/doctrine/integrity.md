@@ -239,7 +239,9 @@ Until it is finished, no checkpoint can be written (seals, prunes and redactions
 that the adoption changes; `audit:clean` reports the table, its dry run too, and cleans the others), and `audit:verify`
 reports the `adoption_in_progress` notice: the old entries chained so far are verified as a chain from the genesis, those
 not chained yet are counted as written before the activation, and the entries chained since the activation as a chain of
-their own, from the genesis. The old entries are chained by batches (`--batch-size`, 1,000 by
+their own, from the genesis. A verification that finds a broken link, an unchained entry or a head mismatch while the
+head or the adoption changed under it (an adoption that chained, linked or unchained entries as they were read) is run
+again from the start, three times at most (`IntegrityManager::VERIFY_ATTEMPTS`). The old entries are chained by batches (`--batch-size`, 1,000 by
 default), one transaction each, while the application keeps writing. The entries chained since the activation are then
 linked again with the head of the table locked, each checked again: the writes to the table wait meanwhile. The head is
 moved and the adoption cleared in the same transaction. An interrupted run goes on where it stopped when the command
