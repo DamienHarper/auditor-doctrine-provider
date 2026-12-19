@@ -7,6 +7,7 @@ namespace DH\Auditor\Provider\Doctrine\Persistence\Integrity;
 use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
+use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity\IntegrityManagerTest;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
@@ -16,12 +17,19 @@ use Doctrine\DBAL\ParameterType;
  * table is one chain: the verification no longer reports them as written before the activation.
  *
  * It freezes those entries as they are when it runs: a change made to them before proves nothing. It is refused once
- * the table has a checkpoint, whose hashes would change.
+ * the table has a checkpoint, whose hashes would change, and while entries are in the format of the schema v1 (their
+ * conversion would change them once chained).
  *
- * 1. The old entries are chained from the genesis in id order, by batches, one transaction each, without locking the
- *    chain head: the application keeps writing. An interrupted run goes on where it stopped.
- * 2. With the head locked, in one transaction, the entries chained since the activation are linked again after the
- *    last old entry (each checked first: a broken chain is refused, not laundered), and the head is moved.
+ * 1. With the head locked, the adoption is recorded in the chain table (the last old entry): until it is finished, no
+ *    checkpoint can be written (seal, prune, redaction), and an interrupted run goes on where it stopped.
+ * 2. The old entries are chained from the genesis in id order, by batches, one transaction each, without locking the
+ *    chain head: the application keeps writing.
+ * 3. With the head locked, in one transaction, the entries chained since the activation are linked again after the
+ *    last old entry (each checked first: a broken chain is refused, not laundered), the head is moved and the
+ *    adoption is cleared.
+ *
+ * Until it is finished, the verification reports the old entries not chained yet as unchained entries, with the
+ * adoption_in_progress notice.
  *
  * @see IntegrityManagerTest
  */
@@ -35,7 +43,8 @@ final readonly class AuditAdopter
      * @return array{int, int} the number of old entries chained and of entries linked again (to chain and to link
      *                         again, with $dryRun)
      *
-     * @throws \LogicException when the table cannot be adopted: it has checkpoints, or its chain is broken
+     * @throws \LogicException when the table cannot be adopted: it has checkpoints, entries of the schema v1, or its
+     *                         chain is broken
      */
     public function adopt(Connection $connection, string $auditTable, int $batchSize = self::BATCH_SIZE, bool $dryRun = false): array
     {
@@ -43,37 +52,55 @@ final readonly class AuditAdopter
             throw new \LogicException('The batch size must be at least 1.');
         }
 
-        $checkpoints = $connection->fetchOne(\sprintf('SELECT COUNT(*) FROM %s WHERE audit_table = ?', $this->configuration->getCheckpointTableName()), [$auditTable]);
-        if (is_numeric($checkpoints) && (int) $checkpoints > 0) {
-            throw new \LogicException(\sprintf('"%s" has checkpoints: adopting its old entries would change the hashes they name. Adopt a table right after chaining it, before its first checkpoint.', $auditTable));
+        $this->assertNoCheckpoint($connection, $auditTable);
+        $this->assertNoLegacyEntry($connection, $auditTable);
+
+        // the last old entry of an interrupted run, or of this one
+        $adoption = self::int($connection->fetchOne(\sprintf('SELECT adoption FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]));
+        $lastOld = $adoption ?? self::int($connection->fetchOne(\sprintf('SELECT MAX(id) FROM %s WHERE hash IS NULL', $auditTable)));
+        if (null === $lastOld) {
+            // nothing written before the chain
+            return [0, 0];
         }
 
-        $lastOld = self::int($connection->fetchOne(\sprintf('SELECT MAX(id) FROM %s WHERE hash IS NULL', $auditTable)));
-        $old = 0;
-        $previous = EntryHasher::GENESIS;
-        if (null !== $lastOld) {
-            $firstOld = (int) self::int($connection->fetchOne(\sprintf('SELECT MIN(id) FROM %s WHERE hash IS NULL', $auditTable)));
-            $chainedBetween = self::int($connection->fetchOne(\sprintf('SELECT COUNT(*) FROM %s WHERE hash IS NOT NULL AND id > ? AND id < ?', $auditTable), [$firstOld, $lastOld], [ParameterType::INTEGER, ParameterType::INTEGER]));
+        // null once every old entry is chained (a run interrupted before the link)
+        $firstOld = self::int($connection->fetchOne(\sprintf('SELECT MIN(id) FROM %s WHERE hash IS NULL AND id <= ?', $auditTable), [$lastOld], [ParameterType::INTEGER]));
+        if (null !== $firstOld) {
+            // every old entry comes before the chain; on a resumed run, those before $firstOld were chained by the
+            // interrupted one
+            $chainedBetween = self::int($connection->fetchOne(\sprintf('SELECT COUNT(*) FROM %s WHERE hash IS NOT NULL AND id > ? AND id < ?', $auditTable), [null === $adoption ? 0 : $firstOld, $lastOld], [ParameterType::INTEGER, ParameterType::INTEGER]));
             if ($chainedBetween > 0) {
                 throw new \LogicException(\sprintf('Entries of "%s" written after its chain started are not chained (up to #%d): run audit:verify.', $auditTable, $lastOld));
             }
+        }
 
-            $old = (int) self::int($connection->fetchOne(\sprintf('SELECT COUNT(*) FROM %s WHERE hash IS NULL', $auditTable)));
+        $old = (int) self::int($connection->fetchOne(\sprintf('SELECT COUNT(*) FROM %s WHERE hash IS NULL AND id <= ?', $auditTable), [$lastOld], [ParameterType::INTEGER]));
 
-            // checked before anything is written: the entries after the old ones must be a chain from the genesis
-            // that ends with the head (or there are none, and the head is at the genesis)
-            $start = $this->chainStart($connection, $auditTable, $lastOld);
-            $toLink = null === $start ? 0 : $this->walk($connection, $auditTable, $start, $batchSize, $this->head($connection, $auditTable));
-            if (null === $start && EntryHasher::GENESIS !== $this->head($connection, $auditTable)) {
-                throw new \LogicException(\sprintf('Entries of "%s" written after its chain started are not chained (up to #%d): run audit:verify.', $auditTable, $lastOld));
-            }
+        // checked before anything is written: the entries after the old ones must be a chain from the genesis that ends
+        // with the head (or there are none, and the head is at the genesis); the application keeps writing after it
+        $head = $this->head($connection, $auditTable);
+        $start = $this->chainStart($connection, $auditTable, $lastOld);
+        $toLink = null === $start ? 0 : $this->walk($connection, $auditTable, $start, $batchSize, $head, stopAtHead: true);
+        if (null === $start && EntryHasher::GENESIS !== $head) {
+            throw new \LogicException(\sprintf('The chain head of "%s" names entries that are missing: run audit:verify.', $auditTable));
+        }
 
-            if ($dryRun) {
-                return [$old, $toLink];
-            }
+        if ($dryRun) {
+            return [$old, $toLink];
+        }
 
-            // the entries chained by an interrupted run, before the first old entry left
-            $previous = $this->hashBefore($connection, $auditTable, $firstOld) ?? EntryHasher::GENESIS;
+        if (null === $adoption) {
+            $connection->transactional(function (Connection $connection) use ($auditTable, $lastOld): void {
+                $this->provider->newChainHeads()->lock($connection, [$auditTable]);
+                // a checkpoint written since the check above
+                $this->assertNoCheckpoint($connection, $auditTable);
+                $connection->executeStatement(\sprintf('UPDATE %s SET adoption = ? WHERE audit_table = ?', $this->configuration->getChainTableName()), [$lastOld, $auditTable], [ParameterType::INTEGER, ParameterType::STRING]);
+            });
+        }
+
+        // the entries chained by an interrupted run, before the first old entry left
+        $previous = $this->hashBefore($connection, $auditTable, $firstOld ?? $lastOld + 1) ?? EntryHasher::GENESIS;
+        if (null !== $firstOld) {
             $after = $firstOld - 1;
             do {
                 $count = 0;
@@ -96,65 +123,87 @@ final readonly class AuditAdopter
             } while ($count === $batchSize);
         }
 
-        $linked = $dryRun ? $this->countToLink($connection, $auditTable, $batchSize) : $connection->transactional(fn (Connection $connection): int => $this->link($connection, $auditTable, $lastOld, $previous, $batchSize));
+        $linked = $connection->transactional(fn (Connection $connection): int => $this->link($connection, $auditTable, $lastOld, $previous, $batchSize));
 
         return [$old, $linked];
     }
 
     /**
-     * Links the entries chained since the activation after the last old entry, with the head locked.
+     * Links the entries chained since the activation after the last old entry, with the head locked, then clears the
+     * adoption.
      *
-     * @throws \LogicException when their chain is broken, or the head does not end it
+     * @throws \LogicException when their chain is broken, the head does not end it, or a checkpoint was written
      */
-    private function link(Connection $connection, string $auditTable, ?int $lastOld, string $previous, int $batchSize): int
+    private function link(Connection $connection, string $auditTable, int $lastOld, string $previous, int $batchSize): int
     {
         $chainHeads = $this->provider->newChainHeads();
         $chainHeads->lock($connection, [$auditTable]);
+        $this->assertNoCheckpoint($connection, $auditTable);
         $head = $this->head($connection, $auditTable);
 
+        $linked = 0;
         $start = $this->chainStart($connection, $auditTable, $lastOld);
         if (null === $start) {
             // no entry since the activation: the chain ends with the last old entry
-            if (null === $lastOld) {
-                return 0;
-            }
-
             if (EntryHasher::GENESIS !== $head) {
                 throw new \LogicException(\sprintf('The chain head of "%s" names entries that are missing: run audit:verify.', $auditTable));
             }
-
-            $chainHeads->move($connection, $auditTable, $previous);
-            $chainHeads->save();
-
-            return 0;
+        } else {
+            $statement = $connection->prepare(\sprintf('UPDATE %s SET hash = ?, previous_hash = ? WHERE id = ?', $auditTable));
+            $linked = $this->walk($connection, $auditTable, $start, $batchSize, $head, each: static function (array $row) use ($statement, &$previous): void {
+                $linkedHash = EntryHasher::hash($row, $previous);
+                $statement->bindValue(1, $linkedHash);
+                $statement->bindValue(2, $previous);
+                $statement->bindValue(3, $row['id'], ParameterType::INTEGER);
+                $statement->executeStatement();
+                $previous = $linkedHash;
+            });
         }
-
-        $previous = null === $lastOld ? ($this->hashBefore($connection, $auditTable, $start) ?? EntryHasher::GENESIS) : $previous;
-        $statement = $connection->prepare(\sprintf('UPDATE %s SET hash = ?, previous_hash = ? WHERE id = ?', $auditTable));
-        $linked = $this->walk($connection, $auditTable, $start, $batchSize, $head, static function (array $row) use ($statement, &$previous): void {
-            $linkedHash = EntryHasher::hash($row, $previous);
-            $statement->bindValue(1, $linkedHash);
-            $statement->bindValue(2, $previous);
-            $statement->bindValue(3, $row['id'], ParameterType::INTEGER);
-            $statement->executeStatement();
-            $previous = $linkedHash;
-        });
 
         $chainHeads->move($connection, $auditTable, $previous);
         $chainHeads->save();
+        $connection->executeStatement(\sprintf('UPDATE %s SET adoption = NULL WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
 
         return $linked;
     }
 
     /**
-     * Walks the chain that starts at $start, checking each entry (a chain from the genesis, ending with $head), and
-     * calls $each with each entry once checked. Returns the number of entries.
+     * @throws \LogicException when the table has a checkpoint
+     */
+    private function assertNoCheckpoint(Connection $connection, string $auditTable): void
+    {
+        $checkpoints = $connection->fetchOne(\sprintf('SELECT COUNT(*) FROM %s WHERE audit_table = ?', $this->configuration->getCheckpointTableName()), [$auditTable]);
+        if (is_numeric($checkpoints) && (int) $checkpoints > 0) {
+            throw new \LogicException(\sprintf('"%s" has checkpoints: adopting its old entries would change the hashes they name. Adopt a table right after chaining it, before its first checkpoint.', $auditTable));
+        }
+    }
+
+    /**
+     * Refuses the entries of the schema v1 (legacy diffs, or a legacy column holding a value): audit:schema:migrate
+     * would convert them once chained.
+     *
+     * @throws \LogicException
+     */
+    private function assertNoLegacyEntry(Connection $connection, string $auditTable): void
+    {
+        $columns = array_map(mb_strtolower(...), SchemaHelper::getTableColumnNames($connection, $auditTable));
+        $conditions = ['schema_version = 1', ...array_map(static fn (string $column): string => $column.' IS NOT NULL', array_values(array_intersect(EntryHasher::LEGACY_COLUMNS, $columns)))];
+        $legacy = $connection->fetchOne($connection->getDatabasePlatform()->modifyLimitQuery(\sprintf('SELECT id FROM %s WHERE hash IS NULL AND (%s)', $auditTable, implode(' OR ', $conditions)), 1));
+        if (false !== $legacy) {
+            throw new \LogicException(\sprintf('Entries of "%s" are in the format of the schema v1 (#%s): convert them first (audit:schema:migrate --force --convert-all), then adopt them.', $auditTable, \is_scalar($legacy) ? (string) $legacy : '?'));
+        }
+    }
+
+    /**
+     * Walks the chain that starts at $start, checking each entry (a chain from the genesis, ending with $head: at it
+     * with $stopAtHead, at the last entry otherwise), and calls $each with each entry once checked. Returns the number
+     * of entries.
      *
      * @param null|callable(array<string, mixed>): void $each
      *
      * @throws \LogicException when the chain is broken
      */
-    private function walk(Connection $connection, string $auditTable, int $start, int $batchSize, string $head, ?callable $each = null): int
+    private function walk(Connection $connection, string $auditTable, int $start, int $batchSize, string $head, ?callable $each = null, bool $stopAtHead = false): int
     {
         $expected = EntryHasher::GENESIS;
         $count = 0;
@@ -162,6 +211,11 @@ final readonly class AuditAdopter
         do {
             $rows = $this->rows($connection, $auditTable, $after, null, $batchSize);
             foreach ($rows as $row) {
+                // the head not locked: the entries written after it was read continue the chain after it
+                if ($stopAtHead && $head === $expected) {
+                    break 2;
+                }
+
                 $hash = \is_string($row['hash'] ?? null) ? mb_trim($row['hash']) : '';
                 $previous = \is_string($row['previous_hash'] ?? null) ? mb_trim($row['previous_hash']) : '';
                 if ($previous !== $expected || EntryHasher::hash($row, $previous) !== $hash) {
@@ -196,26 +250,11 @@ final readonly class AuditAdopter
     }
 
     /**
-     * The first entry of the chain started at the activation: the first entry after the old ones, or, once they are
-     * all chained, the last one that follows the genesis (null when it is the first entry of the table: one chain).
+     * The first entry of the chain started at the activation: the first entry after the old ones.
      */
-    private function chainStart(Connection $connection, string $auditTable, ?int $lastOld): ?int
+    private function chainStart(Connection $connection, string $auditTable, int $lastOld): ?int
     {
-        if (null !== $lastOld) {
-            return self::int($connection->fetchOne(\sprintf('SELECT MIN(id) FROM %s WHERE id > ?', $auditTable), [$lastOld], [ParameterType::INTEGER]));
-        }
-
-        $start = self::int($connection->fetchOne(\sprintf('SELECT MAX(id) FROM %s WHERE previous_hash = ?', $auditTable), [EntryHasher::GENESIS]));
-        $first = self::int($connection->fetchOne(\sprintf('SELECT MIN(id) FROM %s', $auditTable)));
-
-        return null === $start || $start === $first ? null : $start;
-    }
-
-    private function countToLink(Connection $connection, string $auditTable, int $batchSize): int
-    {
-        $start = $this->chainStart($connection, $auditTable, null);
-
-        return null === $start ? 0 : $this->walk($connection, $auditTable, $start, $batchSize, $this->head($connection, $auditTable));
+        return self::int($connection->fetchOne(\sprintf('SELECT MIN(id) FROM %s WHERE id > ?', $auditTable), [$lastOld], [ParameterType::INTEGER]));
     }
 
     /**

@@ -209,6 +209,14 @@ abstract class SchemaHelper
                     'notnull' => true,
                 ],
             ],
+            // the last old entry of an adoption in progress (audit:integrity:adopt): no checkpoint until it is finished
+            'adoption' => [
+                'type' => Types::BIGINT,
+                'options' => [
+                    'notnull' => false,
+                    'unsigned' => true,
+                ],
+            ],
         ];
     }
 

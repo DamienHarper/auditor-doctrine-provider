@@ -38,6 +38,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\FakeTimestampAuthority;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Schema\Column;
@@ -731,7 +732,9 @@ final class IntegrityManagerTest extends TestCase
         $this->writeBlog();
         $chained = $this->verify(Author::class)->entries;
 
-        // the first batches of an interrupted run
+        // the first batches of an interrupted run, which recorded the adoption first
+        $oldRows = \array_slice($this->rows(Author::class), 0, 3);
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET adoption = ? WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$oldRows[2]['id'], $this->auditTable(Author::class)]);
         $previous = EntryHasher::GENESIS;
         foreach (\array_slice($this->rows(Author::class), 0, $chainedBefore) as $row) {
             $hash = EntryHasher::hash($row, $previous);
@@ -882,18 +885,217 @@ final class IntegrityManagerTest extends TestCase
         [$old] = $this->rows(Author::class);
         $table = $this->auditTable(Author::class);
         $this->connection()->executeStatement(\sprintf(
-            "CREATE TRIGGER moved_head AFTER UPDATE OF hash ON %s WHEN NEW.id = %d BEGIN INSERT INTO %s (audit_table, hash, updated_at) VALUES ('%s', '%s', '2026-12-18 00:00:00'); END",
+            "CREATE TRIGGER moved_head AFTER UPDATE OF hash ON %s WHEN NEW.id = %d BEGIN UPDATE %s SET hash = '%s' WHERE audit_table = '%s'; END",
             $table,
             $old['id'],
             $this->configuration()->getChainTableName(),
-            $table,
             str_repeat('f', 64),
+            $table,
         ));
 
         $this->expectException(\LogicException::class);
         $this->expectExceptionMessage('names entries that are missing');
 
         new IntegrityManager($this->provider)->adopt($table);
+    }
+
+    public function testAnAdoptionInterruptedAfterTheOldEntriesMovesTheHead(): void
+    {
+        // every old entry chained by the interrupted run, nothing written since the activation: the head is still at
+        // the genesis
+        $this->insertUnchainedEntry(Author::class, 'PT2M');
+        $this->insertUnchainedEntry(Author::class, 'PT1M');
+        $table = $this->auditTable(Author::class);
+        $rows = $this->rows(Author::class);
+        $this->connection()->executeStatement(\sprintf('INSERT INTO %s (audit_table, hash, adoption, updated_at) VALUES (?, ?, ?, ?)', $this->configuration()->getChainTableName()), [$table, EntryHasher::GENESIS, $rows[1]['id'], '2026-12-18 00:00:00']);
+        $previous = EntryHasher::GENESIS;
+        foreach ($rows as $row) {
+            $hash = EntryHasher::hash($row, $previous);
+            $this->connection()->executeStatement(\sprintf('UPDATE %s SET hash = ?, previous_hash = ? WHERE id = ?', $table), [$hash, $previous, $row['id']]);
+            $previous = $hash;
+        }
+
+        $this->assertSame([0, 0], new IntegrityManager($this->provider)->adopt($table));
+        $this->assertSame($previous, $this->head(Author::class));
+        $this->assertNull($this->adoption(Author::class));
+        $report = $this->verify(Author::class);
+        $this->assertTrue($report->isValid(), json_encode($report->toArray()));
+        $this->assertSame([], $report->getNotices());
+        $this->assertSame(2, $report->entries);
+    }
+
+    public function testCheckpointsAreRefusedWhileAnAdoptionIsInProgress(): void
+    {
+        $this->insertUnchainedEntry(Author::class);
+        $this->writeBlog();
+        $table = $this->auditTable(Author::class);
+        $rows = $this->rows(Author::class);
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET adoption = ? WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$rows[0]['id'], $table]);
+        $manager = new IntegrityManager($this->provider);
+
+        $findings = array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getNotices());
+        $this->assertContains(ViolationKind::AdoptionInProgress, $findings);
+
+        foreach ([
+            'seal' => static fn (): ?Checkpoint => $manager->seal($table),
+            'redaction' => static fn (): ?Checkpoint => $manager->recordRedaction($table, (int) $rows[1]['id']),
+        ] as $kind => $write) {
+            try {
+                $write();
+                $this->fail(\sprintf('A %s must be refused while an adoption is in progress.', $kind));
+            } catch (\LogicException $logicException) {
+                $this->assertStringContainsString('An adoption of the old entries of "'.$table.'" is in progress', $logicException->getMessage());
+            }
+        }
+
+        $this->assertSame([], $manager->getCheckpoints($table));
+
+        // the adoption goes on, then the checkpoints are written
+        $this->assertSame([1, \count($rows) - 1], $manager->adopt($table));
+        $this->assertNotContains(ViolationKind::AdoptionInProgress, array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getNotices()));
+        $this->assertInstanceOf(Checkpoint::class, $manager->seal($table));
+    }
+
+    public function testAnAdoptionIsRecordedBeforeTheOldEntriesAreChained(): void
+    {
+        if (!$this->connection()->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('The interruption is played by an SQLite trigger.');
+        }
+
+        $this->insertUnchainedEntry(Author::class, 'PT2M');
+        $this->insertUnchainedEntry(Author::class, 'PT1M');
+        $this->writeBlog();
+        $table = $this->auditTable(Author::class);
+        $rows = $this->rows(Author::class);
+        // the run stops once the first old entry is chained
+        $this->connection()->executeStatement(\sprintf("CREATE TRIGGER interrupted AFTER UPDATE OF hash ON %s WHEN NEW.id = %d BEGIN SELECT RAISE(ABORT, 'interrupted'); END", $table, $rows[1]['id']));
+
+        try {
+            new IntegrityManager($this->provider)->adopt($table, 1);
+            $this->fail('The run must be interrupted.');
+        } catch (Exception $exception) {
+            $this->assertStringContainsString('interrupted', $exception->getMessage());
+        }
+
+        $this->assertSame((int) $rows[1]['id'], $this->adoption(Author::class));
+        $this->assertNotNull($this->rows(Author::class)[0]['hash']);
+        $this->assertSame(EntryHasher::GENESIS, $this->rows(Author::class)[0]['previous_hash']);
+
+        $this->connection()->executeStatement('DROP TRIGGER interrupted');
+        $this->assertSame([1, \count($rows) - 2], new IntegrityManager($this->provider)->adopt($table, 1));
+        $this->assertTrue($this->verify(Author::class)->isValid());
+        $this->assertNull($this->adoption(Author::class));
+    }
+
+    #[DataProvider('provideTheChecksBeforeTheAdoptionStopAtTheHeadTheyReadCases')]
+    public function testTheChecksBeforeTheAdoptionStopAtTheHeadTheyRead(bool $atTheGenesis): void
+    {
+        // entries written after the head was read: the dry run checks the chain up to that head
+        $this->insertUnchainedEntry(Author::class);
+        $this->writeBlog();
+        $table = $this->auditTable(Author::class);
+        $rows = $this->rows(Author::class);
+        $head = $atTheGenesis ? EntryHasher::GENESIS : $rows[\count($rows) - 2]['hash'];
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET hash = ? WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$head, $table]);
+
+        $this->assertSame([1, $atTheGenesis ? 0 : \count($rows) - 2], new IntegrityManager($this->provider)->adopt($table, 1, dryRun: true));
+
+        // under the lock, the head must end the chain
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('does not end with the hash of its head');
+
+        new IntegrityManager($this->provider)->adopt($table, 1);
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function provideTheChecksBeforeTheAdoptionStopAtTheHeadTheyReadCases(): iterable
+    {
+        yield 'head at an entry' => [false];
+
+        yield 'head at the genesis' => [true];
+    }
+
+    #[DataProvider('provideACheckpointWrittenDuringTheAdoptionStopsItCases')]
+    public function testACheckpointWrittenDuringTheAdoptionStopsIt(bool $beforeTheLink): void
+    {
+        if (!$this->connection()->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('The other process is played by an SQLite trigger.');
+        }
+
+        $this->insertUnchainedEntry(Author::class);
+        $this->writeBlog();
+        $table = $this->auditTable(Author::class);
+        [$old] = $this->rows(Author::class);
+        // a seal written by another process, once the adoption is recorded (with the head locked), or before it
+        $this->connection()->executeStatement(\sprintf(
+            "CREATE TRIGGER other_seal AFTER UPDATE %s ON %s%s BEGIN INSERT INTO %s (audit_table, kind, entry_id, entry_hash, data, created_at) VALUES ('%s', 'seal', 1, '%s', '{}', '2026-12-18 00:00:00'); END",
+            $beforeTheLink ? 'OF hash' : '',
+            $beforeTheLink ? $table : $this->configuration()->getChainTableName(),
+            $beforeTheLink ? ' WHEN NEW.id = '.$old['id'] : '',
+            $this->configuration()->getCheckpointTableName(),
+            $table,
+            str_repeat('f', 64),
+        ));
+
+        try {
+            new IntegrityManager($this->provider)->adopt($table);
+            $this->fail('A checkpoint written during the adoption must stop it.');
+        } catch (\LogicException $logicException) {
+            $this->assertStringContainsString('has checkpoints', $logicException->getMessage());
+        }
+
+        if ($beforeTheLink) {
+            $this->assertSame((int) $old['id'], $this->adoption(Author::class), 'the adoption is left to finish');
+            $this->assertNotNull($this->rows(Author::class)[0]['hash']);
+        } else {
+            $this->assertNull($this->adoption(Author::class));
+            $this->assertNull($this->rows(Author::class)[0]['hash'], 'nothing is written');
+        }
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function provideACheckpointWrittenDuringTheAdoptionStopsItCases(): iterable
+    {
+        yield 'before the adoption is recorded' => [false];
+
+        yield 'before the link' => [true];
+    }
+
+    #[DataProvider('provideAdoptionRefusesTheEntriesOfTheSchemaV1Cases')]
+    public function testAdoptionRefusesTheEntriesOfTheSchemaV1(int $schemaVersion, ?string $ip, bool $refused): void
+    {
+        $table = $this->auditTable(Author::class);
+        $this->connection()->executeStatement(\sprintf('ALTER TABLE %s ADD ip VARCHAR(45) DEFAULT NULL', $table));
+        $this->insertUnchainedEntry(Author::class);
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET schema_version = ?, ip = ?', $table), [$schemaVersion, $ip]);
+        $this->writeBlog();
+
+        try {
+            new IntegrityManager($this->provider)->adopt($table);
+            $this->assertFalse($refused, 'The entries of the schema v1 must be refused.');
+            $this->assertTrue($this->verify(Author::class)->isValid());
+        } catch (\LogicException $logicException) {
+            $this->assertTrue($refused, $logicException->getMessage());
+            $this->assertStringContainsString('in the format of the schema v1 (#'.$this->rows(Author::class)[0]['id'].'): convert them first', $logicException->getMessage());
+            $this->assertNull($this->rows(Author::class)[0]['hash'], 'nothing is written');
+            $this->assertNull($this->adoption(Author::class));
+        }
+    }
+
+    /**
+     * @return iterable<string, array{int, ?string, bool}>
+     */
+    public static function provideAdoptionRefusesTheEntriesOfTheSchemaV1Cases(): iterable
+    {
+        yield 'schema v2' => [2, null, false];
+
+        yield 'schema v1' => [1, null, true];
+
+        yield 'legacy column holding a value' => [2, '1.2.3.4', true];
     }
 
     public function testAdoptionRefusesAnInvalidBatchSize(): void
@@ -1298,6 +1500,13 @@ final class IntegrityManagerTest extends TestCase
         }
 
         $this->connection()->executeStatement(\sprintf('UPDATE %s SET hash = ? WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$previous, $this->auditTable($entity)]);
+    }
+
+    private function adoption(string $entity): ?int
+    {
+        $adoption = $this->connection()->fetchOne(\sprintf('SELECT adoption FROM %s WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$this->auditTable($entity)]);
+
+        return is_numeric($adoption) ? (int) $adoption : null;
     }
 
     private function verify(string $entity): IntegrityReport

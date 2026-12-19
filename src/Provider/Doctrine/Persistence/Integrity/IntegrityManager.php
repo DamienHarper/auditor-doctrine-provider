@@ -15,6 +15,8 @@ use DH\Auditor\Integrity\CheckpointSigner;
 use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Integrity\IntegrityReport;
 use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
+use DH\Auditor\Integrity\Violation;
+use DH\Auditor\Integrity\ViolationKind;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
@@ -108,7 +110,8 @@ final readonly class IntegrityManager
     public function verify(string $auditTable, bool $fromLastSeal = false, ?array $anchored = null): IntegrityReport
     {
         $connection = $this->connection($auditTable);
-        $head = $connection->fetchOne(\sprintf('SELECT hash FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
+        $chain = $connection->fetchAssociative(\sprintf('SELECT hash, adoption FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
+        $head = false === $chain ? null : $chain['hash'];
         $checkpoints = $this->getCheckpoints($auditTable);
 
         $from = null;
@@ -122,7 +125,7 @@ final readonly class IntegrityManager
             }
         }
 
-        return new ChainVerifier($this->configuration->getCheckpointSigner(), $this->configuration->getTimestampVerifier())->verify(
+        $report = new ChainVerifier($this->configuration->getCheckpointSigner(), $this->configuration->getTimestampVerifier())->verify(
             $auditTable,
             $this->entries($connection, $auditTable, $from instanceof Checkpoint ? (int) $from->entryId : 0),
             $checkpoints,
@@ -130,6 +133,11 @@ final readonly class IntegrityManager
             $from,
             $anchored,
         );
+        if (false !== $chain && null !== $chain['adoption']) {
+            $report->add(new Violation(ViolationKind::AdoptionInProgress, 'An adoption of the old entries is in progress (audit:integrity:adopt): those not chained yet are reported as unchained until it is finished.'));
+        }
+
+        return $report;
     }
 
     /**
@@ -182,7 +190,8 @@ final readonly class IntegrityManager
      * Seals the last entry of an audit table: a signed checkpoint of its id and hash. Returns null when the last
      * checkpoint of the table already seals it.
      *
-     * @throws \LogicException             without signing key: anyone could write an unsigned seal
+     * @throws \LogicException             without signing key (anyone could write an unsigned seal), or while an
+     *                                     adoption is in progress
      * @throws CheckpointDispatchException when a listener of CheckpointCreatedEvent fails: the checkpoint is stored
      */
     public function seal(string $auditTable): ?Checkpoint
@@ -350,6 +359,7 @@ final readonly class IntegrityManager
      * @param callable(Connection, string, ?Checkpoint): ?Checkpoint $build receives the head and the last checkpoint
      *
      * @throws InvalidArgumentException    when $build refuses
+     * @throws \LogicException             while an adoption of the old entries of the table is in progress
      * @throws CheckpointDispatchException when a listener fails: the checkpoint is stored
      */
     private function write(string $auditTable, callable $build): ?Checkpoint
@@ -358,8 +368,13 @@ final readonly class IntegrityManager
         $checkpoint = $connection->transactional(function (Connection $connection) use ($auditTable, $build): ?Checkpoint {
             $chainHeads = $this->provider->newChainHeads();
             $chainHeads->lock($connection, [$auditTable]);
-            $head = $connection->fetchOne(\sprintf('SELECT hash FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
-            \assert(\is_string($head));
+            $row = $connection->fetchAssociative(\sprintf('SELECT hash, adoption FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]);
+            \assert(\is_array($row) && \is_string($row['hash']));
+            $head = $row['hash'];
+            // the hashes an adoption is rewriting: a checkpoint would name hashes about to change
+            if (null !== $row['adoption']) {
+                throw new \LogicException(\sprintf('An adoption of the old entries of "%s" is in progress: run audit:integrity:adopt again to finish it, then write its checkpoints.', $auditTable));
+            }
 
             $checkpoints = $this->getCheckpoints($auditTable);
             $last = [] === $checkpoints ? null : $checkpoints[array_key_last($checkpoints)];
