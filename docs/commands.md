@@ -472,7 +472,8 @@ be sealed is reported and does not stop the others, and so is a table whose chec
 `CheckpointCreatedEvent` listener failed (it is listed with its checkpoint); the command then exits with a failure.
 With `integrity_timestamp_authorities`, each checkpoint of the table without a timestamp of an authority is then
 timestamped (see [Timestamps](providers/doctrine/integrity.md#-timestamps)); an authority that fails makes the
-command exit with a failure, the next run tries again.
+command exit with a failure, the next run tries again, and so does a checkpoint that does not verify (it is not
+timestamped: run `audit:verify`).
 
 ### Usage
 

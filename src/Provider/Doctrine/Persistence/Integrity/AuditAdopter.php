@@ -104,6 +104,10 @@ final readonly class AuditAdopter
             } while (\count($rows) === $batchSize);
         }
 
+        // on a resumed run, the old entries that the interrupted one chained, before the first old entry left: checked
+        // as a chain from the genesis, so that the run does not go on after entries changed meanwhile
+        $previous = $this->chainedOldEntries($connection, $auditTable, ($firstOld ?? $lastOld + 1) - 1, $batchSize);
+
         if ($dryRun) {
             return [$old, $toLink];
         }
@@ -127,8 +131,6 @@ final readonly class AuditAdopter
             });
         }
 
-        // the entries chained by an interrupted run, before the first old entry left
-        $previous = $this->hashBefore($connection, $auditTable, $firstOld ?? $lastOld + 1) ?? EntryHasher::GENESIS;
         if (null !== $firstOld) {
             $after = $firstOld - 1;
             do {
@@ -279,12 +281,7 @@ final readonly class AuditAdopter
                     break 2;
                 }
 
-                $hash = \is_string($row['hash'] ?? null) ? mb_trim($row['hash']) : '';
-                $previous = \is_string($row['previous_hash'] ?? null) ? mb_trim($row['previous_hash']) : '';
-                if ($previous !== $expected || $this->hash($row, $previous, $auditTable) !== $hash) {
-                    throw new \LogicException(\sprintf('The chain of "%s" is broken at entry #%s: run audit:verify, adopting would hide it.', $auditTable, self::int($row['id']) ?? '?'));
-                }
-
+                $hash = $this->follows($row, $expected, $auditTable) ?? throw new \LogicException(\sprintf('The chain of "%s" is broken at entry #%s: run audit:verify, adopting would hide it.', $auditTable, self::int($row['id']) ?? '?'));
                 if (null !== $each) {
                     $each($row);
                 }
@@ -359,13 +356,39 @@ final readonly class AuditAdopter
     }
 
     /**
-     * The hash of the entry before $id, null when there is none (or it is not chained).
+     * Checks the entries up to $lastId (the old entries chained by an interrupted run) as a chain from the genesis, and
+     * returns the hash of the last one: the genesis when there is none.
+     *
+     * @throws \LogicException when they were changed since they were chained
      */
-    private function hashBefore(Connection $connection, string $auditTable, int $id): ?string
+    private function chainedOldEntries(Connection $connection, string $auditTable, int $lastId, int $batchSize): string
     {
-        $hash = $connection->fetchOne($connection->getDatabasePlatform()->modifyLimitQuery(\sprintf('SELECT hash FROM %s WHERE id < ? ORDER BY id DESC', $auditTable), 1), [$id], [ParameterType::INTEGER]);
+        $expected = EntryHasher::GENESIS;
+        $after = 0;
+        do {
+            $rows = $this->rows($connection, $auditTable, $after, $lastId, $batchSize);
+            foreach ($rows as $row) {
+                $expected = $this->follows($row, $expected, $auditTable) ?? throw new \LogicException(\sprintf('The old entries of "%s" chained by the interrupted adoption were changed (at entry #%s): run audit:verify, then audit:integrity:adopt --abandon.', $auditTable, self::int($row['id']) ?? '?'));
+                $after = (int) self::int($row['id']);
+            }
+        } while (\count($rows) === $batchSize);
 
-        return \is_string($hash) && EntryHasher::isHash(mb_trim($hash)) ? mb_trim($hash) : null;
+        return $expected;
+    }
+
+    /**
+     * The hash of an entry chained after $expected whose content gives its hash, null otherwise.
+     *
+     * @param array<string, mixed> $row
+     *
+     * @throws \LogicException when the entry cannot be read
+     */
+    private function follows(array $row, string $expected, string $auditTable): ?string
+    {
+        $hash = \is_string($row['hash'] ?? null) ? mb_trim($row['hash']) : '';
+        $previous = \is_string($row['previous_hash'] ?? null) ? mb_trim($row['previous_hash']) : '';
+
+        return $previous === $expected && $this->hash($row, $previous, $auditTable) === $hash ? $hash : null;
     }
 
     /**
