@@ -26,7 +26,8 @@ one transaction, nothing to clean up after a rollback (see the transactions sect
 > A [chained](integrity.md) audit table is always stored on the connection of the entity manager it audits: the provider
 > refuses a storage mapper that stores it elsewhere. Chain the entities whose history is evidence and keep their audit
 > tables in the application database (with their own permissions, and the checkpoints sent outside of it), and store
-> the others in the dedicated one. See
+> the others in the dedicated one. Two storages, each on the connection it audits, can both hold chained tables, but
+> not two chained tables of the same name: the schema update refuses it. See
 > [Integrity and a dedicated storage](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#integrity-and-a-dedicated-storage).
 
 ## 🏗️ Overview

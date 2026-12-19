@@ -62,7 +62,8 @@ final readonly class IntegrityManager
      *
      * @return array<string, array{Connection, list<string>}>
      *
-     * @throws InvalidArgumentException when one of the given entities has no chained audit table
+     * @throws InvalidArgumentException when one of the given entities has no chained audit table, or when two storages
+     *                                  have a chained audit table of the same name
      */
     public function getChainedTables(array $entities = []): array
     {
@@ -77,7 +78,12 @@ final readonly class IntegrityManager
                     continue;
                 }
 
-                $tables[$auditTable] ??= [$this->provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection(), []];
+                $connection = $this->provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
+                if (isset($tables[$auditTable]) && $tables[$auditTable][0] !== $connection) {
+                    throw new InvalidArgumentException(\sprintf('"%s" and "%s" have a chained audit table of the same name, "%s", in two storages: the integrity commands, the checkpoints and their anchored copy name a chained table by its name alone. Rename the table of one of them.', $tables[$auditTable][1][0], $entity, $auditTable));
+                }
+
+                $tables[$auditTable] ??= [$connection, []];
                 $tables[$auditTable][1][] = $entity;
             }
         }

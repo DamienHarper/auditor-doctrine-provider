@@ -11,6 +11,7 @@ use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\PlatformHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
+use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Provider\Doctrine\Service\StorageService;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Schema\SchemaManagerTest;
@@ -183,8 +184,11 @@ final readonly class SchemaManager
         // Collect auditable entities from auditing entity managers
         $repository = $this->collectAuditableEntities();
 
-        // entities sharing an audit table must agree on its chaining: refused before any statement is computed
-        $configuration->getChainedAuditTables();
+        // entities sharing an audit table must agree on its chaining, and two storages cannot have a chained audit table
+        // of the same name: refused before any statement is computed
+        if ($configuration->hasIntegrity()) {
+            new IntegrityManager($this->provider)->getChainedTables();
+        }
 
         // Compute and collect SQL queries
         $sqls = [];

@@ -1,0 +1,141 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity;
+
+use DH\Auditor\Exception\InvalidArgumentException;
+use DH\Auditor\Integrity\Checkpoint;
+use DH\Auditor\Integrity\KeyPair;
+use DH\Auditor\Integrity\Violation;
+use DH\Auditor\Integrity\ViolationKind;
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\DoctrineProvider;
+use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
+use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
+use DH\Auditor\Provider\Doctrine\Service\AuditingService;
+use DH\Auditor\Provider\Doctrine\Service\StorageService;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\HomonymStorage\Author as HomonymAuthor;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\SecondStorage\Writer;
+use DH\Auditor\Tests\Provider\Doctrine\Traits\DoctrineProviderTrait;
+use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Tools\SchemaTool;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Chained audit tables stored by two storages, each on the connection of the entity manager it audits.
+ *
+ * @internal
+ */
+#[Small]
+final class MultipleStoragesTest extends TestCase
+{
+    use DoctrineProviderTrait;
+
+    private DoctrineProvider $provider;
+
+    private EntityManagerInterface $first;
+
+    private EntityManagerInterface $second;
+
+    public function testEachStorageKeepsTheChainsAndCheckpointsOfItsTables(): void
+    {
+        $this->build(__DIR__.'/../../Fixtures/Integrity/SecondStorage', Writer::class);
+        new SchemaManager($this->provider)->updateAuditSchema();
+
+        $this->first->persist(new Author()->setFullname('John Doe')->setEmail('john@example.com'));
+        $this->first->flush();
+        $this->second->persist(new Writer()->setName('Jane Doe'));
+        $this->second->flush();
+
+        $manager = new IntegrityManager($this->provider);
+        $tables = $manager->getChainedTables();
+        $this->assertSame(['author_audit', 'writer_audit'], array_keys($tables));
+        $this->assertSame($this->first->getConnection(), $tables['author_audit'][0]);
+        $this->assertSame($this->second->getConnection(), $tables['writer_audit'][0]);
+
+        $this->assertInstanceOf(Checkpoint::class, $manager->seal('author_audit'));
+        $this->assertInstanceOf(Checkpoint::class, $manager->seal('writer_audit'));
+        $this->assertTrue($manager->verify('author_audit')->isValid());
+        $this->assertTrue($manager->verify('writer_audit')->isValid());
+
+        $configuration = $this->configuration();
+        foreach ([['author_audit', $this->first], ['writer_audit', $this->second]] as [$table, $entityManager]) {
+            $connection = $entityManager->getConnection();
+            $this->assertSame([$table], $connection->fetchFirstColumn('SELECT audit_table FROM '.$configuration->getChainTableName()));
+            $this->assertSame([$table], $connection->fetchFirstColumn('SELECT audit_table FROM '.$configuration->getCheckpointTableName()));
+        }
+
+        $this->second->getConnection()->executeStatement("UPDATE writer_audit SET diffs = '{}'");
+        $report = $manager->verify('writer_audit');
+        $this->assertSame([ViolationKind::ModifiedEntry], array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $report->getViolations()));
+        $this->assertTrue($manager->verify('author_audit')->isValid());
+    }
+
+    public function testChainedTablesOfTheSameNameInTwoStoragesAreRefused(): void
+    {
+        $this->build(__DIR__.'/../../Fixtures/Integrity/HomonymStorage', HomonymAuthor::class);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(\sprintf('"%s" and "%s" have a chained audit table of the same name, "author_audit", in two storages', Author::class, HomonymAuthor::class));
+
+        new IntegrityManager($this->provider)->getChainedTables();
+    }
+
+    public function testTheSchemaUpdateRefusesChainedTablesOfTheSameNameInTwoStorages(): void
+    {
+        $this->build(__DIR__.'/../../Fixtures/Integrity/HomonymStorage', HomonymAuthor::class);
+
+        try {
+            new SchemaManager($this->provider)->updateAuditSchema();
+            $this->fail('The schema update should have been refused.');
+        } catch (InvalidArgumentException $exception) {
+            $this->assertStringContainsString('in two storages', $exception->getMessage());
+        }
+
+        $this->assertFalse($this->first->getConnection()->createSchemaManager()->tablesExist(['author_audit']));
+        $this->assertFalse($this->second->getConnection()->createSchemaManager()->tablesExist(['author_audit']));
+    }
+
+    /**
+     * Two entity managers, each audited and stored on its own database: the Blog entities on the first, $entity on
+     * the second.
+     */
+    private function build(string $path, string $entity): void
+    {
+        $auditor = $this->createAuditor();
+        $this->provider = new DoctrineProvider($this->createProviderConfiguration([
+            'integrity' => true,
+            'integrity_signing_key' => KeyPair::generate()->secretKey,
+        ]));
+
+        $attributes = __DIR__.'/../../../../../src/Provider/Doctrine/Auditing/Attribute';
+        $id = uniqid('', true);
+        $this->first = $this->createEntityManager([$attributes, __DIR__.'/../../Fixtures/Entity/Standard/Blog'], 'integrity_first_'.$id, ['driver' => 'pdo_sqlite', 'memory' => true]);
+        $this->second = $this->createEntityManager([$attributes, $path], 'integrity_second_'.$id, ['driver' => 'pdo_sqlite', 'memory' => true]);
+        foreach (['first' => $this->first, 'second' => $this->second] as $name => $entityManager) {
+            $this->provider->registerStorageService(new StorageService($name, $entityManager));
+            $this->provider->registerAuditingService(new AuditingService($name, $entityManager));
+            new SchemaTool($entityManager)->createSchema($entityManager->getMetadataFactory()->getAllMetadata());
+        }
+
+        $auditor->registerProvider($this->provider);
+        $this->configuration()->setStorageMapper(
+            static fn (string $class, array $services): StorageService => $services[$entity === $class ? 'second' : 'first']
+        );
+        $this->configuration()->setEntities([
+            Author::class => ['enabled' => true],
+            $entity => ['enabled' => true],
+        ]);
+    }
+
+    private function configuration(): Configuration
+    {
+        $configuration = $this->provider->getConfiguration();
+        $this->assertInstanceOf(Configuration::class, $configuration);
+
+        return $configuration;
+    }
+}
