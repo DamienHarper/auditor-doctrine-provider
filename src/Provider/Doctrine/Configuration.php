@@ -450,11 +450,14 @@ final class Configuration implements ConfigurationInterface
     }
 
     /**
-     * Verifies the timestamps of the checkpoints against the trusted certificates; null without ext-openssl.
+     * Verifies the timestamps of the checkpoints against the trusted certificates; null without ext-openssl, unless
+     * trusted certificates are configured: they are never skipped.
+     *
+     * @throws \LogicException when trusted certificates are configured without ext-openssl
      */
     public function getTimestampVerifier(): ?TimestampVerifier
     {
-        return \extension_loaded('openssl') ? new TimestampVerifier($this->timestampTrustedCertificates, $this->timestampUntrustedCertificates) : null;
+        return [] !== $this->timestampTrustedCertificates || \extension_loaded('openssl') ? new TimestampVerifier($this->timestampTrustedCertificates, $this->timestampUntrustedCertificates) : null;
     }
 
     /**
