@@ -382,13 +382,7 @@ final readonly class IntegrityManager
      */
     private static function mayBeAnAdoptionRace(IntegrityReport $report): bool
     {
-        foreach ($report->getViolations() as $violation) {
-            if (\in_array($violation->kind, [ViolationKind::BrokenLink, ViolationKind::HeadMismatch, ViolationKind::UnchainedEntry], true)) {
-                return true;
-            }
-        }
-
-        return false;
+        return array_any($report->getViolations(), static fn (Violation $violation): bool => \in_array($violation->kind, [ViolationKind::BrokenLink, ViolationKind::HeadMismatch, ViolationKind::UnchainedEntry], true));
     }
 
     /**

@@ -1183,7 +1183,7 @@ final class IntegrityManagerTest extends TestCase
 
         foreach ([
             'seal' => static fn (): ?Checkpoint => $manager->seal($table),
-            'redaction' => static fn (): ?Checkpoint => $manager->recordRedaction($table, (int) $rows[1]['id']),
+            'redaction' => static fn (): Checkpoint => $manager->recordRedaction($table, (int) $rows[1]['id']),
         ] as $kind => $write) {
             try {
                 $write();
@@ -1495,7 +1495,7 @@ final class IntegrityManagerTest extends TestCase
         }
 
         $this->assertSame([2, 2], $statements);
-        $this->assertSame(\count($before) - 3, \count(array_filter($this->rows(Author::class), static fn (array $row): bool => null !== $row['hash'])), 'The entries since the activation are left chained.');
+        $this->assertCount(\count($before) - 3, array_filter($this->rows(Author::class), static fn (array $row): bool => null !== $row['hash']), 'The entries since the activation are left chained.');
 
         try {
             $manager->abandonAdoption($table, 0);

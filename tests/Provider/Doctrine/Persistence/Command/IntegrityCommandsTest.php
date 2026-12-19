@@ -437,7 +437,7 @@ final class IntegrityCommandsTest extends TestCase
         $this->writeAuthors();
         $this->connection()->executeStatement(\sprintf("UPDATE %s SET created_at = '2026-01-01 00:00:00'", $this->auditTable(Author::class)));
         $this->connection()->executeStatement(\sprintf("INSERT INTO %s (schema_version, type, object_id, diffs, created_at) VALUES (2, 'insert', '1', '{}', '2026-01-01 00:00:00')", $this->auditTable(Post::class)));
-        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (CheckpointCreatedEvent $event): void {
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (CheckpointCreatedEvent $event): never {
             throw new \RuntimeException('Unreachable storage.');
         });
         $tester = new CommandTester(new CleanAuditLogsCommand()->setAuditor($this->provider->getAuditor()));
@@ -464,7 +464,7 @@ final class IntegrityCommandsTest extends TestCase
     public function testAnAdoptedTableWhoseSealIsNotPublishedIsListedWithItsCheckpoint(): void
     {
         $this->writeAuthors();
-        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (): void {
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (): never {
             throw new \RuntimeException('Unreachable storage.');
         });
         $tester = new CommandTester($this->adoptCommand());
