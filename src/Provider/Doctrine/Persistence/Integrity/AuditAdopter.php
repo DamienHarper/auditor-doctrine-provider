@@ -109,7 +109,7 @@ final readonly class AuditAdopter
         }
 
         if (null === $adoption) {
-            $connection->transactional(function (Connection $connection) use ($auditTable, $firstOld, $lastOld): void {
+            $connection->transactional(function (Connection $connection) use ($auditTable, $lastOld): void {
                 $this->provider->newChainHeads()->lock($connection, [$auditTable]);
                 // a checkpoint written since the check above, or an adoption started by another process
                 $this->assertNoCheckpoint($connection, $auditTable);
@@ -117,8 +117,9 @@ final readonly class AuditAdopter
                     throw new \LogicException(\sprintf('An adoption of the old entries of "%s" was started by another process meanwhile: run the command again once it is finished.', $auditTable));
                 }
 
-                // or one finished meanwhile: it chained the old entries, and linked the others after them
-                if (false !== $connection->fetchOne(\sprintf('SELECT 1 FROM %s WHERE id = ? AND hash IS NOT NULL', $auditTable), [$firstOld], [ParameterType::INTEGER])) {
+                // or one finished meanwhile: it chained the old entries, the last one included (the first one left, read
+                // after the last, can be none by then), and linked the others after them
+                if (false !== $connection->fetchOne(\sprintf('SELECT 1 FROM %s WHERE id = ? AND hash IS NOT NULL', $auditTable), [$lastOld], [ParameterType::INTEGER])) {
                     throw new \LogicException(\sprintf('The old entries of "%s" were adopted by another process meanwhile: run audit:verify to check its chain.', $auditTable));
                 }
 

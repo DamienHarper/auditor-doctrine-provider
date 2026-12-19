@@ -1117,13 +1117,14 @@ final class IntegrityManagerTest extends TestCase
             $this->markTestSkipped('The other process is played by an SQLite trigger.');
         }
 
-        $this->insertUnchainedEntry(Author::class);
+        $this->insertUnchainedEntry(Author::class, 'PT2M');
+        $this->insertUnchainedEntry(Author::class, 'PT1M');
         $this->writeBlog();
         $table = $this->auditTable(Author::class);
         $chain = $this->configuration()->getChainTableName();
         // the other process chains the old entries, links the others and clears its adoption while this one waits for
-        // the head
-        $this->connection()->executeStatement(\sprintf("CREATE TRIGGER finished AFTER UPDATE OF hash ON %s WHEN NEW.adoption IS NULL BEGIN UPDATE %s SET hash = 'adopted' WHERE hash IS NULL; END", $chain, $table));
+        // the head; the last old entry tells it (the first one left, read after it, may be none by then)
+        $this->connection()->executeStatement(\sprintf("CREATE TRIGGER finished AFTER UPDATE OF hash ON %s WHEN NEW.adoption IS NULL BEGIN UPDATE %s SET hash = 'adopted' WHERE hash IS NULL AND id = (SELECT MAX(id) FROM %s WHERE hash IS NULL); END", $chain, $table, $table));
 
         try {
             new IntegrityManager($this->provider)->adopt($table);
