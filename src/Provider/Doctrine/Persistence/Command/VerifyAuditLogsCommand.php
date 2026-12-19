@@ -100,11 +100,18 @@ final class VerifyAuditLogsCommand extends Command
 
         $reports = [];
         foreach (array_keys($tables) as $auditTable) {
-            $report = $manager->verify($auditTable, (bool) $input->getOption('from-last-seal'), $anchored);
-            if ($unreadable) {
-                $report->add(new Violation(ViolationKind::AnchorUnavailable, \sprintf('The anchored copy "%s" cannot be read: the table was verified without it.', $anchor)));
-            } elseif ($log instanceof NdjsonCheckpointLog && null === $anchored && [] !== $manager->getCheckpoints($auditTable)) {
-                $report->add(new Violation(ViolationKind::AnchorUnavailable, \sprintf('The anchored copy "%s" does not exist, although the table has checkpoints: they were never published, or the copy was deleted.', $anchor)));
+            try {
+                $report = $manager->verify($auditTable, (bool) $input->getOption('from-last-seal'), $anchored);
+                if ($unreadable) {
+                    $report->add(new Violation(ViolationKind::AnchorUnavailable, \sprintf('The anchored copy "%s" cannot be read: the table was verified without it.', $anchor)));
+                } elseif ($log instanceof NdjsonCheckpointLog && null === $anchored && [] !== $manager->getCheckpoints($auditTable)) {
+                    $report->add(new Violation(ViolationKind::AnchorUnavailable, \sprintf('The anchored copy "%s" does not exist, although the table has checkpoints: they were never published, or the copy was deleted.', $anchor)));
+                }
+            } catch (\Throwable $throwable) {
+                // a table that cannot be verified does not stop the others: it is reported as unverifiable
+                $io->getErrorStyle()->error(\sprintf('The audit table "%s" could not be verified: %s', $auditTable, $throwable->getMessage()));
+                $report = new IntegrityReport($auditTable);
+                $report->add(new Violation(ViolationKind::Unverifiable, \sprintf('The table could not be verified: %s', $throwable->getMessage())));
             }
 
             $reports[] = $report;

@@ -443,7 +443,7 @@ php bin/console audit:verify [<entities>...] [--from-last-seal] [--anchor=FILE] 
 | Code | Meaning |
 |------|---------|
 | 0    | Every chain is intact (notices, such as entries written before the table was chained, do not count) |
-| 1    | A finding: a modified, deleted, inserted or unchained entry, a broken or unsigned checkpoint…; or an anchored copy that cannot be read (the tables are verified without it), or that does not exist although a table has checkpoints (`anchor_unavailable`) |
+| 1    | A finding: a modified, deleted, inserted or unchained entry, a broken or unsigned checkpoint…; or an anchored copy that cannot be read (the tables are verified without it), or that does not exist although a table has checkpoints (`anchor_unavailable`); or a table that cannot be verified (`unverifiable`: the others are verified) |
 | 2    | Invalid `--format` |
 
 ```bash

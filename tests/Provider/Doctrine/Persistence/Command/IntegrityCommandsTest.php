@@ -9,6 +9,7 @@ use DH\Auditor\Integrity\Anchor\NdjsonCheckpointLog;
 use DH\Auditor\Integrity\KeyPair;
 use DH\Auditor\Integrity\Timestamp\Timestamp;
 use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
+use DH\Auditor\Integrity\ViolationKind;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\AdoptAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CleanAuditLogsCommand;
@@ -79,6 +80,40 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertTrue($report['valid']);
         $this->assertCount(1, $report['tables']);
         $this->assertSame(2, $report['tables'][0]['entries']);
+    }
+
+    public function testATableThatCannotBeVerifiedDoesNotStopTheOthers(): void
+    {
+        // the posts chained too
+        $this->tearDown();
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration(['integrity_signing_key' => self::keyPair()->secretKey]));
+        $this->provider->getConfiguration()->setEntities([
+            Author::class => ['enabled' => true, 'integrity' => true],
+            Post::class => ['enabled' => true, 'integrity' => true],
+        ]);
+        $this->setupEntitySchemas();
+        $this->setupAuditSchemas();
+        $this->writeAuthors();
+        // the audit table of the authors, verified first, is gone
+        $this->connection()->executeStatement('DROP TABLE '.$this->auditTable(Author::class));
+        $tester = new CommandTester($this->verifyCommand());
+        $error = \sprintf('The audit table "%s" could not be verified:', $this->auditTable(Author::class));
+
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString($error, self::flat($tester->getErrorOutput()));
+        $this->assertStringContainsString('The chain is intact.', $tester->getDisplay(), 'The other tables are verified.');
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString($error, self::flat($tester->getErrorOutput()));
+        $report = json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($report);
+        $this->assertFalse($report['valid']);
+        // reported as unverifiable, so that a monitoring reading the report alerts
+        $this->assertSame([$this->auditTable(Author::class), $this->auditTable(Post::class)], array_column($report['tables'], 'table'));
+        $this->assertFalse($report['tables'][0]['valid']);
+        $this->assertSame(ViolationKind::Unverifiable->value, $report['tables'][0]['violations'][0]['kind']);
+        $this->assertStringStartsWith('The table could not be verified: ', $report['tables'][0]['violations'][0]['message']);
+        $this->assertTrue($report['tables'][1]['valid']);
     }
 
     public function testVerifyRefusesAnUnknownFormatAndAnEntityNotChained(): void
