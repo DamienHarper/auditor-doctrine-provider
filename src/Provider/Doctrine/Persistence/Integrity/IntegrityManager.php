@@ -63,32 +63,13 @@ final readonly class IntegrityManager
      * @return array<string, array{Connection, list<string>}>
      *
      * @throws InvalidArgumentException when one of the given entities has no chained audit table, or when two storages
-     *                                  have a chained audit table of the same name
+     *                                  have one of the chained audit tables returned
      */
     public function getChainedTables(array $entities = []): array
     {
-        $schemaManager = new SchemaManager($this->provider);
-        $tables = [];
-        foreach ($schemaManager->collectAuditableEntities() as $classes) {
-            \assert(\is_array($classes));
-            foreach (array_keys($classes) as $entity) {
-                $entity = (string) $entity;
-                $auditTable = $schemaManager->resolveAuditTableName($entity, $this->configuration);
-                if (null === $auditTable || !$this->configuration->isChainedAuditTable($auditTable)) {
-                    continue;
-                }
-
-                $connection = $this->provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
-                if (isset($tables[$auditTable]) && $tables[$auditTable][0] !== $connection) {
-                    throw new InvalidArgumentException(\sprintf('"%s" and "%s" have a chained audit table of the same name, "%s", in two storages: the integrity commands, the checkpoints and their anchored copy name a chained table by its name alone. Rename the table of one of them.', $tables[$auditTable][1][0], $entity, $auditTable));
-                }
-
-                $tables[$auditTable] ??= [$connection, []];
-                $tables[$auditTable][1][] = $entity;
-            }
-        }
-
+        [$tables, $clashes] = $this->collectChainedTables();
         if ([] === $entities) {
+            self::assertNoClash($clashes, array_keys($tables));
             ksort($tables, SORT_STRING);
 
             return $tables;
@@ -104,6 +85,7 @@ final readonly class IntegrityManager
             $selected += $found;
         }
 
+        self::assertNoClash($clashes, array_keys($selected));
         ksort($selected, SORT_STRING);
 
         return $selected;
@@ -383,6 +365,56 @@ final readonly class IntegrityManager
     }
 
     /**
+     * The chained audit tables by name, and the names that two storages both have, with an entity of each.
+     *
+     * @return array{array<string, array{Connection, list<string>}>, array<string, array{string, string}>}
+     */
+    private function collectChainedTables(): array
+    {
+        $schemaManager = new SchemaManager($this->provider);
+        $tables = [];
+        $clashes = [];
+        foreach ($schemaManager->collectAuditableEntities() as $classes) {
+            \assert(\is_array($classes));
+            foreach (array_keys($classes) as $entity) {
+                $entity = (string) $entity;
+                $auditTable = $schemaManager->resolveAuditTableName($entity, $this->configuration);
+                if (null === $auditTable || !$this->configuration->isChainedAuditTable($auditTable)) {
+                    continue;
+                }
+
+                $connection = $this->provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
+                if (isset($tables[$auditTable]) && $tables[$auditTable][0] !== $connection) {
+                    $clashes[$auditTable] ??= [$tables[$auditTable][1][0], $entity];
+                }
+
+                $tables[$auditTable] ??= [$connection, []];
+                $tables[$auditTable][1][] = $entity;
+            }
+        }
+
+        return [$tables, $clashes];
+    }
+
+    /**
+     * Refuses a chained table that two storages both have: the integrity commands, the checkpoints and their anchored
+     * copy name a chained table by its name alone.
+     *
+     * @param array<string, array{string, string}> $clashes
+     * @param list<string>                         $auditTables
+     *
+     * @throws InvalidArgumentException
+     */
+    private static function assertNoClash(array $clashes, array $auditTables): void
+    {
+        foreach ($auditTables as $auditTable) {
+            if (isset($clashes[$auditTable])) {
+                throw new InvalidArgumentException(\sprintf('"%s" and "%s" have a chained audit table of the same name, "%s", in two storages: the integrity commands, the checkpoints and their anchored copy name a chained table by its name alone. Rename the table of one of them before turning integrity on.', $clashes[$auditTable][0], $clashes[$auditTable][1], $auditTable));
+            }
+        }
+    }
+
+    /**
      * Whether the report has a violation that an adoption chaining, linking or unchaining entries during the
      * verification can cause.
      */
@@ -572,10 +604,12 @@ final readonly class IntegrityManager
 
     private function connection(string $auditTable): Connection
     {
-        $tables = $this->getChainedTables();
+        [$tables, $clashes] = $this->collectChainedTables();
         if (!isset($tables[$auditTable])) {
             throw new InvalidArgumentException(\sprintf('"%s" is not a chained audit table.', $auditTable));
         }
+
+        self::assertNoClash($clashes, [$auditTable]);
 
         return $tables[$auditTable][0];
     }

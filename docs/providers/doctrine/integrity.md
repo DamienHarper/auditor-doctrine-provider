@@ -108,7 +108,9 @@ The audit table must be stored on the connection of the entity manager it audits
 [storage mapper](multi-database.md) that stores it elsewhere, its entries would be written outside of the audited
 transaction, and the provider refuses to chain them. Several storages, each on the connection it audits, each keep
 the chain heads and the checkpoints of their own tables; two of them cannot have a chained audit table of the same
-name, which the schema update and the integrity commands refuse: rename the table of one of the two entities.
+name: the schema update refuses it, and so does each integrity command for that table (the others are still
+served). Rename the table of one of the two entities before turning integrity on. Two connections count as two
+storages, even to one database.
 
 ## ✍️ Signed checkpoints
 

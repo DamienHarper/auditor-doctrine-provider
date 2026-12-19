@@ -16,9 +16,11 @@ use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Provider\Doctrine\Service\StorageService;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\HomonymStorage\Author as HomonymAuthor;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\SecondStorage\Writer;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\DoctrineProviderTrait;
+use Doctrine\DBAL\Exception as DBALException;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use PHPUnit\Framework\Attributes\Small;
@@ -84,6 +86,32 @@ final class MultipleStoragesTest extends TestCase
         new IntegrityManager($this->provider)->getChainedTables();
     }
 
+    public function testTheOtherChainedTablesAreNotRefused(): void
+    {
+        $this->build(__DIR__.'/../../Fixtures/Integrity/HomonymStorage', HomonymAuthor::class, [Post::class]);
+        $manager = new IntegrityManager($this->provider);
+
+        $this->assertSame(['post_audit'], array_keys($manager->getChainedTables([Post::class])));
+
+        try {
+            $manager->getChainedTables([HomonymAuthor::class]);
+            $this->fail('The table of the same name should have been refused.');
+        } catch (InvalidArgumentException $exception) {
+            $this->assertStringContainsString('in two storages', $exception->getMessage());
+        }
+
+        try {
+            $manager->verify('author_audit');
+            $this->fail('The table of the same name should have been refused.');
+        } catch (InvalidArgumentException $exception) {
+            $this->assertStringContainsString('in two storages', $exception->getMessage());
+        }
+
+        // without its audit tables (the schema update is refused), but not refused
+        $this->expectException(DBALException::class);
+        $manager->verify('post_audit');
+    }
+
     public function testTheSchemaUpdateRefusesChainedTablesOfTheSameNameInTwoStorages(): void
     {
         $this->build(__DIR__.'/../../Fixtures/Integrity/HomonymStorage', HomonymAuthor::class);
@@ -103,7 +131,10 @@ final class MultipleStoragesTest extends TestCase
      * Two entity managers, each audited and stored on its own database: the Blog entities on the first, $entity on
      * the second.
      */
-    private function build(string $path, string $entity): void
+    /**
+     * @param list<class-string> $others more entities of the first entity manager
+     */
+    private function build(string $path, string $entity, array $others = []): void
     {
         $auditor = $this->createAuditor();
         $this->provider = new DoctrineProvider($this->createProviderConfiguration([
@@ -125,10 +156,7 @@ final class MultipleStoragesTest extends TestCase
         $this->configuration()->setStorageMapper(
             static fn (string $class, array $services): StorageService => $services[$entity === $class ? 'second' : 'first']
         );
-        $this->configuration()->setEntities([
-            Author::class => ['enabled' => true],
-            $entity => ['enabled' => true],
-        ]);
+        $this->configuration()->setEntities(array_fill_keys([Author::class, $entity, ...$others], ['enabled' => true]));
     }
 
     private function configuration(): Configuration
