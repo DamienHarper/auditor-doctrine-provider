@@ -56,20 +56,19 @@ final readonly class IntegrityManager
 
     /**
      * The chained audit tables, with their storage connection and their entities, by table name; restricted to the
-     * tables of the given entities (FQCN) when there are some.
+     * tables of the given entities (FQCN) when there are some. A name that two storages both have is listed once, with
+     * the connection of the first: the methods that read the table refuse it (see assertDistinctTableNames()).
      *
      * @param list<string> $entities
      *
      * @return array<string, array{Connection, list<string>}>
      *
-     * @throws InvalidArgumentException when one of the given entities has no chained audit table, or when two storages
-     *                                  have one of the chained audit tables returned
+     * @throws InvalidArgumentException when one of the given entities has no chained audit table
      */
     public function getChainedTables(array $entities = []): array
     {
-        [$tables, $clashes] = $this->collectChainedTables();
+        [$tables] = $this->collectChainedTables();
         if ([] === $entities) {
-            self::assertNoClash($clashes, array_keys($tables));
             ksort($tables, SORT_STRING);
 
             return $tables;
@@ -85,7 +84,6 @@ final readonly class IntegrityManager
             $selected += $found;
         }
 
-        self::assertNoClash($clashes, array_keys($selected));
         ksort($selected, SORT_STRING);
 
         return $selected;
@@ -365,14 +363,29 @@ final readonly class IntegrityManager
     }
 
     /**
-     * The chained audit tables by name, and the names that two storages both have, with an entity of each.
+     * Refuses a chained audit table that two storages both have (names compared without case), or any such table
+     * without $auditTable: the integrity commands, the checkpoints and their anchored copy name a chained table by its
+     * name alone. Called by the schema update and by each method that reads a table.
      *
-     * @return array{array<string, array{Connection, list<string>}>, array<string, array{string, string}>}
+     * @throws InvalidArgumentException
+     */
+    public function assertDistinctTableNames(?string $auditTable = null): void
+    {
+        [, $clashes] = $this->collectChainedTables();
+        self::assertNoClash($clashes, null === $auditTable ? array_keys($clashes) : [mb_strtolower($auditTable)]);
+    }
+
+    /**
+     * The chained audit tables by name, and the names that two storages both have (lowercased, with a entity of
+     * each).
+     *
+     * @return array{array<string, array{Connection, list<string>}>, array<string, array{string, string, string}>}
      */
     private function collectChainedTables(): array
     {
         $schemaManager = new SchemaManager($this->provider);
         $tables = [];
+        $firsts = [];
         $clashes = [];
         foreach ($schemaManager->collectAuditableEntities() as $classes) {
             \assert(\is_array($classes));
@@ -384,9 +397,13 @@ final readonly class IntegrityManager
                 }
 
                 $connection = $this->provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
-                if (isset($tables[$auditTable]) && $tables[$auditTable][0] !== $connection) {
-                    $clashes[$auditTable] ??= [$tables[$auditTable][1][0], $entity];
+                // the checkpoints and their anchored copy compare the names without case
+                $key = mb_strtolower($auditTable);
+                if (isset($firsts[$key]) && $firsts[$key][0] !== $connection) {
+                    $clashes[$key] ??= [$firsts[$key][1], $entity, $auditTable];
                 }
+
+                $firsts[$key] ??= [$connection, $entity];
 
                 $tables[$auditTable] ??= [$connection, []];
                 $tables[$auditTable][1][] = $entity;
@@ -397,19 +414,16 @@ final readonly class IntegrityManager
     }
 
     /**
-     * Refuses a chained table that two storages both have: the integrity commands, the checkpoints and their anchored
-     * copy name a chained table by its name alone.
-     *
-     * @param array<string, array{string, string}> $clashes
-     * @param list<string>                         $auditTables
+     * @param array<string, array{string, string, string}> $clashes
+     * @param list<string>                                 $keys    lowercased names
      *
      * @throws InvalidArgumentException
      */
-    private static function assertNoClash(array $clashes, array $auditTables): void
+    private static function assertNoClash(array $clashes, array $keys): void
     {
-        foreach ($auditTables as $auditTable) {
-            if (isset($clashes[$auditTable])) {
-                throw new InvalidArgumentException(\sprintf('"%s" and "%s" have a chained audit table of the same name, "%s", in two storages: the integrity commands, the checkpoints and their anchored copy name a chained table by its name alone. Rename the table of one of them before turning integrity on.', $clashes[$auditTable][0], $clashes[$auditTable][1], $auditTable));
+        foreach ($keys as $key) {
+            if (isset($clashes[$key])) {
+                throw new InvalidArgumentException(\sprintf('"%s" and "%s" have a chained audit table of the same name, "%s", in two storages: the integrity commands, the checkpoints and their anchored copy name a chained table by its name alone. Rename the table of one of them before turning integrity on.', $clashes[$key][0], $clashes[$key][1], $clashes[$key][2]));
             }
         }
     }
@@ -609,7 +623,7 @@ final readonly class IntegrityManager
             throw new InvalidArgumentException(\sprintf('"%s" is not a chained audit table.', $auditTable));
         }
 
-        self::assertNoClash($clashes, [$auditTable]);
+        self::assertNoClash($clashes, [mb_strtolower($auditTable)]);
 
         return $tables[$auditTable][0];
     }

@@ -187,7 +187,7 @@ final readonly class SchemaManager
         // entities sharing an audit table must agree on its chaining, and two storages cannot have a chained audit table
         // of the same name: refused before any statement is computed
         if ($configuration->hasIntegrity()) {
-            new IntegrityManager($this->provider)->getChainedTables();
+            new IntegrityManager($this->provider)->assertDistinctTableNames();
         }
 
         // Compute and collect SQL queries
@@ -342,6 +342,11 @@ final readonly class SchemaManager
 
         $isChained = $this->isChained($entity, connection: $connection);
         if ($isChained) {
+            // the schema tool (doctrine:schema:update, migration diffs) builds the audit tables here
+            if (null !== $auditTablename) {
+                new IntegrityManager($this->provider)->assertDistinctTableNames($auditTablename);
+            }
+
             foreach ($this->integrityTables($connection) as $tablename => [$columns, $indices]) {
                 if (!$schema->hasTable($tablename)) {
                     $schema = $schema->edit()->addTable($this->buildTable($tablename, $columns, $indices, $connection, $schemaConfig))->create();
@@ -390,6 +395,11 @@ final readonly class SchemaManager
 
         $isChained = $this->isChained($entity, connection: $connection);
         if ($isChained) {
+            // the schema tool (doctrine:schema:update, migration diffs) builds the audit tables here
+            if (null !== $auditTablename) {
+                new IntegrityManager($this->provider)->assertDistinctTableNames($auditTablename);
+            }
+
             foreach ($this->integrityTables($connection) as $tablename => [$columns, $indices]) {
                 if (!$schema->hasTable($tablename)) {
                     // @phpstan-ignore method.deprecated (mutable schema of an ORM not using the schema editor API)
