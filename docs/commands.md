@@ -497,12 +497,13 @@ checkpoint, by someone who can also rewrite the head of its table.
 
 Chains the entries written before a table was chained, then links the entries chained since after them (see
 [Adopting existing entries](providers/doctrine/integrity.md#-adopting-existing-entries)). Refused on a table that has
-a checkpoint, or whose chain is broken. Locked: one run at a time.
+a checkpoint, or whose chain is broken. An interrupted run goes on where it stopped; `--abandon` gives up an
+adoption that cannot finish. Locked: one run at a time.
 
 ### Usage
 
 ```bash
-php bin/console audit:integrity:adopt [<entities>...] [--batch-size=1000] [--seal] [--dry-run]
+php bin/console audit:integrity:adopt [<entities>...] [--batch-size=1000] [--seal] [--dry-run] [--abandon]
 ```
 
 ### Arguments and options
@@ -514,6 +515,7 @@ php bin/console audit:integrity:adopt [<entities>...] [--batch-size=1000] [--sea
 | `--batch-size=BATCH_SIZE` |  | `1000` | Entries chained per transaction |
 | `--seal` |  |  | Seal each adopted table right away (needs the signing key) |
 | `--dry-run` |  |  | Count the entries to chain, change nothing |
+| `--abandon` |  |  | Abandon the adoption in progress: the old entries it chained are unchained again |
 <!-- /reference -->
 
 ---

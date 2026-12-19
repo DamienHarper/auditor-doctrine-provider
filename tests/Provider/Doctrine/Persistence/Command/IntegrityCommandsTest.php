@@ -268,6 +268,50 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertSame(0, new IntegrityManager($this->provider)->verify($this->auditTable(Author::class))->entriesBeforeActivation);
     }
 
+    public function testAnAdoptionThatStoppedCanBeAbandoned(): void
+    {
+        if (!$this->connection()->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('The failure is played by an SQLite trigger.');
+        }
+
+        $this->insertOldEntry();
+        $this->insertOldEntry();
+        $this->writeAuthors();
+        $table = $this->auditTable(Author::class);
+        $second = $this->connection()->fetchOne(\sprintf("SELECT MAX(id) FROM %s WHERE object_id = 'old'", $table));
+        $this->connection()->executeStatement(\sprintf("CREATE TRIGGER stopped AFTER UPDATE OF hash ON %s WHEN NEW.id = %d BEGIN SELECT RAISE(ABORT, 'disk full'); END", $table, $second));
+        $tester = new CommandTester($this->adoptCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['--batch-size' => '1'], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString(\sprintf('The adoption of "%s" is in progress: no checkpoint can be written until it is finished. Run the command again once the cause is fixed, or abandon it (--abandon).', $table), self::flat($tester->getErrorOutput()));
+        $manager = new IntegrityManager($this->provider);
+        $this->assertTrue($manager->hasAdoptionInProgress($table));
+
+        foreach (['--seal', '--dry-run'] as $option) {
+            $this->assertSame(Command::INVALID, $tester->execute(['--abandon' => true, $option => true], ['capture_stderr_separately' => true]));
+            $this->assertStringContainsString('--abandon cannot be combined with --dry-run or --seal.', self::flat($tester->getErrorOutput()));
+        }
+
+        $this->connection()->executeStatement(\sprintf("CREATE TRIGGER kept BEFORE UPDATE OF adoption ON %s BEGIN SELECT RAISE(ABORT, 'read only'); END", $this->chainTable()));
+        $this->assertSame(Command::FAILURE, $tester->execute(['--abandon' => true], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString(\sprintf('The adoption of the audit table "%s" could not be abandoned:', $table), self::flat($tester->getErrorOutput()));
+        $this->assertTrue($manager->hasAdoptionInProgress($table));
+        $this->connection()->executeStatement('DROP TRIGGER kept');
+
+        $tester->execute(['--abandon' => true]);
+        $tester->assertCommandIsSuccessful();
+        $this->assertMatchesRegularExpression('/'.$table.'\s+1\s/', $tester->getDisplay());
+        $this->assertStringContainsString('Abandoned: the old entries are out of the chain again', self::flat($tester->getDisplay()));
+        $this->assertFalse($manager->hasAdoptionInProgress($table));
+        $report = $manager->verify($table);
+        $this->assertTrue($report->isValid());
+        $this->assertSame(2, $report->entriesBeforeActivation);
+
+        $tester->execute(['--abandon' => true]);
+        $tester->assertCommandIsSuccessful();
+        $this->assertMatchesRegularExpression('/'.$table.'\s+no adoption in progress/', $tester->getDisplay());
+    }
+
     public function testAnAdoptedTableWhoseSealIsNotPublishedIsListedWithItsCheckpoint(): void
     {
         $this->writeAuthors();
@@ -458,6 +502,14 @@ final class IntegrityCommandsTest extends TestCase
         $this->configureEntities();
         $this->setupEntitySchemas();
         $this->setupAuditSchemas();
+    }
+
+    private function chainTable(): string
+    {
+        $configuration = $this->provider->getConfiguration();
+        $this->assertInstanceOf(Configuration::class, $configuration);
+
+        return $configuration->getChainTableName();
     }
 
     private function checkpointTable(): string

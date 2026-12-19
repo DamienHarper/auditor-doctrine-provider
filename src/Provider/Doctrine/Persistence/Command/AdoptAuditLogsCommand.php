@@ -50,6 +50,7 @@ final class AdoptAuditLogsCommand extends Command
             ->addOption('batch-size', null, InputOption::VALUE_REQUIRED, 'Entries chained per transaction', (string) AuditAdopter::BATCH_SIZE)
             ->addOption('seal', null, InputOption::VALUE_NONE, 'Seal each adopted table right away (needs the signing key)')
             ->addOption('dry-run', null, InputOption::VALUE_NONE, 'Count the entries to chain, change nothing')
+            ->addOption('abandon', null, InputOption::VALUE_NONE, 'Abandon the adoption in progress: the old entries it chained are unchained again')
         ;
     }
 
@@ -70,6 +71,12 @@ final class AdoptAuditLogsCommand extends Command
         \assert($configuration instanceof Configuration);
         $dryRun = (bool) $input->getOption('dry-run');
         $seal = (bool) $input->getOption('seal');
+        $abandon = (bool) $input->getOption('abandon');
+        if ($abandon && ($dryRun || $seal)) {
+            $io->getErrorStyle()->error('--abandon cannot be combined with --dry-run or --seal.');
+
+            return Command::INVALID;
+        }
 
         /** @var list<string> $entities */
         $entities = $input->getArgument('entities');
@@ -97,6 +104,10 @@ final class AdoptAuditLogsCommand extends Command
             return Command::SUCCESS;
         }
 
+        if ($abandon) {
+            return $this->abandon($io, $manager, array_keys($tables));
+        }
+
         // a table that cannot be adopted does not stop the others
         $rows = [];
         $failures = [];
@@ -105,6 +116,9 @@ final class AdoptAuditLogsCommand extends Command
                 [$old, $linked] = $manager->adopt($auditTable, (int) $batchSize, $dryRun);
             } catch (\Throwable $throwable) {
                 $failures[] = \sprintf('The audit table "%s" could not be adopted: %s', $auditTable, $throwable->getMessage());
+                if ($manager->hasAdoptionInProgress($auditTable)) {
+                    $failures[] = \sprintf('The adoption of "%s" is in progress: no checkpoint can be written until it is finished. Run the command again once the cause is fixed, or abandon it (--abandon).', $auditTable);
+                }
 
                 continue;
             }
@@ -145,6 +159,38 @@ final class AdoptAuditLogsCommand extends Command
                 ? 'Adopted: run audit:verify to check the tables.'
                 : 'Adopted: seal the tables (audit:checkpoint) to fix this state, then run audit:verify.');
         }
+
+        return Command::SUCCESS;
+    }
+
+    /**
+     * @param list<string> $tables
+     */
+    private function abandon(SymfonyStyle $io, IntegrityManager $manager, array $tables): int
+    {
+        $rows = [];
+        $failures = [];
+        foreach ($tables as $auditTable) {
+            try {
+                $unchained = $manager->abandonAdoption($auditTable);
+                $rows[] = [$auditTable, $unchained ?? 'no adoption in progress'];
+            } catch (\Throwable $throwable) {
+                $failures[] = \sprintf('The adoption of the audit table "%s" could not be abandoned: %s', $auditTable, $throwable->getMessage());
+            }
+        }
+
+        $this->release();
+        if ([] !== $rows) {
+            $io->table(['Audit table', 'Old entries unchained again'], $rows);
+        }
+
+        if ([] !== $failures) {
+            $io->getErrorStyle()->error($failures);
+
+            return Command::FAILURE;
+        }
+
+        $io->success('Abandoned: the old entries are out of the chain again, run audit:verify to check the tables.');
 
         return Command::SUCCESS;
     }
