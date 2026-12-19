@@ -241,7 +241,9 @@ runs again, with the old entries recorded by the first run (the entries written 
 finish (the chain was changed meanwhile, the database refuses a write), `--abandon` gives the old entries it chained
 back their state before the adoption, with the head locked, and clears it. Each batch checks, at its end, that the
 adoption is still in progress, and the link checks it again with the head locked: a run abandoned by another process
-meanwhile stops, its last batch rolled back:
+meanwhile stops, its last batch rolled back (or the database stops one of the two, as a deadlock: abandon a run
+that stopped, not one that runs). Of two runs started together, the second is refused once the first has recorded its
+adoption, or finished it. To abandon a run that stopped:
 
 ```bash
 php bin/console audit:integrity:adopt --abandon   # the old entries are out of the chain again

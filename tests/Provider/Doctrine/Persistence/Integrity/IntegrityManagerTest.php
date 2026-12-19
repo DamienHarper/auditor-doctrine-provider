@@ -1111,6 +1111,30 @@ final class IntegrityManagerTest extends TestCase
         $this->assertSame($before, $this->rows(Author::class), 'Nothing is chained.');
     }
 
+    public function testAnAdoptionFinishedByAnotherProcessIsNotRecordedAgain(): void
+    {
+        if (!$this->connection()->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('The other process is played by an SQLite trigger.');
+        }
+
+        $this->insertUnchainedEntry(Author::class);
+        $this->writeBlog();
+        $table = $this->auditTable(Author::class);
+        $chain = $this->configuration()->getChainTableName();
+        // the other process chains the old entries, links the others and clears its adoption while this one waits for
+        // the head
+        $this->connection()->executeStatement(\sprintf("CREATE TRIGGER finished AFTER UPDATE OF hash ON %s WHEN NEW.adoption IS NULL BEGIN UPDATE %s SET hash = 'adopted' WHERE hash IS NULL; END", $chain, $table));
+
+        try {
+            new IntegrityManager($this->provider)->adopt($table);
+            $this->fail('An adoption finished by another process must not be recorded again.');
+        } catch (\LogicException $logicException) {
+            $this->assertSame(\sprintf('The old entries of "%s" were adopted by another process meanwhile: run audit:verify to check its chain.', $table), $logicException->getMessage());
+        }
+
+        $this->assertFalse(new IntegrityManager($this->provider)->hasAdoptionInProgress($table), 'Nothing is recorded.');
+    }
+
     public function testAnAdoptionAbandonedByAnotherProcessStops(): void
     {
         if (!$this->connection()->getDatabasePlatform() instanceof SQLitePlatform) {
