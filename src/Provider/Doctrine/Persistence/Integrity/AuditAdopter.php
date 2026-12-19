@@ -10,7 +10,6 @@ use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity\IntegrityManagerTest;
-use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
@@ -224,7 +223,13 @@ final readonly class AuditAdopter
                     return 0;
                 }
 
-                return (int) $connection->executeStatement(\sprintf('UPDATE %s SET hash = NULL, previous_hash = NULL WHERE id IN (?)', $auditTable), [array_map(intval(...), $ids)], [ArrayParameterType::INTEGER]);
+                // by range (the head is locked: no entry is chained below the adoption meanwhile), not by a list of ids,
+                // which a large batch would take over the limit of bound parameters
+                return (int) $connection->executeStatement(
+                    \sprintf('UPDATE %s SET hash = NULL, previous_hash = NULL WHERE id >= ? AND id <= ? AND hash IS NOT NULL', $auditTable),
+                    [min(array_map(intval(...), $ids)), $adoption],
+                    [ParameterType::INTEGER, ParameterType::INTEGER],
+                );
             });
             $unchained = null === $count ? $unchained : (int) $unchained + $count;
         } while (null !== $count && 0 !== $count);

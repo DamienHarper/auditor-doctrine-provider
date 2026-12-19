@@ -1479,7 +1479,19 @@ final class IntegrityManagerTest extends TestCase
         // in batches of any size
         $this->assertSame([3, \count($before) - 3], $manager->adopt($table, 2));
         $this->connection()->executeStatement(\sprintf('UPDATE %s SET adoption = ? WHERE audit_table = ?', $chain), [$before[2]['id'], $table]);
-        $this->assertSame(3, $manager->abandonAdoption($table, 2));
+        // each batch unchained by a range of ids: its statement binds two values whatever the size of the batch
+        $statements = [];
+        HookedStatement::attach($pdo, '/^UPDATE '.$table.' SET hash = NULL/i', static function (string $sql) use (&$statements): void {
+            $statements[] = mb_substr_count($sql, '?');
+        });
+
+        try {
+            $this->assertSame(3, $manager->abandonAdoption($table, 2));
+        } finally {
+            HookedStatement::detach($pdo);
+        }
+
+        $this->assertSame([2, 2], $statements);
         $this->assertSame(\count($before) - 3, \count(array_filter($this->rows(Author::class), static fn (array $row): bool => null !== $row['hash'])), 'The entries since the activation are left chained.');
 
         try {
