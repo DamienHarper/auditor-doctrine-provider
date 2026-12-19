@@ -243,14 +243,19 @@ their own, from the genesis. A verification that finds a broken link, an unchain
 head or the adoption changed under it (an adoption that chained, linked or unchained entries as they were read) is run
 again from the start, three times at most (`IntegrityManager::VERIFY_ATTEMPTS`). The old entries are chained by batches (`--batch-size`, 1,000 by
 default), one transaction each, while the application keeps writing. The entries chained since the activation are then
-linked again with the head of the table locked, each checked again: the writes to the table wait meanwhile. The head is
-moved and the adoption cleared in the same transaction. An interrupted run goes on where it stopped when the command
+linked again with the head of the table locked, each checked again: the writes to the table wait meanwhile, for as long
+as it takes to rewrite the entries written since the activation (adopt right after enabling integrity, while they are
+few: a long wait can exceed the lock wait timeout of the database, `innodb_lock_wait_timeout` or `lock_timeout`). On
+SQLite, each batch takes the write lock before it reads, so that it is not refused once another connection wrote. The
+head is moved and the adoption cleared in the same transaction. An interrupted run goes on where it stopped when the command
 runs again, with the old entries recorded by the first run (the entries written since are not old ones), once it has
 checked the old entries that run chained: changed meanwhile, they are refused. When it cannot
 finish (the chain was changed meanwhile, the database refuses a write), `--abandon` gives the old entries it chained
-back their state before the adoption, with the head locked, and clears it. Each batch checks, at its end, that the
-adoption is still in progress, and the link checks it again with the head locked: a run abandoned by another process
-meanwhile stops, its last batch rolled back (or the database stops one of the two, as a deadlock: abandon a run
+back their state before the adoption, from the last one down, by batches (`--batch-size`) with the head locked for each
+batch only, then clears it. The old entries left chained stay a chain from the genesis, which a verification accepts:
+an interrupted abandon goes on when it runs again. Each batch checks, at its end, that the adoption is still in progress
+and that the entry before it still has the hash the batch follows, and the link checks both again with the head locked:
+a run abandoned by another process meanwhile stops, its last batch rolled back (or the database stops one of the two, as a deadlock: abandon a run
 that stopped, not one that runs). Of two runs started together, the second is refused once the first has recorded its
 adoption, or finished it. To abandon a run that stopped:
 

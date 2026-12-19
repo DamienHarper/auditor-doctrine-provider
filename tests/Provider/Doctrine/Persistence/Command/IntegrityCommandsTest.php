@@ -6,6 +6,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Event\CheckpointCreatedEvent;
 use DH\Auditor\Integrity\Anchor\NdjsonCheckpointLog;
+use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Integrity\KeyPair;
 use DH\Auditor\Integrity\Timestamp\Timestamp;
 use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
@@ -20,6 +21,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\HookedStatement;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\FakeTimestampAuthority;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
@@ -360,11 +362,12 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertSame(Command::FAILURE, $tester->execute(['--abandon' => true], ['capture_stderr_separately' => true]));
         $this->assertStringContainsString(\sprintf('The adoption of the audit table "%s" could not be abandoned:', $table), self::flat($tester->getErrorOutput()));
         $this->assertTrue($manager->hasAdoptionInProgress($table));
+        $this->assertSame(0, (int) $this->connection()->fetchOne(\sprintf("SELECT COUNT(*) FROM %s WHERE object_id = 'old' AND hash IS NOT NULL", $table)), 'The old entries are unchained by batches before the adoption is cleared.');
         $this->connection()->executeStatement('DROP TRIGGER kept');
 
         $tester->execute(['--abandon' => true]);
         $tester->assertCommandIsSuccessful();
-        $this->assertMatchesRegularExpression('/'.$table.'\s+1\s/', $tester->getDisplay());
+        $this->assertMatchesRegularExpression('/'.$table.'\s+0\s/', $tester->getDisplay());
         $this->assertStringContainsString('Abandoned: the old entries are out of the chain again', self::flat($tester->getDisplay()));
         $this->assertFalse($manager->hasAdoptionInProgress($table));
         $report = $manager->verify($table);
@@ -374,6 +377,40 @@ final class IntegrityCommandsTest extends TestCase
         $tester->execute(['--abandon' => true]);
         $tester->assertCommandIsSuccessful();
         $this->assertMatchesRegularExpression('/'.$table.'\s+no adoption in progress/', $tester->getDisplay());
+    }
+
+    public function testAnAdoptionIsAbandonedByBatchesOfTheBatchSize(): void
+    {
+        $this->insertOldEntry();
+        $this->insertOldEntry();
+        $this->writeAuthors();
+        $table = $this->auditTable(Author::class);
+        $rows = $this->connection()->fetchAllAssociative(\sprintf("SELECT * FROM %s WHERE object_id = 'old' ORDER BY id", $table));
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET adoption = ? WHERE audit_table = ?', $this->chainTable()), [$rows[1]['id'], $table]);
+        $previous = EntryHasher::GENESIS;
+        foreach ($rows as $row) {
+            $hash = EntryHasher::hash(array_change_key_case($row), $previous);
+            $this->connection()->executeStatement(\sprintf('UPDATE %s SET hash = ?, previous_hash = ? WHERE id = ?', $table), [$hash, $previous, $row['id']]);
+            $previous = $hash;
+        }
+
+        $pdo = $this->connection()->getNativeConnection();
+        $this->assertInstanceOf(\PDO::class, $pdo);
+        $batches = 0;
+        HookedStatement::attach($pdo, '/^SELECT id FROM '.$table.' /i', static function () use (&$batches): void {
+            ++$batches;
+        });
+
+        try {
+            $tester = new CommandTester($this->adoptCommand());
+            $tester->execute(['--abandon' => true, '--batch-size' => '1']);
+        } finally {
+            HookedStatement::detach($pdo);
+        }
+
+        $tester->assertCommandIsSuccessful();
+        $this->assertMatchesRegularExpression('/'.$table.'\s+2\s/', $tester->getDisplay());
+        $this->assertSame(3, $batches, 'One entry per batch, then the batch that finds none left.');
     }
 
     public function testATableBeingAdoptedIsNotCleanedAndDoesNotStopTheOthers(): void

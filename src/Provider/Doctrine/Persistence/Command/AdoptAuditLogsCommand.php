@@ -47,7 +47,7 @@ final class AdoptAuditLogsCommand extends Command
     {
         $this
             ->addArgument('entities', InputArgument::OPTIONAL | InputArgument::IS_ARRAY, 'Entities (FQCN) whose audit table is adopted, every chained audit table by default')
-            ->addOption('batch-size', null, InputOption::VALUE_REQUIRED, 'Entries chained per transaction', (string) AuditAdopter::BATCH_SIZE)
+            ->addOption('batch-size', null, InputOption::VALUE_REQUIRED, 'Entries chained (or unchained, with --abandon) per transaction', (string) AuditAdopter::BATCH_SIZE)
             ->addOption('seal', null, InputOption::VALUE_NONE, 'Seal each adopted table right away (needs the signing key)')
             ->addOption('dry-run', null, InputOption::VALUE_NONE, 'Count the entries to chain, change nothing')
             ->addOption('abandon', null, InputOption::VALUE_NONE, 'Abandon the adoption in progress: the old entries it chained are unchained again')
@@ -105,7 +105,7 @@ final class AdoptAuditLogsCommand extends Command
         }
 
         if ($abandon) {
-            return $this->abandon($io, $manager, array_keys($tables));
+            return $this->abandon($io, $manager, array_keys($tables), (int) $batchSize);
         }
 
         // a table that cannot be adopted does not stop the others
@@ -174,13 +174,13 @@ final class AdoptAuditLogsCommand extends Command
     /**
      * @param list<string> $tables
      */
-    private function abandon(SymfonyStyle $io, IntegrityManager $manager, array $tables): int
+    private function abandon(SymfonyStyle $io, IntegrityManager $manager, array $tables, int $batchSize): int
     {
         $rows = [];
         $failures = [];
         foreach ($tables as $auditTable) {
             try {
-                $unchained = $manager->abandonAdoption($auditTable);
+                $unchained = $manager->abandonAdoption($auditTable, $batchSize);
                 $rows[] = [$auditTable, $unchained ?? 'no adoption in progress'];
             } catch (\Throwable $throwable) {
                 $failures[] = \sprintf('The adoption of the audit table "%s" could not be abandoned: %s', $auditTable, $throwable->getMessage());

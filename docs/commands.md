@@ -513,7 +513,7 @@ php bin/console audit:integrity:adopt [<entities>...] [--batch-size=1000] [--sea
 | Argument / option | Shortcut | Default | Description |
 |---|---|---|---|
 | `entities...` |  |  | Entities (FQCN) whose audit table is adopted, every chained audit table by default |
-| `--batch-size=BATCH_SIZE` |  | `1000` | Entries chained per transaction |
+| `--batch-size=BATCH_SIZE` |  | `1000` | Entries chained (or unchained, with --abandon) per transaction |
 | `--seal` |  |  | Seal each adopted table right away (needs the signing key) |
 | `--dry-run` |  |  | Count the entries to chain, change nothing |
 | `--abandon` |  |  | Abandon the adoption in progress: the old entries it chained are unchained again |
