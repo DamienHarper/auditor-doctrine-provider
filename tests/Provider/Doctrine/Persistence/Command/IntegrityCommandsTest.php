@@ -187,21 +187,28 @@ final class IntegrityCommandsTest extends TestCase
             $tester->assertCommandIsSuccessful();
             new CommandTester($this->checkpointCommand())->execute([]);
             $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path.'.missing'], ['capture_stderr_separately' => true]));
-            $this->assertStringContainsString(\sprintf('The anchored copy "%s.missing" does not exist, although "%s" has checkpoints: they were never published, or the copy was deleted.', $path, $this->auditTable(Author::class)), self::flat($tester->getErrorOutput()));
-            $this->assertStringContainsString('The chain is intact.', $tester->getDisplay(), 'the table is verified');
+            $this->assertStringContainsString('anchor_unavailable', $tester->getDisplay());
+            $this->assertStringContainsString('does not exist, although the table has checkpoints: they were never published, or the copy was deleted.', self::flat($tester->getDisplay()));
+            $this->assertStringContainsString('1 checkpoints, last entry', $tester->getDisplay(), 'the table is verified');
+            $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path.'.missing', '--format' => 'json'], ['capture_stderr_separately' => true]));
+            $json = json_decode($tester->getDisplay(), true);
+            $this->assertIsArray($json);
+            $this->assertFalse($json['valid']);
+            $this->assertSame([['kind' => 'anchor_unavailable', 'message' => \sprintf('The anchored copy "%s.missing" does not exist, although the table has checkpoints: they were never published, or the copy was deleted.', $path), 'entry_id' => null, 'checkpoint_id' => null]], $json['tables'][0]['violations']);
 
             // a copy that cannot be read: the tables are verified without it
             file_put_contents($path.'.broken', "not json\n");
             $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path.'.broken'], ['capture_stderr_separately' => true]));
             $this->assertStringContainsString('is not JSON', self::flat($tester->getErrorOutput()));
             $this->assertStringContainsString('The tables are verified without it.', self::flat($tester->getErrorOutput()));
-            $this->assertStringNotContainsString('does not exist', self::flat($tester->getErrorOutput()));
-            $this->assertStringContainsString('The chain is intact.', $tester->getDisplay());
+            $this->assertStringContainsString('cannot be read: the table was verified without it.', self::flat($tester->getDisplay()));
+            $this->assertStringNotContainsString('does not exist', self::flat($tester->getDisplay()));
+            $this->assertStringContainsString('1 checkpoints, last entry', $tester->getDisplay(), 'the table is verified');
             $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path.'.broken', '--format' => 'json'], ['capture_stderr_separately' => true]));
             $json = json_decode($tester->getDisplay(), true);
             $this->assertIsArray($json);
             $this->assertFalse($json['valid']);
-            $this->assertTrue($json['tables'][0]['valid']);
+            $this->assertSame(['anchor_unavailable'], array_column($json['tables'][0]['violations'], 'kind'));
         } finally {
             @unlink($path);
             @unlink($path.'.broken');
@@ -232,6 +239,7 @@ final class IntegrityCommandsTest extends TestCase
         // sealed: a second run is refused
         $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
         $this->assertStringContainsString('has checkpoints', self::flat($tester->getErrorOutput()));
+        $this->assertStringNotContainsString('in progress', self::flat($tester->getErrorOutput()), 'no adoption started');
 
         $this->assertSame(Command::INVALID, $tester->execute(['--batch-size' => '0'], ['capture_stderr_separately' => true]));
     }
@@ -329,6 +337,17 @@ final class IntegrityCommandsTest extends TestCase
         $tester->execute(['--abandon' => true]);
         $tester->assertCommandIsSuccessful();
         $this->assertMatchesRegularExpression('/'.$table.'\s+no adoption in progress/', $tester->getDisplay());
+    }
+
+    public function testAnAdoptionThatCannotBeCheckedDoesNotStopTheCommand(): void
+    {
+        $this->insertOldEntry();
+        $this->writeAuthors();
+        $this->connection()->executeStatement('DROP TABLE '.$this->chainTable());
+        $tester = new CommandTester($this->adoptCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString(\sprintf('The adoption of "%s" may be in progress (it could not be checked): no checkpoint can be written until it is finished.', $this->auditTable(Author::class)), self::flat($tester->getErrorOutput()));
     }
 
     public function testAnAdoptedTableWhoseSealIsNotPublishedIsListedWithItsCheckpoint(): void

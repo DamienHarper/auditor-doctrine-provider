@@ -116,8 +116,16 @@ final class AdoptAuditLogsCommand extends Command
                 [$old, $linked] = $manager->adopt($auditTable, (int) $batchSize, $dryRun);
             } catch (\Throwable $throwable) {
                 $failures[] = \sprintf('The audit table "%s" could not be adopted: %s', $auditTable, $throwable->getMessage());
-                if ($manager->hasAdoptionInProgress($auditTable)) {
-                    $failures[] = \sprintf('The adoption of "%s" is in progress: no checkpoint can be written until it is finished. Run the command again once the cause is fixed, or abandon it (--abandon).', $auditTable);
+
+                try {
+                    $inProgress = $manager->hasAdoptionInProgress($auditTable);
+                } catch (\Throwable) {
+                    // the database cannot be read either (the cause of the failure, most of the time)
+                    $inProgress = null;
+                }
+
+                if (false !== $inProgress) {
+                    $failures[] = \sprintf('The adoption of "%s" %s: no checkpoint can be written until it is finished. Run the command again once the cause is fixed, or abandon it (--abandon).', $auditTable, $inProgress ? 'is in progress' : 'may be in progress (it could not be checked)');
                 }
 
                 continue;
