@@ -40,11 +40,14 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\HookedStatement;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Integrity\FakeTimestampAuthority;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Schema\Column;
+use Doctrine\DBAL\TransactionIsolationLevel;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -1536,6 +1539,59 @@ final class IntegrityManagerTest extends TestCase
         $rows = $this->rows(Author::class);
         $this->assertSame(1 === $unchained ? [false, false, true] : [false, false, false], array_map(static fn (array $row): bool => null === $row['hash'], \array_slice($rows, 0, 3)), 'The batch, or the link, is rolled back.');
         $this->assertSame(\array_slice($before, 3), \array_slice($rows, 3));
+    }
+
+    /**
+     * The abandon is committed by another connection once the batch, or the link, has read: a check that read the
+     * snapshot of its transaction (MySQL and MariaDB in REPEATABLE READ) would miss it.
+     */
+    #[DataProvider('provideAnAdoptionStopsOnceAnAbandonUnchainedItsEntriesCases')]
+    public function testAnAdoptionStopsOnceAnAbandonCommittedByAnotherConnectionUnchainedItsEntries(int $check, int $unchained): void
+    {
+        $connection = $this->connection();
+        $platform = $connection->getDatabasePlatform();
+        if ($platform instanceof SQLitePlatform) {
+            $this->markTestSkipped('Another SQLite connection waits for the write lock of the batch.');
+        }
+
+        $isolation = $connection->getTransactionIsolation();
+        if ($platform instanceof MariaDBPlatform) {
+            // as chained tables need it there (in REPEATABLE READ, MariaDB refuses the locking read: error 1020)
+            $connection->setTransactionIsolation(TransactionIsolationLevel::READ_COMMITTED);
+        }
+
+        foreach (['PT3M', 'PT2M', 'PT1M'] as $age) {
+            $this->insertUnchainedEntry(Author::class, $age);
+        }
+
+        $this->writeBlog();
+        $table = $this->auditTable(Author::class);
+        $before = $this->rows(Author::class);
+        $other = DriverManager::getConnection($connection->getParams());
+        $pdo = $this->nativeConnection();
+        $checks = 0;
+
+        HookedStatement::attach($pdo, '/^SELECT hash FROM '.$table.' WHERE id <= \? ORDER BY id DESC/i', static function () use (&$checks, $check, $unchained, $before, $table, $other): void {
+            if ($check === ++$checks) {
+                $other->executeStatement(\sprintf('UPDATE %s SET hash = NULL, previous_hash = NULL WHERE id = ?', $table), [$before[$unchained]['id']]);
+            }
+        });
+
+        try {
+            new IntegrityManager($this->provider)->adopt($table, 2);
+            $this->fail('An adoption whose entries were unchained must stop.');
+        } catch (\LogicException $logicException) {
+            $this->assertSame(\sprintf('The old entries of "%s" chained by this adoption were unchained by another process (an abandon): run audit:verify.', $table), $logicException->getMessage());
+        } finally {
+            HookedStatement::detach($pdo);
+            $other->close();
+            $connection->setTransactionIsolation($isolation);
+        }
+
+        $this->assertSame($check, $checks);
+        $rows = $this->rows(Author::class);
+        // the entry unchained by the other connection stays so
+        $this->assertSame([false, 1 === $unchained, true], array_map(static fn (array $row): bool => null === $row['hash'], \array_slice($rows, 0, 3)), 'The batch, or the link, is rolled back.');
     }
 
     /**

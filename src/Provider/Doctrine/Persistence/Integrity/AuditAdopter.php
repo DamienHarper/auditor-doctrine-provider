@@ -376,16 +376,21 @@ final readonly class AuditAdopter
      */
     private function assertChainedUpTo(Connection $connection, string $auditTable, int $id, string $expected): void
     {
-        $last = $connection->createQueryBuilder()
+        $query = $connection->createQueryBuilder()
             ->select('hash')
             ->from($auditTable)
             ->where('id <= :id')
             ->setParameter('id', $id, ParameterType::INTEGER)
             ->orderBy('id', 'DESC')
             ->setMaxResults(1)
-            ->executeQuery()
-            ->fetchAssociative()
         ;
+        if (!$connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            // a locking read: the latest committed hash, not the snapshot of the transaction (MySQL and MariaDB in
+            // REPEATABLE READ), in which an abandon committed since the batch read is not seen
+            $query->forUpdate();
+        }
+
+        $last = $query->executeQuery()->fetchAssociative();
         $hash = EntryHasher::GENESIS;
         if (false !== $last) {
             $value = array_change_key_case($last)['hash'] ?? null;
