@@ -184,7 +184,8 @@ notice. Once the certificate of an authority has expired, its tokens are reporte
 another authority timestamped the checkpoint (the `superseded_timestamps` notice then): timestamp with a second
 authority to keep the checkpoints provable. The checkpoints written after the first timestamped one that have no
 timestamp are the `untimestamped_checkpoints` notice (an authority that failed, or checkpoints signed again), and those
-timestamped more than a day after their date the `late_timestamps` notice (the same causes), and those dated after
+timestamped more than a day after their date the `late_timestamps` notice (the same causes; `timestamped_afterwards`
+before the first checkpoint timestamped on time: an authority configured on a table already sealed), and those dated after
 their timestamp or before the checkpoint they follow the `misdated_checkpoints` notice (a wrong clock, or checkpoints
 signed again with another date). See
 [Timestamps](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#-timestamps).
