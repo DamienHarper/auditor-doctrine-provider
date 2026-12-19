@@ -130,7 +130,8 @@ trait SchemaSetupTrait
         $tables = $schemaManager->listTables();
         foreach ($tables as $table) {
             $regex = '#^'.$this->provider->getConfiguration()->getTablePrefix().'.*'.$this->provider->getConfiguration()->getTableSuffix().'$#';
-            if (preg_match($regex, $table->getName()) || $table->getName() === $this->provider->getConfiguration()->getRootIndexTableName()) {
+            $configuration = $this->provider->getConfiguration();
+            if (preg_match($regex, $table->getName()) || \in_array($table->getName(), [$configuration->getRootIndexTableName(), $configuration->getChainTableName(), $configuration->getCheckpointTableName()], true)) {
                 $schema->dropTable($table->getName());
             }
         }

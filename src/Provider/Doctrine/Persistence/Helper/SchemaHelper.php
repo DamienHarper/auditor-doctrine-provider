@@ -156,6 +156,175 @@ abstract class SchemaHelper
     }
 
     /**
+     * Columns added to a chained audit table (integrity): the hash of the entry and the one of the entry before it,
+     * as 64 lowercase hexadecimal characters. Null in the entries written before the table was chained.
+     *
+     * @return array<string, array{type: string, options: array<string, mixed>}>
+     */
+    public static function getIntegrityColumns(array $defaultTableOptions = []): array
+    {
+        $hash = [
+            'type' => Types::STRING,
+            'options' => [
+                'default' => null,
+                'notnull' => false,
+                'length' => 64,
+                'fixed' => true,
+                'platformOptions' => $defaultTableOptions,
+            ],
+        ];
+
+        return ['hash' => $hash, 'previous_hash' => $hash];
+    }
+
+    /**
+     * Columns of the chain table: the hash of the last entry of each chained audit table, locked by the transactions
+     * that write to it.
+     *
+     * @return array<string, array{type: string, options: array<string, mixed>}>
+     */
+    public static function getChainTableColumns(array $defaultTableOptions = []): array
+    {
+        return [
+            'audit_table' => [
+                'type' => Types::STRING,
+                'options' => [
+                    'notnull' => true,
+                    'length' => 191,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
+            'hash' => [
+                'type' => Types::STRING,
+                'options' => [
+                    'notnull' => true,
+                    'length' => 64,
+                    'fixed' => true,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
+            'updated_at' => [
+                'type' => Types::DATETIME_IMMUTABLE,
+                'options' => [
+                    'notnull' => true,
+                ],
+            ],
+            // the last old entry of an adoption in progress (audit:integrity:adopt): no checkpoint until it is finished
+            'adoption' => [
+                'type' => Types::BIGINT,
+                'options' => [
+                    'notnull' => false,
+                    'unsigned' => true,
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * @return array<string, array{type: string, name?: string, columns?: non-empty-list<string>}>
+     */
+    public static function getChainTableIndices(): array
+    {
+        return [
+            'audit_table' => [
+                'type' => 'primary',
+            ],
+        ];
+    }
+
+    /**
+     * Columns of the checkpoint table (see DH\Auditor\Integrity\Checkpoint::toRow()).
+     *
+     * @return array<string, array{type: string, options: array<string, mixed>}>
+     */
+    public static function getCheckpointTableColumns(array $defaultTableOptions = []): array
+    {
+        $string = static fn (int $length, bool $notnull = true, bool $fixed = false): array => [
+            'type' => Types::STRING,
+            'options' => [
+                'notnull' => $notnull,
+                'length' => $length,
+                'fixed' => $fixed,
+                'platformOptions' => $defaultTableOptions,
+            ] + ($notnull ? [] : ['default' => null]),
+        ];
+
+        return [
+            'id' => [
+                'type' => Types::BIGINT,
+                'options' => [
+                    'autoincrement' => true,
+                    'unsigned' => true,
+                ],
+            ],
+            'audit_table' => $string(191),
+            'kind' => $string(16),
+            'entry_id' => [
+                'type' => Types::BIGINT,
+                'options' => [
+                    'default' => null,
+                    'notnull' => false,
+                    'unsigned' => true,
+                ],
+            ],
+            'entry_hash' => $string(64, true, true),
+            'previous_hash' => $string(64, false, true),
+            // kept as written: the signature covers it
+            'data' => [
+                'type' => Types::TEXT,
+                'options' => [
+                    'notnull' => true,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
+            'key_id' => $string(16, false, true),
+            'algorithm' => $string(32, false),
+            // TEXT: a post-quantum signature takes kilobytes (ML-DSA-65: 3,309 bytes)
+            'signature' => [
+                'type' => Types::TEXT,
+                'options' => [
+                    'notnull' => false,
+                    'default' => null,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
+            // proofs of existence given by authorities outside the application (JSON list), added after the
+            // checkpoint is stored: not covered by its signature
+            'timestamps' => [
+                'type' => Types::TEXT,
+                'options' => [
+                    'notnull' => false,
+                    'default' => null,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
+            'created_at' => [
+                'type' => Types::DATETIME_IMMUTABLE,
+                'options' => [
+                    'notnull' => true,
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * @return array<string, array{type: string, name?: string, columns?: non-empty-list<string>}>
+     */
+    public static function getCheckpointTableIndices(string $tablename): array
+    {
+        return [
+            'id' => [
+                'type' => 'primary',
+            ],
+            '__composite_audit_table' => [
+                'type' => 'index',
+                'columns' => ['audit_table', 'id'],
+                'name' => 'audit_table_'.md5($tablename).'_idx',
+            ],
+        ];
+    }
+
+    /**
      * Return indices of an audit table.
      *
      * Single-column entries: keyed by the column name.

@@ -6,10 +6,12 @@ namespace DH\Auditor\Provider\Doctrine\Auditing\Snapshot;
 
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditInsertBuffer;
+use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\TransactionProcessor;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\Snapshot\SnapshotterTest;
+use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Component\Uid\Ulid;
 
@@ -116,7 +118,7 @@ final readonly class Snapshotter
             $batchSnapshotted = $dryRun
                 ? $this->processor->snapshot($entityManager, $entities, $transactionId, $force, true)
                 : (int) $storageConnection->transactional(
-                    fn (): int => $this->write($entityManager, $entities, $transactionId, $force, $batchSize)
+                    fn (): int => $this->write($entityManager, $storageConnection, $entities, $transactionId, $force, $batchSize)
                 );
 
             $entityManager->clear();
@@ -137,15 +139,31 @@ final readonly class Snapshotter
      * @param list<object> $entities
      * @param positive-int $batchSize
      */
-    private function write(EntityManagerInterface $entityManager, array $entities, string $transactionId, bool $force, int $batchSize): int
+    private function write(EntityManagerInterface $entityManager, Connection $storageConnection, array $entities, string $transactionId, bool $force, int $batchSize): int
     {
+        // a chained audit table (integrity) is linked once per batch, its head locked until the COMMIT
+        $chainHeads = $this->provider->createChainHeads();
         $buffer = new AuditInsertBuffer($batchSize);
         $previous = $this->provider->useInsertBuffer($buffer);
+        $previousChainHeads = $this->provider->useChainHeads($chainHeads);
 
         try {
+            if ($chainHeads instanceof ChainHeads) {
+                // locked before the batch is read (on SQLite, a transaction that reads before it writes fails when
+                // another one writes meanwhile)
+                $auditTables = [];
+                foreach ($entities as $entity) {
+                    $auditTables[] = $this->provider->chainedAuditTable($entity::class, $storageConnection);
+                }
+
+                $chainHeads->lock($storageConnection, array_unique(array_filter($auditTables, is_string(...))));
+            }
+
             $count = $this->processor->snapshot($entityManager, $entities, $transactionId, $force);
+            $chainHeads?->save();
         } finally {
             $this->provider->useInsertBuffer($previous);
+            $this->provider->useChainHeads($previousChainHeads);
         }
 
         $buffer->flush();

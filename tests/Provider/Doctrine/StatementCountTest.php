@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine;
 
+use DH\Auditor\Provider\Doctrine\Auditing\Snapshot\Snapshotter;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
@@ -11,6 +12,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\StatementLog;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
@@ -33,6 +35,8 @@ final class StatementCountTest extends TestCase
     private const int CHANGES = 3;
 
     private int|string $batchSize = 0;
+
+    private bool $integrity = false;
 
     /**
      * @var array<class-string, array<string, mixed>>
@@ -341,6 +345,183 @@ final class StatementCountTest extends TestCase
     }
 
     /**
+     * The first chained entry of a table written by a provider creates its head if missing, then locks it and moves it.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideTheFirstChainedFlushCreatesTheHeadCases')]
+    public function testTheFirstChainedFlushCreatesTheHead(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize, true);
+
+        $this->flushAuthors(1);
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideTheFirstChainedFlushCreatesTheHeadCases(): iterable
+    {
+        $expected = [
+            'INSERT audit_chain' => self::statements(1, 1),
+            'INSERT author_audit' => self::statements(1, 1),
+            'SELECT audit_chain' => self::statements(1, 1),
+            'UPDATE audit_chain' => self::statements(1, 1),
+        ];
+
+        yield 'batch_size 0' => [0, $expected];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, $expected];
+    }
+
+    /**
+     * A chained table (integrity) adds two statements per database transaction, whatever its number of flushes and
+     * entries: the head locked, then moved.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideChainedFlushesInOneTransactionCases')]
+    public function testChainedFlushesInOneTransaction(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize, true);
+        // the head created, then found (known from then on)
+        $this->flushAuthors(1);
+        $this->flushAuthors(1);
+        $this->record();
+
+        $this->entityManager()->wrapInTransaction(function (): void {
+            for ($i = 1; $i <= self::CHANGES; ++$i) {
+                $this->flushAuthors(1);
+            }
+        });
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideChainedFlushesInOneTransactionCases(): iterable
+    {
+        $head = [
+            'SELECT audit_chain' => self::statements(1, 1),
+            'UPDATE audit_chain' => self::statements(1, 1),
+        ];
+
+        yield 'batch_size 0' => [0, ['INSERT author_audit' => self::statements(0, self::CHANGES)] + $head];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, ['INSERT author_audit' => self::statements(1, 1)] + $head];
+    }
+
+    /**
+     * The heads of the tables of a transaction are locked by one statement, and each moved by its own.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideChainedAssociationsInOneFlushCases')]
+    public function testChainedAssociationsInOneFlush(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize, true);
+        $em = $this->entityManager();
+        $post = new Post()->setTitle('Post')->setBody('Body')->setCreatedAt(new \DateTimeImmutable('2020-01-17 22:17:34'));
+        $tags = [];
+        for ($i = 1; $i <= self::CHANGES; ++$i) {
+            $tags[] = new Tag()->setTitle('tag'.$i);
+        }
+
+        foreach ([$post, ...$tags] as $entity) {
+            $em->persist($entity);
+        }
+
+        $em->flush();
+        // the heads created, then found (known from then on)
+        $post->setTitle('Post 2');
+        foreach ($tags as $tag) {
+            $tag->setTitle($tag->getTitle().' 2');
+        }
+
+        $em->flush();
+        $this->record();
+
+        foreach ($tags as $tag) {
+            $post->addTag($tag);
+        }
+
+        $em->flush();
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideChainedAssociationsInOneFlushCases(): iterable
+    {
+        $heads = [
+            'SELECT audit_chain' => self::statements(1, 1),
+            'UPDATE audit_chain' => self::statements(1, 2),
+        ];
+
+        yield 'batch_size 0' => [0, [
+            'INSERT post_audit' => self::statements(0, self::CHANGES),
+            'INSERT tag_audit' => self::statements(0, self::CHANGES),
+        ] + $heads];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, [
+            'INSERT post_audit' => self::statements(1, 1),
+            'INSERT tag_audit' => self::statements(1, 1),
+        ] + $heads];
+    }
+
+    /**
+     * A provider with this batch size and its schema, then the statements counted from now on (record() starts again).
+     */
+    /**
+     * A transaction that writes to a table whose head is known and to one whose head is not upserts both, so that
+     * the heads are all locked in one order (an upsert locks an existing head at once on MySQL and MariaDB).
+     */
+    public function testKnownHeadsAreUpsertedWithANewOne(): void
+    {
+        $this->useBatchSize(0, true);
+        // the head of author_audit created, then found (known from then on)
+        $this->flushAuthors(1);
+        $this->flushAuthors(1);
+        $this->record();
+
+        $em = $this->entityManager();
+        $em->persist(new Author()->setFullname('Author')->setEmail('author@example.com'));
+        $em->persist(new Post()->setTitle('Post')->setBody('Body')->setCreatedAt(new \DateTimeImmutable('2020-01-17 22:17:34')));
+        $em->flush();
+
+        $this->assertInstanceOf(StatementLog::class, $this->log);
+        $this->assertSame(['prepared' => 2, 'executed' => 2], $this->log->counts()['INSERT audit_chain'] ?? null);
+    }
+
+    /**
+     * A snapshot of a chained table locks the head before it reads the audit table: on SQLite, a transaction that reads
+     * before it writes fails when another one writes meanwhile.
+     */
+    public function testASnapshotLocksTheHeadBeforeItReads(): void
+    {
+        $this->useBatchSize(Configuration::BATCH_SIZE_AUTO, true);
+        $this->provider->getAuditor()->getConfiguration()->disable();
+        $this->flushAuthors(2);
+        $this->provider->getAuditor()->getConfiguration()->enable();
+        $this->record();
+
+        $this->assertSame(2, new Snapshotter($this->provider)->snapshot(Author::class)->snapshotted);
+
+        $this->assertInstanceOf(StatementLog::class, $this->log);
+        $lock = $this->log->firstExecution('SELECT audit_chain');
+        $read = $this->log->firstExecution('SELECT author_audit');
+        $this->assertNotNull($lock);
+        $this->assertNotNull($read);
+        $this->assertLessThan($read, $lock);
+    }
+
+    /**
      * @return array{prepared: int, executed: int}
      */
     private static function statements(int $prepared, int $executed): array
@@ -354,21 +535,26 @@ final class StatementCountTest extends TestCase
     private function assertStatements(array $expected): void
     {
         $this->assertInstanceOf(StatementLog::class, $this->log);
+        if (isset($expected['SELECT audit_chain']) && $this->entityManager()->getConnection()->getDatabasePlatform() instanceof SQLitePlatform) {
+            // SQLite has no FOR UPDATE: each locking read of the heads writes them unchanged first
+            $locks = $expected['SELECT audit_chain'];
+            $update = $expected['UPDATE audit_chain'] ?? self::statements(0, 0);
+            $expected['UPDATE audit_chain'] = self::statements($update['prepared'] + $locks['prepared'], $update['executed'] + $locks['executed']);
+        }
+
         ksort($expected);
         $this->assertSame($expected, $this->log->counts(
-            static fn (string $verb, string $table): bool => 'SELECT' === $verb || str_ends_with($table, '_audit') || 'audit_root' === $table
+            static fn (string $verb, string $table): bool => 'SELECT' === $verb || str_ends_with($table, '_audit') || \in_array($table, ['audit_root', 'audit_chain'], true)
         ));
     }
 
-    /**
-     * A provider with this batch size and its schema, then the statements counted from now on (record() starts again).
-     */
-    private function useBatchSize(int|string $batchSize): void
+    private function useBatchSize(int|string $batchSize, bool $integrity = false): void
     {
         $this->tearDownEntitySchemas();
         $this->tearDownAuditSchemas();
 
         $this->batchSize = $batchSize;
+        $this->integrity = $integrity;
         $this->createAndInitDoctrineProvider();
         // the connection outlives the provider: its insert buffer keeps the statements of the previous tests
         $this->provider->reset();
@@ -430,7 +616,7 @@ final class StatementCountTest extends TestCase
 
     private function createAndInitDoctrineProvider(): void
     {
-        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration(['batch_size' => $this->batchSize]));
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration(['batch_size' => $this->batchSize, 'integrity' => $this->integrity]));
     }
 
     private function entityManager(): EntityManagerInterface

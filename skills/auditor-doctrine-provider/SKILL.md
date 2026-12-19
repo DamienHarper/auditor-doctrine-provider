@@ -95,10 +95,14 @@ $auditor->registerProvider($provider);
 | `utf8_convert` | `false` | Convert strings to UTF-8 before storing |
 | `mask_secret` | `null` | Key of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` HMACs, 32 bytes min.; changing it changes later hashes |
 | `ignored_columns_resolver`, `root_resolver`, `entity_label_resolver`, `read_scope` | `null` | Callables, see docs |
+| `integrity` | `false` | Chain the entries of every audited entity (hash chain, see Integrity) |
+| `integrity_signing_key` | `null` | Base64 Ed25519 secret key signing the checkpoints (`audit:integrity:keygen`) |
+| `integrity_verify_keys` | `[]` | Base64 Ed25519 public keys of former signing keys, still accepted |
 | `viewer` | `true` | Used by the bundle viewer (`page_size` also defaults `paginate()`); auditor-bundle defaults it to `false` |
 
 Entity options: `enabled`, `ignored_columns`, `audited_columns` (allowlist), `roles` (`['view' => [...]]`),
-`max_age` (ISO 8601 duration) / `max_entries` (retention for `audit:clean`), `roots`.
+`max_age` (ISO 8601 duration) / `max_entries` (retention for `audit:clean`), `roots`, `integrity` (`?bool`, wins over
+`#[Auditable(integrity:)]` and the provider option; entities sharing an audit table must agree).
 Runtime: `$provider->getConfiguration()->enableAuditFor(Post::class)` / `disableAuditFor()`.
 Checks: `$provider->isAuditable($e)`, `isAudited($e)`, `isAuditedField($e, 'title')`.
 
@@ -109,7 +113,7 @@ use DH\Auditor\Attribute\{Auditable, Ignore, Mask, Security, DiffLabel, AuditRoo
 use DH\Auditor\Masking\MaskStrategy;
 
 #[ORM\Entity]
-#[Auditable]                               // enabled: true, maxAge: 'P7Y', maxEntries: 10_000 optional
+#[Auditable]                               // enabled: true, maxAge: 'P7Y', maxEntries: 10_000, integrity: true optional
 #[Security(view: ['ROLE_ADMIN'])]          // only declares roles: your core role_checker must enforce them (null = everyone reads)
 #[Ignore(field: 'inheritedSecret')]        // class-level form needs field:
 class Post
@@ -150,10 +154,12 @@ One table per audited entity (single table inheritance: one table for the hierar
 | `extra_data` | JSON, custom data (`extra_data_provider` or a `LifecycleEvent` listener) |
 | `blame_id` | user id |
 | `blame` | JSON: `username`, `user_fqdn`, `user_firewall`, `ip` (+ `impersonator` `{id, username, fqdn}` on switch user, + `via` with a blame context) |
-| `created_at` | datetime |
+| `created_at` | datetime (to the second in a chained table) |
+| `hash`, `previous_hash` | CHAR(64), chained tables only: SHA-256 of the entry linked to the previous one |
 
 JSON columns are native JSON on MySQL/MariaDB, JSONB on PostgreSQL, TEXT on SQLite. When an entity has roots, one
-`{table_prefix}audit_root` table per storage indexes entries under their roots.
+`{table_prefix}audit_root` table per storage indexes entries under their roots. With integrity, `{table_prefix}audit_chain`
+(head of each chained table) and `{table_prefix}audit_checkpoint` (seals, prunes, redactions) are created too.
 
 Create/update tables with **one** of:
 - `(new SchemaManager($provider))->updateAuditSchema()`, or `getUpdateAuditSchemaSql()` to get the SQL (no v1 guard,
@@ -177,12 +183,29 @@ not drop its audit table.
 | `audit:export` | `ExportAuditLogsCommand` | NDJSON/JSON/CSV export, `--id`, `--from`, `--to`, `--blame-id`, `--anonymize`, `--output` |
 | `audit:snapshot` | `SnapshotCommand` | Record the current state of existing entities (`--all`, `--batch-size`, `--force`, `--dry-run`) |
 | `audit:roots:rebuild` | `RebuildRootsCommand` | Rebuild the `audit_root` index (`--entity`, `--dry-run`) |
+| `audit:verify` | `VerifyAuditLogsCommand` | Verify the chained tables (`entities...`, `--from-last-seal`, `--format=json`); exit 1 on a finding |
+| `audit:checkpoint` | `CreateCheckpointCommand` | Seal each chained table with a signed checkpoint (needs `integrity_signing_key`); schedule it |
+| `audit:integrity:keygen` | `GenerateIntegrityKeyCommand` | Print a new Ed25519 key pair (`ext-sodium`); stores nothing |
 
 Standalone: `$application->addCommand((new UpdateSchemaCommand())->setAuditor($auditor));` for each command.
 They hold a host-local lock (Symfony Lock). A concurrent run prints "already running in another process": the schema
 and roots commands exit with a failure, `audit:clean`, `audit:export` and `audit:snapshot` with 0 (watch the output
 in cron jobs). `audit:export` takes an optional `entity` argument and `--format` (`ndjson` default, `json`, `csv`);
 `audit:snapshot` takes entities as arguments or `--all`; `audit:clean` also has `--dump-sql`.
+
+## Integrity (hash chain)
+
+- `integrity` chains the entries at the commit of the audited transaction: the heads are locked (`SELECT … FOR UPDATE`,
+  sorted) before the first entry, +2 statements per transaction (+3 on SQLite). Run `audit:schema:update` after enabling it.
+- Isolation: PostgreSQL READ COMMITTED (default); MariaDB 11.6+ READ COMMITTED or `innodb_snapshot_isolation=OFF`;
+  MySQL any level. MySQL, MariaDB, PostgreSQL and SQLite only. An audit table stored on another connection than its
+  entity manager (`storage_mapper`) is refused, and so are two storages with a chained audit table of the same name
+  (schema update, integrity commands). A chained table stays chained: `audit:schema:update` refuses to turn its
+  `integrity` off (drop its `hash`/`previous_hash` columns and its head to stop chaining it).
+- `IntegrityManager` (`Persistence\Integrity`): `getChainedTables()`, `verify($auditTable, fromLastSeal: …)` →
+  `IntegrityReport` (`isValid()`, `getViolations()`), `seal()`, `recordRedaction($auditTable, $id)` after a GDPR
+  erasure (the chain is not rewritten). `audit:clean` / retention delete only the start of a chain (`prune` checkpoint).
+- `CheckpointCreatedEvent` (core) is dispatched after each committed checkpoint: copy it outside the database.
 
 ## Migrating from 1.x (schema v1 → v2)
 

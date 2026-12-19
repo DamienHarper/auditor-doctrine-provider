@@ -53,14 +53,21 @@ trait BenchSetupTrait
         $auditorConfig = new AuditorConfiguration(['timezone' => 'UTC', 'enabled' => true]);
         $auditor       = new Auditor($auditorConfig, new EventDispatcher());
 
-        $providerConfig = new Configuration([
+        $options = [
             'table_prefix'    => '',
             'table_suffix'    => '_audit',
             'ignored_columns' => [],
             'entities'        => [],
             // BENCH_BATCH_SIZE=500 measures the multi-row INSERT of audit entries, BENCH_BATCH_SIZE=auto the default
             'batch_size'      => 'auto' === getenv('BENCH_BATCH_SIZE') ? 'auto' : max(0, (int) (getenv('BENCH_BATCH_SIZE') ?: 0)),
-        ]);
+        ];
+        // BENCH_INTEGRITY=1 chains the audit tables (integrity): the cost of the head lock and of the hashes. The option
+        // is only given when set, so that the benchmarks still run on a base without it (bench.yml)
+        if ('1' === getenv('BENCH_INTEGRITY')) {
+            $options['integrity'] = true;
+        }
+
+        $providerConfig = new Configuration($options);
         $this->provider = new DoctrineProvider($providerConfig);
         $auditor->registerProvider($this->provider);
 

@@ -53,6 +53,11 @@
       },
       {
         "type": "doc",
+        "id": "providers/doctrine/integrity",
+        "label": "Integrity"
+      },
+      {
+        "type": "doc",
         "id": "providers/doctrine/performance",
         "label": "Performance"
       }

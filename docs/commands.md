@@ -1,5 +1,5 @@
 ---
-description: "Reference of the console commands of the Doctrine provider: audit schema update and migration, cleaning and retention, snapshots, export and root indexing."
+description: "Reference of the console commands of the Doctrine provider: audit schema update and migration, cleaning and retention, snapshots, export, root indexing and integrity verification."
 ---
 
 # Console Commands
@@ -23,6 +23,10 @@ When using auditor-bundle or the standalone `auditor-doctrine-provider`, these c
 | `audit:snapshot`         | Record the current state of existing entities        |
 | `audit:export`           | Export audit entries as NDJSON, JSON or CSV          |
 | `audit:roots:rebuild`    | Index existing entries under their audit roots       |
+| `audit:verify`           | Verify the chained audit tables (integrity)          |
+| `audit:checkpoint`       | Seal the chained audit tables with a signed checkpoint |
+| `audit:integrity:adopt`  | Chain the entries written before integrity was enabled |
+| `audit:integrity:keygen` | Generate the key pair of the checkpoints             |
 
 ## 🛠️ `audit:schema:update`
 
@@ -298,10 +302,10 @@ untouched unless a default max age is configured.
 
 ### Exit Codes
 
-| Code | Meaning                        |
-|------|--------------------------------|
-| 0    | Success or cancelled by user   |
-| 1    | Error                          |
+| Code | Meaning                                                                                              |
+|------|------------------------------------------------------------------------------------------------------|
+| 0    | Success or cancelled by user                                                                         |
+| 1    | Error, or an entity that could not be cleaned (a chained table being adopted), the others being cleaned; or a chained table cleaned whose `prune` checkpoint could not be published (a listener of `CheckpointCreatedEvent` failed: its entries are deleted, the checkpoint stored) |
 
 ## 📸 `audit:snapshot`
 
@@ -408,6 +412,133 @@ php bin/console audit:roots:rebuild [--entity=FQCN ...] [--dry-run]
 
 See [Histories](https://damienharper.github.io/auditor-docs/auditor/history) and the
 [Doctrine provider history page](querying/history.md#rebuilding-the-index).
+
+---
+
+## 🔐 `audit:verify`
+
+Verifies the chained audit tables (see [Integrity](providers/doctrine/integrity.md)): every entry is hashed again
+and compared with the chain, the checkpoints are checked (signatures included when verify keys are configured), and
+the end of each chain is compared with its head. Read-only.
+
+### Usage
+
+```bash
+php bin/console audit:verify [<entities>...] [--from-last-seal] [--anchor=FILE] [--format=text|json]
+```
+
+### Arguments and options
+
+<!-- reference:command audit:verify -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `entities...` |  |  | Entities (FQCN) whose audit table is verified, every chained audit table by default |
+| `--from-last-seal` |  |  | Verify the entries written after the last seal of each table only (faster; the seal itself is checked) |
+| `--anchor=ANCHOR` |  |  | Copy of the checkpoints kept outside the database (an NDJSON file): every checkpoint it holds must be in the database, unchanged |
+| `--format=FORMAT` |  | `text` | Output format: "text" or "json" |
+<!-- /reference -->
+
+### Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| 0    | Every chain is intact (notices, such as entries written before the table was chained, do not count) |
+| 1    | A finding: a modified, deleted, inserted or unchained entry, a broken or unsigned checkpoint…; or an anchored copy that cannot be read (the tables are verified without it), or that does not exist although a table has checkpoints (`anchor_unavailable`); or a table that cannot be verified (`unverifiable`: the others are verified) |
+| 2    | Invalid `--format` |
+
+```bash
+# Every chained table, from the start of each chain
+php bin/console audit:verify
+
+# Only what was written since the last seal of each table (fast enough for a cron job)
+php bin/console audit:verify --from-last-seal
+
+# Machine-readable report, for monitoring
+php bin/console audit:verify --format=json
+
+# Compared with the copy of the checkpoints kept outside the database
+php bin/console audit:verify --anchor=/mnt/worm/checkpoints.ndjson
+```
+
+---
+
+## ✍️ `audit:checkpoint`
+
+Seals each chained audit table: a checkpoint of the id and hash of its last entry, signed with the
+`integrity_signing_key` option and linked to the previous checkpoint of the table. A table whose last checkpoint
+already seals its last entry is left as it is. Without signing key, the command fails: an unsigned seal proves
+nothing. Each checkpoint dispatches a `CheckpointCreatedEvent`, to publish it outside the database. A table that cannot
+be sealed is reported and does not stop the others, and so is a table whose checkpoint is stored but whose
+`CheckpointCreatedEvent` listener failed (it is listed with its checkpoint); the command then exits with a failure.
+With `integrity_timestamp_authorities`, each checkpoint of the table without a timestamp of an authority is then
+timestamped (see [Timestamps](providers/doctrine/integrity.md#-timestamps)); an authority that fails makes the
+command exit with a failure, the next run tries again, and so does a checkpoint that does not verify (it is not
+timestamped: run `audit:verify`).
+
+### Usage
+
+```bash
+php bin/console audit:checkpoint [<entities>...]
+```
+
+### Arguments and options
+
+<!-- reference:command audit:checkpoint -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `entities...` |  |  | Entities (FQCN) whose audit table is sealed, every chained audit table by default |
+<!-- /reference -->
+
+Run it on a schedule (every five minutes, every hour…): an entry can only be removed without a trace after the last
+checkpoint, by someone who can also rewrite the head of its table.
+
+---
+
+## 📥 `audit:integrity:adopt`
+
+Chains the entries written before a table was chained, then links the entries chained since after them (see
+[Adopting existing entries](providers/doctrine/integrity.md#-adopting-existing-entries)). Refused on a table that has
+a checkpoint, or whose chain is broken. An interrupted run goes on where it stopped; `--abandon` gives up an
+adoption that cannot finish. Locked: one run at a time.
+
+### Usage
+
+```bash
+php bin/console audit:integrity:adopt [<entities>...] [--batch-size=1000] [--seal] [--dry-run] [--abandon]
+```
+
+### Arguments and options
+
+<!-- reference:command audit:integrity:adopt -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `entities...` |  |  | Entities (FQCN) whose audit table is adopted, every chained audit table by default |
+| `--batch-size=BATCH_SIZE` |  | `1000` | Entries chained (or unchained, with --abandon) per transaction |
+| `--seal` |  |  | Seal each adopted table right away (needs the signing key) |
+| `--dry-run` |  |  | Count the entries to chain, change nothing |
+| `--abandon` |  |  | Abandon the adoption in progress: the old entries it chained are unchained again |
+<!-- /reference -->
+
+---
+
+## 🔑 `audit:integrity:keygen`
+
+Generates an Ed25519 key pair (needs `ext-sodium`): the signing key goes in a secret of the application
+(`integrity_signing_key`), the verify key to whoever verifies the audit tables (`integrity_verify_keys`). Nothing is
+stored.
+
+### Usage
+
+```bash
+php bin/console audit:integrity:keygen
+```
+
+### Arguments and options
+
+<!-- reference:command audit:integrity:keygen -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+<!-- /reference -->
 
 ---
 
