@@ -305,7 +305,7 @@ untouched unless a default max age is configured.
 | Code | Meaning                                                                                              |
 |------|------------------------------------------------------------------------------------------------------|
 | 0    | Success or cancelled by user                                                                         |
-| 1    | Error, or an entity that could not be cleaned (a chained table being adopted), the others being cleaned |
+| 1    | Error, or an entity that could not be cleaned (a chained table being adopted), the others being cleaned; or a chained table cleaned whose `prune` checkpoint could not be published (a listener of `CheckpointCreatedEvent` failed: its entries are deleted, the checkpoint stored) |
 
 ## 📸 `audit:snapshot`
 

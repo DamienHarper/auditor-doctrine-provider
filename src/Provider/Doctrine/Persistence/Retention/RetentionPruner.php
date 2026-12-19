@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Persistence\Retention;
 
+use DH\Auditor\Exception\CheckpointDispatchException;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Model\RetentionPolicy;
 use DH\Auditor\Provider\Doctrine\Configuration;
@@ -133,6 +134,10 @@ final readonly class RetentionPruner
      * @param bool                    $dryRun        when true, statements are computed but not executed
      *
      * @return list<string> the DELETE statements, parameters inlined, for display purposes
+     *
+     * @throws CheckpointDispatchException when the prune checkpoint of a chained table is stored but a listener of
+     *                                     CheckpointCreatedEvent failed: the entries are deleted all the same, the
+     *                                     statements run are in the exception
      */
     public function pruneEntity(string $entity, ?RetentionPolicy $policy, ?\DateTimeImmutable $defaultCutoff, bool $dryRun = false): array
     {
@@ -252,12 +257,24 @@ final readonly class RetentionPruner
             $parameters['discriminator'] = $discriminator;
         }
 
-        [, $statements] = new IntegrityManager($this->provider)->prunePrefix($auditTable, $condition, $parameters, $dryRun);
+        $failure = null;
+
+        try {
+            [, $statements] = new IntegrityManager($this->provider)->prunePrefix($auditTable, $condition, $parameters, $dryRun);
+        } catch (CheckpointDispatchException $checkpointDispatchException) {
+            // the entries are deleted and the checkpoint stored, only its publication failed: the index is pruned too
+            $failure = $checkpointDispatchException;
+            $statements = $checkpointDispatchException->statements;
+        }
 
         $configuration = $this->provider->getConfiguration();
         \assert($configuration instanceof Configuration);
         if ([] !== $statements && $this->hasRootIndex($connection, $configuration)) {
             $statements[] = $this->pruneRootIndex($connection, $configuration->getRootIndexTableName(), $auditTable, $dryRun);
+        }
+
+        if ($failure instanceof CheckpointDispatchException) {
+            throw $failure->withStatements($statements);
         }
 
         return $statements;

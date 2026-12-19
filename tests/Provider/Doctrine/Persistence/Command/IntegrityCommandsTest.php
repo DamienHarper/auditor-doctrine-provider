@@ -395,6 +395,24 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertSame(3, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM '.$this->auditTable(Author::class)));
     }
 
+    public function testATableWhosePruneCheckpointIsNotPublishedIsCleaned(): void
+    {
+        $this->writeAuthors();
+        $this->connection()->executeStatement(\sprintf("UPDATE %s SET created_at = '2026-01-01 00:00:00'", $this->auditTable(Author::class)));
+        $this->connection()->executeStatement(\sprintf("INSERT INTO %s (schema_version, type, object_id, diffs, created_at) VALUES (2, 'insert', '1', '{}', '2026-01-01 00:00:00')", $this->auditTable(Post::class)));
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (CheckpointCreatedEvent $event): void {
+            throw new \RuntimeException('Unreachable storage.');
+        });
+        $tester = new CommandTester(new CleanAuditLogsCommand()->setAuditor($this->provider->getAuditor()));
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['keep' => 'P1D', '--no-confirm' => true, '--dump-sql' => true], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString(\sprintf('The audit entries of %s were cleaned, but their prune checkpoint was not published: The prune checkpoint #', Author::class), self::flat($tester->getErrorOutput()));
+        $this->assertStringContainsString('a listener of CheckpointCreatedEvent failed: Unreachable storage.', self::flat($tester->getErrorOutput()));
+        $this->assertStringContainsString('DELETE FROM '.$this->auditTable(Author::class), $tester->getDisplay(), 'The statements run are listed.');
+        $this->assertSame(0, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM '.$this->auditTable(Author::class)));
+        $this->assertSame(0, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM '.$this->auditTable(Post::class)), 'The other tables are cleaned.');
+    }
+
     public function testAnAdoptionThatCannotBeCheckedDoesNotStopTheCommand(): void
     {
         $this->insertOldEntry();

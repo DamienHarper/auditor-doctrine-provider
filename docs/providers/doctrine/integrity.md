@@ -146,7 +146,8 @@ of the table. A `CheckpointCreatedEvent` is dispatched (on the auditor's event d
 committed: publish the checkpoint outside of the database (object storage with a retention lock, a timestamping
 authority…) and a rewrite of the checkpoints themselves is found too. A listener that fails does not undo the
 checkpoint: `IntegrityManager` throws a `DH\Auditor\Exception\CheckpointDispatchException`, whose `$checkpoint` is the
-stored checkpoint, to publish again.
+stored checkpoint, to publish again. A prune deletes its entries all the same (the `RetentionPruner` prunes the root
+index too): the statements run are in `$statements`.
 
 ## ⏰ Timestamps
 

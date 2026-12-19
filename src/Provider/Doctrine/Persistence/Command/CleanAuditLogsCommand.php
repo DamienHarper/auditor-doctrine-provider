@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Auditor;
+use DH\Auditor\Exception\CheckpointDispatchException;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Model\RetentionPolicy;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
@@ -152,6 +153,10 @@ final class CleanAuditLogsCommand extends Command
                 try {
                     $statements = $pruner->pruneEntity($entity, $policies[$entity] ?? null, $until, $dryRun);
                     array_push($queries, ...$statements);
+                } catch (CheckpointDispatchException $checkpointDispatchException) {
+                    // deleted all the same: only the publication of the prune checkpoint failed
+                    array_push($queries, ...$checkpointDispatchException->statements);
+                    $failures[] = \sprintf('The audit entries of %s were cleaned, but their prune checkpoint was not published: %s', $entity, $checkpointDispatchException->getMessage());
                 } catch (\Throwable $throwable) {
                     $failures[] = \sprintf('The audit entries of %s could not be cleaned: %s', $entity, $throwable->getMessage());
                 }
