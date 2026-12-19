@@ -109,7 +109,7 @@ final class DoctrineSubscriber implements ResetInterface
                 try {
                     // chained audit tables (integrity): their heads are locked until the COMMIT; an invalid integrity
                     // configuration throws here, and the flusher is still dropped
-                    $chainHeads = $this->provider->createChainHeads();
+                    $chainHeads = $this->provider->createChainHeads($entityManager->getConnection());
                     $this->provider->useChainHeads($chainHeads);
                     if ($chainHeads instanceof ChainHeads) {
                         $this->provider->lockChainHeads($chainHeads, $entityManager->getConnection(), [
@@ -120,6 +120,7 @@ final class DoctrineSubscriber implements ResetInterface
 
                     // a listener of the audit events may flush again: its entries are written in the same pass
                     for ($batch = $transaction; $batch instanceof Transaction; $batch = $this->nextConfirmedTransaction($entityManagerId)) {
+                        $chainHeads?->addTransaction($batch->getTransactionId());
                         $hasEntries = $hasEntries || !$this->isEmpty($batch);
                         $this->provider->getTransactionManager()->process($batch);
                     }

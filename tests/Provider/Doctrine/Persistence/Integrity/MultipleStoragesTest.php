@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity;
 
+use DH\Auditor\Event\LifecycleEvent;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Integrity\Checkpoint;
 use DH\Auditor\Integrity\KeyPair;
@@ -27,7 +28,9 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Uid\Ulid;
 
 /**
  * Chained audit tables stored by two storages, each on the connection of the entity manager it audits.
@@ -77,6 +80,69 @@ final class MultipleStoragesTest extends TestCase
         $report = $manager->verify('writer_audit');
         $this->assertSame([ViolationKind::ModifiedEntry], array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $report->getViolations()));
         $this->assertTrue($manager->verify('author_audit')->isValid());
+    }
+
+    /**
+     * An entry dispatched by hand while another connection commits (here by a listener of its audit events) is linked
+     * in a transaction of its own connection, as at any other time, never in the insert buffer of the other commit:
+     * it is kept when that commit fails.
+     */
+    #[TestWith([0, false])]
+    #[TestWith(['auto', false])]
+    #[TestWith([0, true])]
+    #[TestWith(['auto', true])]
+    public function testAnEntryDispatchedByHandWhileAnotherConnectionCommitsIsLinkedApart(int|string $batchSize, bool $flushFails): void
+    {
+        $this->build(__DIR__.'/../../Fixtures/Integrity/SecondStorage', Writer::class, options: ['batch_size' => $batchSize]);
+        new SchemaManager($this->provider)->updateAuditSchema();
+        $dispatcher = $this->provider->getAuditor()->getEventDispatcher();
+        $dispatched = false;
+        $authors = 0;
+        // dispatched with the second entry of the commit: the first one is in its buffer, the next ones too
+        $dispatcher->addListener(LifecycleEvent::class, static function (LifecycleEvent $event) use ($dispatcher, &$dispatched, &$authors, $flushFails): void {
+            if (Author::class !== $event->getPayload()['entity'] || 2 !== ++$authors) {
+                return;
+            }
+
+            $dispatched = true;
+            $dispatcher->dispatch(new LifecycleEvent([
+                'entity' => Writer::class,
+                'table' => 'writer_audit',
+                'schema_version' => 2,
+                'type' => 'update',
+                'object_id' => '1',
+                'discriminator' => null,
+                'transaction_id' => (string) new Ulid(),
+                'diffs' => '{"source":{"id":"1"},"changes":{"name":{"old":null,"new":"Jane Doe"}}}',
+                'extra_data' => null,
+                'blame_id' => null,
+                'blame' => null,
+                'created_at' => '2026-12-19 21:00:00',
+            ]));
+            if ($flushFails) {
+                throw new \RuntimeException('Refused.');
+            }
+        });
+
+        try {
+            foreach (['John', 'Jane', 'Jim'] as $name) {
+                $this->first->persist(new Author()->setFullname($name.' Doe')->setEmail(mb_strtolower($name).'@example.com'));
+            }
+
+            $this->first->flush();
+            $this->assertFalse($flushFails);
+        } catch (\RuntimeException $runtimeException) {
+            $this->assertTrue($flushFails);
+            $this->assertSame('Refused.', $runtimeException->getMessage());
+        }
+
+        $this->assertTrue($dispatched);
+        $manager = new IntegrityManager($this->provider);
+        foreach (['author_audit' => $flushFails ? 0 : 3, 'writer_audit' => 1] as $table => $entries) {
+            $report = $manager->verify($table);
+            $this->assertTrue($report->isValid(), $table);
+            $this->assertSame($entries, $report->entries, $table);
+        }
     }
 
     /**
@@ -175,16 +241,17 @@ final class MultipleStoragesTest extends TestCase
     /**
      * Two entity managers, each audited and stored on its own database: the Blog entities on the first, $entity on
      * the second.
+     *
+     * @param list<class-string>   $others  more entities of the first entity manager
+     * @param array<string, mixed> $options more options of the provider
      */
-    /**
-     * @param list<class-string> $others more entities of the first entity manager
-     */
-    private function build(string $path, string $entity, array $others = []): void
+    private function build(string $path, string $entity, array $others = [], array $options = []): void
     {
         $auditor = $this->createAuditor();
         $this->provider = new DoctrineProvider($this->createProviderConfiguration([
             'integrity' => true,
             'integrity_signing_key' => KeyPair::generate()->secretKey,
+            ...$options,
         ]));
 
         $attributes = __DIR__.'/../../../../../src/Provider/Doctrine/Auditing/Attribute';
