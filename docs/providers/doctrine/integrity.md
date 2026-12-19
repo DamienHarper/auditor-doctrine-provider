@@ -178,14 +178,17 @@ its signed payload. `audit:verify` checks each token (CMS signature, certificate
 without trusted certificate, or for a kind of timestamp it does not know, it reports the `unverified_timestamps`
 notice. Once the certificate of an authority has expired, its tokens are reported as `untrusted_timestamp`, unless
 another authority timestamped the checkpoint (the `superseded_timestamps` notice then): timestamp with a second
-authority to keep the checkpoints provable. See
+authority to keep the checkpoints provable. The checkpoints written after the first timestamped one that have no
+timestamp are the `untimestamped_checkpoints` notice (an authority that failed, or checkpoints signed again). See
 [Timestamps](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#-timestamps).
 
 ## 📌 Anchored copy
 
 A copy of the checkpoints kept outside the database finds what the database alone cannot: the last checkpoints
 deleted, then the entries after the last one left rewritten. `NdjsonCheckpointLog` (core) appends each checkpoint to
-a file, one JSON object per line; put it on a write-once storage, or commit it to a Git repository:
+a file, one JSON object per line; put it on a write-once storage, or commit it to a Git repository. Create the file
+once, empty (`touch /mnt/worm/checkpoints.ndjson`): a checkpoint is never appended to a file that does not exist, so
+that a copy that was deleted fails the next publication instead of being started again:
 
 ```php
 use DH\Auditor\Event\CheckpointCreatedEvent;
@@ -203,12 +206,12 @@ Every checkpoint of the copy must be in the database, unchanged (`anchor_mismatc
 database missing from the copy are reported by the `unanchored_checkpoints` notice. Any other store (an S3 bucket with
 Object Lock, a transparency log) implements `CheckpointPublisherInterface`.
 
-A copy that does not exist yet (no checkpoint published) is fine for the tables without checkpoint; a table that has
-some is reported as `anchor_unavailable`: they were never published, or the copy was deleted. A copy that cannot be
-read is reported as `anchor_unavailable` on every table, verified without it. Both fail the command. A checkpoint whose
+A copy that does not exist (not created yet) is fine for the tables without checkpoint; a table that has some is
+reported as `anchor_unavailable`: they were never published, or the copy was deleted. A copy that cannot be read is
+reported as `anchor_unavailable` on every table, verified without it. Both fail the command. A checkpoint whose
 publication failed is appended to the copy with `$log->publishMissing($manager->getCheckpoints($auditTable))` (the
-scheduled seals of auditor-bundle do it), never to a copy that does not exist: to anchor the checkpoints of tables
-sealed before the copy was configured, create the file empty first.
+scheduled seals of auditor-bundle do it; so are the checkpoints of the tables sealed before the copy was set up),
+never to a copy that does not exist.
 
 ## 📥 Adopting existing entries
 

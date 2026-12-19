@@ -164,6 +164,7 @@ final class IntegrityCommandsTest extends TestCase
     public function testVerifyComparesWithTheAnchoredCopy(): void
     {
         $path = sys_get_temp_dir().'/dh_auditor_anchor_'.bin2hex(random_bytes(4)).'.ndjson';
+        touch($path);
         $log = new NdjsonCheckpointLog($path);
         $this->provider->getAuditor()->getEventDispatcher()->addListener(CheckpointCreatedEvent::class, static function (CheckpointCreatedEvent $event) use ($log): void {
             $log->publish($event->checkpoint);
