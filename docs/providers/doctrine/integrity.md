@@ -203,6 +203,12 @@ Every checkpoint of the copy must be in the database, unchanged (`anchor_mismatc
 database missing from the copy are reported by the `unanchored_checkpoints` notice. Any other store (an S3 bucket with
 Object Lock, a transparency log) implements `CheckpointPublisherInterface`.
 
+A copy that does not exist yet (no checkpoint published) is fine for the tables without checkpoint; for a table that
+has some, the command fails: they were never published, or the copy was deleted. A copy that cannot be read fails the
+command too, after verifying the tables without it. A checkpoint whose publication failed is appended to the copy with
+`$log->publishMissing($manager->getCheckpoints($auditTable))` (the scheduled seals of auditor-bundle do it), never to a
+copy that does not exist.
+
 ## 📥 Adopting existing entries
 
 The entries written before a table was chained are left out of the chain (the `entries_before_activation` notice).

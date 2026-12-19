@@ -76,31 +76,42 @@ final class VerifyAuditLogsCommand extends Command
         if ([] === $tables) {
             $io->getErrorStyle()->warning('No audit table is chained: enable the "integrity" option of the provider or of an entity.');
 
-            return 'json' === $format ? $this->json($output, []) : Command::SUCCESS;
+            return 'json' === $format ? $this->json($output, [], false) : Command::SUCCESS;
         }
 
+        // a copy that cannot be read does not stop the verification: the tables are verified without it, and the
+        // command fails
+        $log = null;
         $anchored = null;
+        $anchorFailed = false;
         $anchor = $input->getOption('anchor');
         if (\is_string($anchor) && '' !== $anchor) {
-            try {
-                $anchored = new NdjsonCheckpointLog($anchor)->read();
-            } catch (InvalidArgumentException $invalidArgumentException) {
-                $io->getErrorStyle()->error($invalidArgumentException->getMessage());
+            $log = new NdjsonCheckpointLog($anchor);
 
-                return Command::FAILURE;
+            try {
+                // created by the first checkpoint published: a table without checkpoint has nothing to compare
+                $anchored = $log->exists() ? $log->read() : null;
+            } catch (InvalidArgumentException $invalidArgumentException) {
+                $io->getErrorStyle()->error($invalidArgumentException->getMessage().' The tables are verified without it.');
+                $anchorFailed = true;
             }
         }
 
         $reports = [];
         foreach (array_keys($tables) as $auditTable) {
+            if ($log instanceof NdjsonCheckpointLog && null === $anchored && !$anchorFailed && [] !== $manager->getCheckpoints($auditTable)) {
+                $io->getErrorStyle()->error(\sprintf('The anchored copy "%s" does not exist, although "%s" has checkpoints: they were never published, or the copy was deleted.', $anchor, $auditTable));
+                $anchorFailed = true;
+            }
+
             $reports[] = $manager->verify($auditTable, (bool) $input->getOption('from-last-seal'), $anchored);
         }
 
         if ('json' === $format) {
-            return $this->json($output, $reports);
+            return $this->json($output, $reports, $anchorFailed);
         }
 
-        $valid = true;
+        $valid = !$anchorFailed;
         foreach ($reports as $report) {
             $valid = $this->text($io, $report) && $valid;
         }
@@ -111,14 +122,15 @@ final class VerifyAuditLogsCommand extends Command
     /**
      * @param list<IntegrityReport> $reports
      */
-    private function json(OutputInterface $output, array $reports): int
+    private function json(OutputInterface $output, array $reports, bool $anchorFailed): int
     {
+        $valid = !$anchorFailed && array_all($reports, static fn (IntegrityReport $report): bool => $report->isValid());
         $output->writeln(json_encode([
-            'valid' => array_all($reports, static fn (IntegrityReport $report): bool => $report->isValid()),
+            'valid' => $valid,
             'tables' => array_map(static fn (IntegrityReport $report): array => $report->toArray(), $reports),
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
 
-        return array_all($reports, static fn (IntegrityReport $report): bool => $report->isValid()) ? Command::SUCCESS : Command::FAILURE;
+        return $valid ? Command::SUCCESS : Command::FAILURE;
     }
 
     private function text(SymfonyStyle $io, IntegrityReport $report): bool

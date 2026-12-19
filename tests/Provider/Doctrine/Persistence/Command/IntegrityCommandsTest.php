@@ -182,10 +182,29 @@ final class IntegrityCommandsTest extends TestCase
             $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path]));
             $this->assertStringContainsString('anchor_mismatch', $tester->getDisplay());
 
+            // a copy not created yet: nothing to compare for a table without checkpoint
+            $tester->execute(['--anchor' => $path.'.missing']);
+            $tester->assertCommandIsSuccessful();
+            new CommandTester($this->checkpointCommand())->execute([]);
             $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path.'.missing'], ['capture_stderr_separately' => true]));
-            $this->assertStringContainsString('cannot be read', $tester->getErrorOutput());
+            $this->assertStringContainsString(\sprintf('The anchored copy "%s.missing" does not exist, although "%s" has checkpoints: they were never published, or the copy was deleted.', $path, $this->auditTable(Author::class)), self::flat($tester->getErrorOutput()));
+            $this->assertStringContainsString('The chain is intact.', $tester->getDisplay(), 'the table is verified');
+
+            // a copy that cannot be read: the tables are verified without it
+            file_put_contents($path.'.broken', "not json\n");
+            $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path.'.broken'], ['capture_stderr_separately' => true]));
+            $this->assertStringContainsString('is not JSON', self::flat($tester->getErrorOutput()));
+            $this->assertStringContainsString('The tables are verified without it.', self::flat($tester->getErrorOutput()));
+            $this->assertStringNotContainsString('does not exist', self::flat($tester->getErrorOutput()));
+            $this->assertStringContainsString('The chain is intact.', $tester->getDisplay());
+            $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path.'.broken', '--format' => 'json'], ['capture_stderr_separately' => true]));
+            $json = json_decode($tester->getDisplay(), true);
+            $this->assertIsArray($json);
+            $this->assertFalse($json['valid']);
+            $this->assertTrue($json['tables'][0]['valid']);
         } finally {
             @unlink($path);
+            @unlink($path.'.broken');
         }
     }
 
@@ -422,6 +441,11 @@ final class IntegrityCommandsTest extends TestCase
             $this->assertStringContainsString('No audit table is chained', $tester->getErrorOutput());
             $this->assertSame('', mb_trim($tester->getDisplay()));
         }
+
+        $tester = new CommandTester($this->verifyCommand());
+        $tester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]);
+        $tester->assertCommandIsSuccessful();
+        $this->assertSame(['valid' => true, 'tables' => []], json_decode($tester->getDisplay(), true));
     }
 
     public function testKeygenPrintsAUsableKeyPair(): void
