@@ -302,10 +302,10 @@ untouched unless a default max age is configured.
 
 ### Exit Codes
 
-| Code | Meaning                        |
-|------|--------------------------------|
-| 0    | Success or cancelled by user   |
-| 1    | Error                          |
+| Code | Meaning                                                                                              |
+|------|------------------------------------------------------------------------------------------------------|
+| 0    | Success or cancelled by user                                                                         |
+| 1    | Error, or an entity that could not be cleaned (a chained table being adopted), the others being cleaned |
 
 ## 📸 `audit:snapshot`
 

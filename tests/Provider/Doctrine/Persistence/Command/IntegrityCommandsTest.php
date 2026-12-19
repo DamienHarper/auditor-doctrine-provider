@@ -11,6 +11,7 @@ use DH\Auditor\Integrity\Timestamp\Timestamp;
 use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\AdoptAuditLogsCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\CleanAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CreateCheckpointCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\GenerateIntegrityKeyCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\VerifyAuditLogsCommand;
@@ -338,6 +339,25 @@ final class IntegrityCommandsTest extends TestCase
         $tester->execute(['--abandon' => true]);
         $tester->assertCommandIsSuccessful();
         $this->assertMatchesRegularExpression('/'.$table.'\s+no adoption in progress/', $tester->getDisplay());
+    }
+
+    public function testATableBeingAdoptedIsNotCleanedAndDoesNotStopTheOthers(): void
+    {
+        $this->insertOldEntry();
+        $this->writeAuthors();
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET adoption = 1 WHERE audit_table = ?', $this->chainTable()), [$this->auditTable(Author::class)]);
+        $this->connection()->executeStatement(\sprintf("INSERT INTO %s (schema_version, type, object_id, diffs, created_at) VALUES (2, 'insert', '1', '{}', '2026-01-01 00:00:00')", $this->auditTable(Post::class)));
+        $tester = new CommandTester(new CleanAuditLogsCommand()->setAuditor($this->provider->getAuditor()));
+        $refusal = \sprintf('The audit entries of %s could not be cleaned: An adoption of the old entries of "%s" is in progress', Author::class, $this->auditTable(Author::class));
+
+        // the dry run says it too
+        $this->assertSame(Command::FAILURE, $tester->execute(['keep' => 'P1D', '--no-confirm' => true, '--dry-run' => true], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString($refusal, self::flat($tester->getErrorOutput()));
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['keep' => 'P1D', '--no-confirm' => true], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString($refusal, self::flat($tester->getErrorOutput()));
+        $this->assertSame(0, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM '.$this->auditTable(Post::class)), 'The other tables are cleaned.');
+        $this->assertSame(3, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM '.$this->auditTable(Author::class)));
     }
 
     public function testAnAdoptionThatCannotBeCheckedDoesNotStopTheCommand(): void

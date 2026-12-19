@@ -12,6 +12,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity\IntegrityManagerTest;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 
 /**
  * Chains the entries an audit table holds from before it was chained (`audit:integrity:adopt`), so that the whole
@@ -110,8 +111,12 @@ final readonly class AuditAdopter
         if (null === $adoption) {
             $connection->transactional(function (Connection $connection) use ($auditTable, $lastOld): void {
                 $this->provider->newChainHeads()->lock($connection, [$auditTable]);
-                // a checkpoint written since the check above
+                // a checkpoint written since the check above, or an adoption started by another process
                 $this->assertNoCheckpoint($connection, $auditTable);
+                if (null !== $this->adoption($connection, $auditTable)) {
+                    throw new \LogicException(\sprintf('An adoption of the old entries of "%s" was started by another process meanwhile: run the command again once it is finished.', $auditTable));
+                }
+
                 $connection->executeStatement(\sprintf('UPDATE %s SET adoption = ? WHERE audit_table = ?', $this->configuration->getChainTableName()), [$lastOld, $auditTable], [ParameterType::INTEGER, ParameterType::STRING]);
             });
         }
@@ -137,6 +142,10 @@ final readonly class AuditAdopter
                         $after = (int) self::int($row['id']);
                         ++$count;
                     }
+
+                    // still in progress: an abandon (by another process) either ran before, and this batch is rolled
+                    // back, or waits for its commit, and unchains it too. The row is locked until the commit only
+                    $this->assertAdoption($connection, $auditTable, $lastOld, lock: true);
                 });
             } while ($count === $batchSize);
         }
@@ -184,6 +193,7 @@ final readonly class AuditAdopter
         $chainHeads = $this->provider->newChainHeads();
         $chainHeads->lock($connection, [$auditTable]);
         $this->assertNoCheckpoint($connection, $auditTable);
+        $this->assertAdoption($connection, $auditTable, $lastOld);
         $head = $this->head($connection, $auditTable);
 
         $linked = 0;
@@ -287,9 +297,25 @@ final readonly class AuditAdopter
     /**
      * The last old entry of the adoption in progress, null when there is none.
      */
-    private function adoption(Connection $connection, string $auditTable): ?int
+    private function adoption(Connection $connection, string $auditTable, bool $lock = false): ?int
     {
-        return self::int($connection->fetchOne(\sprintf('SELECT adoption FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName()), [$auditTable]));
+        // a locking read sees the last committed value, whatever the isolation level; SQLite has one writer at a time
+        $sql = \sprintf('SELECT adoption FROM %s WHERE audit_table = ?', $this->configuration->getChainTableName());
+        if ($lock && !$connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $sql .= ' FOR UPDATE';
+        }
+
+        return self::int($connection->fetchOne($sql, [$auditTable]));
+    }
+
+    /**
+     * @throws \LogicException when the adoption was abandoned (or finished) by another process
+     */
+    private function assertAdoption(Connection $connection, string $auditTable, int $lastOld, bool $lock = false): void
+    {
+        if ($lastOld !== $this->adoption($connection, $auditTable, $lock)) {
+            throw new \LogicException(\sprintf('The adoption of the old entries of "%s" was abandoned or finished by another process: run audit:verify.', $auditTable));
+        }
     }
 
     /**

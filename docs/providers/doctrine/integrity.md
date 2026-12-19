@@ -231,14 +231,17 @@ column, is refused): nothing is written when a check fails.
 
 The run then records the adoption in `{table_prefix}audit_chain` (the id of the last old entry), with the head locked.
 Until it is finished, no checkpoint can be written (seals, prunes and redactions are refused: they would name hashes
-that the adoption changes), and `audit:verify` fails with the `adoption_in_progress` notice: the old entries not
-chained yet follow chained ones, so they are reported as `unchained_entry` until the adoption is finished. The old entries are chained by batches (`--batch-size`, 1,000 by default), one transaction
-each, while the application keeps writing. The entries chained since the activation are then linked again with the
-head of the table locked, each checked again: the writes to the table wait meanwhile. The head is moved and the
-adoption cleared in the same transaction. An interrupted run goes on where it stopped when the command runs again,
-with the old entries recorded by the first run (the entries written since are not old ones). When it cannot finish
-(the chain was changed meanwhile, the database refuses a write), `--abandon` gives the old entries it chained back
-their state before the adoption, with the head locked, and clears it:
+that the adoption changes; `audit:clean` reports the table, its dry run too, and cleans the others), and `audit:verify`
+fails with the `adoption_in_progress` notice: the old entries not chained yet follow chained ones, so they are reported
+as `unchained_entry` until the adoption is finished. The old entries are chained by batches (`--batch-size`, 1,000 by
+default), one transaction each, while the application keeps writing. The entries chained since the activation are then
+linked again with the head of the table locked, each checked again: the writes to the table wait meanwhile. The head is
+moved and the adoption cleared in the same transaction. An interrupted run goes on where it stopped when the command
+runs again, with the old entries recorded by the first run (the entries written since are not old ones). When it cannot
+finish (the chain was changed meanwhile, the database refuses a write), `--abandon` gives the old entries it chained
+back their state before the adoption, with the head locked, and clears it. Each batch checks, at its end, that the
+adoption is still in progress, and the link checks it again with the head locked: a run abandoned by another process
+meanwhile stops, its last batch rolled back:
 
 ```bash
 php bin/console audit:integrity:adopt --abandon   # the old entries are out of the chain again

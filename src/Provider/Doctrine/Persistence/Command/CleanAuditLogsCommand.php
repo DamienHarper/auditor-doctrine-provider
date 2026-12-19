@@ -145,10 +145,16 @@ final class CleanAuditLogsCommand extends Command
             $progressBar->start();
 
             $queries = [];
+            $failures = [];
 
+            // an entity that cannot be cleaned (a chained table being adopted, say) does not stop the others
             foreach ($entities as $entity) {
-                $statements = $pruner->pruneEntity($entity, $policies[$entity] ?? null, $until, $dryRun);
-                array_push($queries, ...$statements);
+                try {
+                    $statements = $pruner->pruneEntity($entity, $policies[$entity] ?? null, $until, $dryRun);
+                    array_push($queries, ...$statements);
+                } catch (\Throwable $throwable) {
+                    $failures[] = \sprintf('The audit entries of %s could not be cleaned: %s', $entity, $throwable->getMessage());
+                }
 
                 $progressBar->setMessage(\sprintf('Cleaning audit tables... (<info>%s</info>)', $entity));
                 $progressBar->advance();
@@ -167,6 +173,13 @@ final class CleanAuditLogsCommand extends Command
             }
 
             $io->newLine();
+            if ([] !== $failures) {
+                $this->release();
+                $io->getErrorStyle()->error($failures);
+
+                return Command::FAILURE;
+            }
+
             $io->success('Success.');
         } else {
             $io->success('Cancelled.');
