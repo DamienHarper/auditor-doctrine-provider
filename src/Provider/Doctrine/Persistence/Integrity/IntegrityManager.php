@@ -224,6 +224,7 @@ final readonly class IntegrityManager
      * hash of its content now, so that the verification tells this change from a tampering. The chain is not rewritten.
      *
      * @throws InvalidArgumentException    when the entry does not exist or is not chained
+     * @throws \LogicException             while an adoption is in progress
      * @throws CheckpointDispatchException when a listener of CheckpointCreatedEvent fails: the checkpoint is stored
      */
     public function recordRedaction(string $auditTable, int $entryId): Checkpoint
@@ -264,6 +265,7 @@ final readonly class IntegrityManager
      *
      * @return array{int, list<string>}
      *
+     * @throws \LogicException             while an adoption is in progress
      * @throws CheckpointDispatchException when a listener of CheckpointCreatedEvent fails: the checkpoint is stored
      */
     public function prunePrefix(string $auditTable, string $condition, array $parameters, bool $dryRun = false): array
