@@ -16,6 +16,7 @@ use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Integrity\IntegrityReport;
 use DH\Auditor\Integrity\KeyPair;
 use DH\Auditor\Integrity\Timestamp\Timestamp;
+use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
 use DH\Auditor\Integrity\Violation;
 use DH\Auditor\Integrity\ViolationKind;
 use DH\Auditor\Model\RetentionPolicy;
@@ -574,6 +575,33 @@ final class IntegrityManagerTest extends TestCase
         }
 
         $this->assertSame([], $manager->getCheckpoints($seal->auditTable)[0]->timestamps);
+    }
+
+    public function testAnAuthorityThatCannotBeBuiltDoesNotStopTheOthers(): void
+    {
+        $broken = new class implements TimestampAuthorityInterface {
+            public function getName(): string
+            {
+                throw new TimestampException('The timestamp authority "broken" could not be built: no client.');
+            }
+
+            public function timestamp(string $hash): Timestamp
+            {
+                throw new \LogicException('Not called.');
+            }
+        };
+        $up = new FakeTimestampAuthority('up');
+        $this->rebuild(['integrity_timestamp_authorities' => [$broken, $up], 'integrity_signing_key' => self::keyPair()->secretKey], keepSchema: true);
+        $this->writeBlog();
+        $manager = new IntegrityManager($this->provider);
+        $seal = $manager->seal($this->auditTable(Author::class));
+        $this->assertInstanceOf(Checkpoint::class, $seal);
+
+        [$timestamped, $failures] = $manager->timestamp($seal->auditTable);
+
+        $this->assertCount(1, $timestamped);
+        $this->assertSame([$seal->hash()], $up->hashes);
+        $this->assertSame(['The timestamp authority "broken" could not be built: no client.'], array_map(static fn (TimestampException $failure): string => $failure->getMessage(), $failures));
     }
 
     public function testAnAuthorityThatFailsIsCalledOncePerRun(): void

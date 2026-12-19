@@ -163,19 +163,15 @@ final readonly class IntegrityManager
         $timestamped = [];
         $failures = array_map(static fn (string $message): TimestampException => new TimestampException($message), $refused);
         foreach ($authorities as $authority) {
-            foreach ($checkpoints as $checkpoint) {
-                if ($checkpoint->isTimestampedBy($authority->getName())) {
-                    continue;
+            try {
+                foreach ($checkpoints as $checkpoint) {
+                    if (!$checkpoint->isTimestampedBy($authority->getName())) {
+                        $timestamped[] = $this->addTimestamp($connection, $checkpoint, $authority);
+                    }
                 }
-
-                try {
-                    $timestamped[] = $this->addTimestamp($connection, $checkpoint, $authority);
-                } catch (TimestampException $timestampException) {
-                    $failures[] = $timestampException;
-
-                    // the authority is likely down: the next run tries again
-                    continue 2;
-                }
+            } catch (TimestampException $timestampException) {
+                // the authority is likely down (or cannot be built): the next run tries again, the others go on
+                $failures[] = $timestampException;
             }
         }
 
