@@ -677,10 +677,11 @@ final readonly class SchemaManager
             : $connection instanceof Connection && $this->hasHashColumns($connection, $entity);
         if ($hasHashColumns) {
             throw new InvalidArgumentException(\sprintf(
-                'The audit table "%s" of "%s" is chained, but its "integrity" option is off: its new entries would be written without hash, and reported as unchained. Turn the option on again, or stop chaining the table: drop its "hash" and "previous_hash" columns and its row of "%s" (seal it and keep a copy of its checkpoints first).',
+                'The audit table "%s" of "%s" is chained, but its "integrity" option is off: its new entries would be written without hash, and reported as unchained. Turn the option on again, or stop chaining the table: drop its "hash" and "previous_hash" columns, its row of "%s" and its rows of "%s" (seal it and keep a copy of its checkpoints and verification records first).',
                 $this->resolveAuditTableName($entity, $configuration),
                 $entity,
                 $configuration->getChainTableName(),
+                $configuration->getVerificationTableName(),
             ));
         }
 
@@ -720,7 +721,7 @@ final readonly class SchemaManager
     }
 
     /**
-     * Columns and indices of the chain table and of the checkpoint table, by table name.
+     * Columns and indices of the chain table, of the checkpoint table and of the verification table, by table name.
      *
      * @return array<string, array{array<string, array{type: string, options: array<string, mixed>}>, array<string, array{type: string, name?: string, columns?: non-empty-list<string>}>}>
      */
@@ -742,6 +743,7 @@ final readonly class SchemaManager
         return [
             $configuration->getChainTableName() => [$chainColumns, SchemaHelper::getChainTableIndices()],
             $configuration->getCheckpointTableName() => [SchemaHelper::getCheckpointTableColumns($platformOptions), SchemaHelper::getCheckpointTableIndices($configuration->getCheckpointTableName())],
+            $configuration->getVerificationTableName() => [SchemaHelper::getVerificationTableColumns($platformOptions), SchemaHelper::getVerificationTableIndices($configuration->getVerificationTableName())],
         ];
     }
 

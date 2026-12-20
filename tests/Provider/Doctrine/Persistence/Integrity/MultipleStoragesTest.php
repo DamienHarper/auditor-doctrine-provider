@@ -13,6 +13,7 @@ use DH\Auditor\Integrity\ViolationKind;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Provider\Doctrine\Service\StorageService;
@@ -178,6 +179,20 @@ final class MultipleStoragesTest extends TestCase
         $this->expectExceptionMessage('in two storages');
 
         new IntegrityManager($this->provider)->verify('Author_audit');
+    }
+
+    public function testTheStatusOfATableOfTheSameNameNamesNoOtherEntity(): void
+    {
+        $this->build(__DIR__.'/../../Fixtures/Integrity/HomonymStorage', HomonymAuthor::class);
+
+        try {
+            new Reader($this->provider)->getIntegrityStatus(Author::class);
+            $this->fail('The table of the same name should have been refused.');
+        } catch (InvalidArgumentException $invalidArgumentException) {
+            // the entity of the other storage may be one the user cannot view
+            $this->assertSame(\sprintf('The integrity status of "%s" cannot be read.', Author::class), $invalidArgumentException->getMessage());
+            $this->assertStringContainsString(HomonymAuthor::class, (string) $invalidArgumentException->getPrevious()?->getMessage());
+        }
     }
 
     public function testOnlyTheTableOfTheSameNameIsRefused(): void

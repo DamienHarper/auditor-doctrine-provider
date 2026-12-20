@@ -159,7 +159,8 @@ One table per audited entity (single table inheritance: one table for the hierar
 
 JSON columns are native JSON on MySQL/MariaDB, JSONB on PostgreSQL, TEXT on SQLite. When an entity has roots, one
 `{table_prefix}audit_root` table per storage indexes entries under their roots. With integrity, `{table_prefix}audit_chain`
-(head of each chained table) and `{table_prefix}audit_checkpoint` (seals, prunes, redactions) are created too.
+(head of each chained table), `{table_prefix}audit_checkpoint` (seals, prunes, redactions) and
+`{table_prefix}audit_verification` (verification records) are created too.
 
 Create/update tables with **one** of:
 - `(new SchemaManager($provider))->updateAuditSchema()`, or `getUpdateAuditSchemaSql()` to get the SQL (no v1 guard,
@@ -201,10 +202,14 @@ in cron jobs). `audit:export` takes an optional `entity` argument and `--format`
   MySQL any level. MySQL, MariaDB, PostgreSQL and SQLite only. An audit table stored on another connection than its
   entity manager (`storage_mapper`) is refused, and so are two storages with a chained audit table of the same name
   (schema update, integrity commands). A chained table stays chained: `audit:schema:update` refuses to turn its
-  `integrity` off (drop its `hash`/`previous_hash` columns and its head to stop chaining it).
+  `integrity` off (to stop chaining it, seal it and keep a copy of its checkpoints and verification records, then drop
+  its `hash`/`previous_hash` columns, its head and its rows of the verification table).
 - `IntegrityManager` (`Persistence\Integrity`): `getChainedTables()`, `verify($auditTable, fromLastSeal: …)` →
   `IntegrityReport` (`isValid()`, `getViolations()`), `seal()`, `recordRedaction($auditTable, $id)` after a GDPR
-  erasure (the chain is not rewritten). `audit:clean` / retention delete only the start of a chain (`prune` checkpoint).
+  erasure (the chain is not rewritten); `recordVerification($report)` stores a verification record (signed with the
+  signing key), `getLastVerification($auditTable)` reads the one that tells the state (a failure stays until a
+  verification of the whole table passes), `getIntegrityStatus($auditTable, $entity)` the `IntegrityStatus` (state,
+  last seal, entries written since), as the `Reader` does for the entities (`IntegrityStatusReaderInterface`). `audit:clean` / retention delete only the start of a chain (`prune` checkpoint).
 - `CheckpointCreatedEvent` (core) is dispatched after each committed checkpoint: copy it outside the database.
 
 ## Migrating from 1.x (schema v1 → v2)

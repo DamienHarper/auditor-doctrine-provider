@@ -47,19 +47,21 @@ class Payment {}
 ```
 
 Then update the schema (`audit:schema:update`, `doctrine:schema:update` or a migration): the audit table of each
-chained entity gets two columns, `hash` and `previous_hash` (`CHAR(64)`), and two tables are created next to the
+chained entity gets two columns, `hash` and `previous_hash` (`CHAR(64)`), and three tables are created next to the
 audit tables:
 
 | Table                          | Content |
 |--------------------------------|---------|
 | `{table_prefix}audit_chain`      | The head of each chained audit table: the hash of its last entry, and the last old entry of an [adoption](#-adopting-existing-entries) in progress |
 | `{table_prefix}audit_checkpoint` | The checkpoints: seals, prunes and redactions |
+| `{table_prefix}audit_verification` | The [verification records](#-verification-records): the result of each verification |
 
 Entities sharing an audit table (single table inheritance) must have the same `integrity` value: the provider refuses
 a configuration where they differ. A chained table stays chained: with the option turned off, its new entries would be
 written without hash and reported as unchained entries (`unchained_entry`), so `audit:schema:update` refuses the change.
-To stop chaining a table, seal it and keep a copy of its checkpoints, then drop its `hash` and `previous_hash` columns
-and its row of `{table_prefix}audit_chain`.
+To stop chaining a table, seal it and keep a copy of its checkpoints and verification records, then drop its `hash`
+and `previous_hash` columns, its row of `{table_prefix}audit_chain` and its rows of `{table_prefix}audit_verification`
+(a record of the former chain would tell a new one verified).
 
 Integrity needs MySQL, MariaDB, PostgreSQL or SQLite: on another platform, the schema update and the first chained
 write are refused.
@@ -131,7 +133,8 @@ newer version wrote it, or it was tampered with). See
 [Keys](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#-keys).
 
 Generate a key pair once, keep the signing key in a secret of the application and give the verify key to whoever
-verifies the audit tables:
+verifies the audit tables (without the signing key, they run `audit:verify --no-record`: only the signing key records
+a verification):
 
 ```bash
 php bin/console audit:integrity:keygen
@@ -300,6 +303,47 @@ foreach (array_keys($manager->getChainedTables()) as $auditTable) {
 
 The verification reads the entries by pages of 1,000, in id order, and keeps none in memory. It runs while entries
 are written: the head is read first, and the entries written meanwhile continue the chain after it.
+
+## 🗂️ Verification records
+
+`audit:verify` stores the result of the verification of each table in `{table_prefix}audit_verification` (see
+[Verification records](https://damienharper.github.io/auditor-docs/auditor/concepts/integrity#-verification-records)): when it started, whether it was valid, the findings by
+kind, signed with the signing key when it is configured. `--no-record` verifies without storing anything (a read-only
+database user, a check by hand, a host with the verify keys only); a record that cannot be stored makes the command
+fail, the verification itself being reported as usual (in the JSON, `recorded` tells it for each table and for the run, `null` with
+`--no-record`). In code, `IntegrityManager::recordVerification($report,
+$anchored)` stores the record of a report, `getLastVerification($auditTable)` reads the one that tells the state of
+the table: the latest by the start of its verification, or, when that one is a verification from the last seal that
+passed, the last failure before it that no verification of the whole table cleared. With a key (the
+signing key, or verify keys), only the signed records are read, so a host that has the verify keys but not the
+signing key cannot record a verification (`LogicException`): run the verifications where the signing key is. A
+record that cannot be read is skipped.
+
+The `Reader` implements `IntegrityStatusReaderInterface` (see
+[Integrity status](https://damienharper.github.io/auditor-docs/auditor/querying#integrity-status-integritystatusreaderinterface)): the state of each chained
+table, read from these records and the checkpoints, without verifying it, with the roles of the entities. Four queries
+per table: the last record, the last seal (ignored when its signature does not verify), the entries written since
+(counted up to 10,001), the adoption in progress; plus a savepoint on PostgreSQL in a transaction, one more query by
+500 records when the last ones cannot be read, and one when the last record is a verification from the last seal that
+passed: it reads back the failures and the verifications of the whole table, as a failure stays until one of the whole
+table passes. A status is the one of the whole table: neither the `read_scope` nor the roles of the entities that share
+it narrow it. A run that found the anchored copy unavailable (`anchor_unavailable`) is a failure like the others: once
+the copy is back, run a verification of the whole table. A table whose status cannot be read (a failed query) is left out of `getIntegrityStatuses()`.
+
+```php
+use DH\Auditor\Integrity\IntegrityState;
+
+foreach ($reader->getIntegrityStatuses() as $entity => $status) {
+    if (IntegrityState::Verified !== $status->state()) {
+        // failed, never verified, or a record whose signature does not verify
+    }
+}
+```
+
+The records are not purged with the entries: one row per table and verification, a few hundred bytes. Delete the old
+ones by hand when they pile up (`DELETE FROM {table_prefix}audit_verification WHERE verified_at < …`), keeping, for
+each table, the last signed record and the last verification of the whole table (`first_entry_id` in `data`) that
+could read it: a verification from the last seal takes the start of the chain from it.
 
 ## 🧹 Retention
 

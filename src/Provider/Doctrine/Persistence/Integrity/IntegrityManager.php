@@ -14,7 +14,10 @@ use DH\Auditor\Integrity\CheckpointKind;
 use DH\Auditor\Integrity\CheckpointSigner;
 use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Integrity\IntegrityReport;
+use DH\Auditor\Integrity\IntegrityStatus;
+use DH\Auditor\Integrity\SignatureStatus;
 use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
+use DH\Auditor\Integrity\VerificationRecord;
 use DH\Auditor\Integrity\Violation;
 use DH\Auditor\Integrity\ViolationKind;
 use DH\Auditor\Provider\Doctrine\Configuration;
@@ -22,7 +25,11 @@ use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Integrity\IntegrityManagerTest;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Connections\PrimaryReadReplicaConnection;
+use Doctrine\DBAL\Exception as DBALException;
 use Doctrine\DBAL\ParameterType;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Types\Types;
 
 /**
  * Verifies the chained audit tables and writes their checkpoints (seals, prunes, redactions).
@@ -44,6 +51,19 @@ final readonly class IntegrityManager
      * Verifications of a table at most, while its chain head or its adoption changes under a verification that fails.
      */
     public const int VERIFY_ATTEMPTS = 3;
+
+    /**
+     * Verification records read by the first query, latest first, to find the last one that can be read.
+     */
+    public const int LAST_RECORDS_READ = 10;
+
+    /**
+     * Verification records read by each next query, when the first ones cannot be read (or, for the start of the
+     * chain, tell runs that could not read the table).
+     */
+    public const int MORE_RECORDS_READ = 500;
+
+    private const string STATUS_SAVEPOINT = 'auditor_integrity_status';
 
     private Configuration $configuration;
 
@@ -363,6 +383,124 @@ final readonly class IntegrityManager
     }
 
     /**
+     * Stores the record of a verification of an audit table (see VerificationRecord), signed when the signing key is
+     * configured, and returns it with its id. A verification from a seal keeps the start of the chain of the last
+     * record, when that record found the table intact and its signature verifies (or without key to check it): after a
+     * failed verification, or one during an adoption, nothing is sealed until a verification of the whole table passes.
+     *
+     * @param bool                $anchored   whether the checkpoints were compared with an anchored copy
+     * @param ?\DateTimeImmutable $verifiedAt when the verification started (by default, the start of the report)
+     *
+     * @throws InvalidArgumentException when the table is not chained
+     * @throws \LogicException          with verify keys but not the signing key: the readers that hold a key read the
+     *                                  signed records only
+     */
+    public function recordVerification(IntegrityReport $report, bool $anchored = false, ?\DateTimeImmutable $verifiedAt = null): VerificationRecord
+    {
+        $connection = $this->connection($report->auditTable);
+        $signer = $this->configuration->getCheckpointSigner();
+        if ($signer instanceof CheckpointSigner && $signer->canVerify() && !$signer->canSign()) {
+            throw new \LogicException('Recording a verification requires the integrity signing key when verify keys are configured: the readers that hold a key read the signed records only. Run the verification where the signing key is, or without recording it.');
+        }
+
+        // a verification from the last seal does not reach the start of the chain: the last record tells it, when trusted
+        $previous = $report->fromSeal && null === $report->firstEntryId ? $this->lastVerification($connection, $report->auditTable, trusted: true) : null;
+        $record = VerificationRecord::fromReport($report, $verifiedAt, $anchored, $previous);
+        if ($signer instanceof CheckpointSigner && $signer->canSign()) {
+            $record = $signer->sign($record);
+        }
+
+        $connection->insert($this->configuration->getVerificationTableName(), $record->toRow(), ['valid' => ParameterType::BOOLEAN, 'from_last_seal' => ParameterType::BOOLEAN, 'violation_count' => ParameterType::INTEGER]);
+        $id = $connection->lastInsertId();
+
+        return $record->withId(is_numeric($id) ? (int) $id : 0);
+    }
+
+    /**
+     * The verification record that tells the state of an audit table, null when none was stored: the latest by the
+     * date its verification started, or, when that one is a verification from the last seal that passed, the last
+     * failure before it that no verification of the whole table cleared; of runs started in the same second, a failure wins (VerificationRecord::prevailsOver()). With a key (the signing key, or verify keys), only the signed records are read: a record
+     * written without it, by someone who can write the database, is ignored. A record that cannot be read is skipped:
+     * the one before it is read.
+     *
+     * @throws InvalidArgumentException when the table is not chained
+     */
+    public function getLastVerification(string $auditTable): ?VerificationRecord
+    {
+        return $this->lastVerification($this->connection($auditTable), $auditTable);
+    }
+
+    /**
+     * What can be told of the integrity of an audit table without verifying it (see IntegrityStatus), for $entity:
+     * its last verification record and the status of its signature, its last seal (whose signature must verify when
+     * there are verify keys), the entries written since (up to IntegrityStatus::UNSEALED_COUNT_LIMIT + 1) and the
+     * adoption in progress. Four queries (plus a savepoint on PostgreSQL in a transaction, a query by MORE_RECORDS_READ
+     * records that cannot be read, and one after a verification from the last seal that passed, which reads the
+     * failures and the verifications of the whole table before it: VerificationRecord::prevailsOver()).
+     *
+     * @throws InvalidArgumentException when the table is not chained
+     * @throws DBALException            when a query fails (the verification table not created yet)
+     */
+    public function getIntegrityStatus(string $auditTable, string $entity): IntegrityStatus
+    {
+        return $this->integrityStatus($this->connection($auditTable), $auditTable, $entity);
+    }
+
+    /**
+     * The integrity status of $entity, null when its audit table is not chained (see getIntegrityStatus()): the chained
+     * tables are collected once.
+     *
+     * @throws InvalidArgumentException when two storages have a chained table of its name
+     * @throws DBALException            when a query fails (the verification table not created yet)
+     */
+    public function getIntegrityStatusOf(string $entity): ?IntegrityStatus
+    {
+        [$tables, $clashes] = $this->collectChainedTables();
+        foreach ($tables as $auditTable => [$connection, $entities]) {
+            if (\in_array($entity, $entities, true)) {
+                self::assertNoClash($clashes, [mb_strtolower($auditTable)]);
+
+                return $this->integrityStatus($connection, $auditTable, $entity);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The integrity status of each of $entities whose audit table is chained, by entity (see getIntegrityStatus()):
+     * the chained tables are collected once. A table whose status cannot be read (a failed query, tables of the same
+     * name in two storages) is left out, so that it does not hide the others.
+     *
+     * @param list<string> $entities
+     *
+     * @return array<string, IntegrityStatus>
+     */
+    public function getIntegrityStatuses(array $entities): array
+    {
+        [$tables, $clashes] = $this->collectChainedTables();
+        $statuses = [];
+        foreach ($tables as $auditTable => [$connection, $tableEntities]) {
+            $status = null;
+            foreach (array_values(array_intersect($tableEntities, $entities)) as $entity) {
+                try {
+                    if (!$status instanceof IntegrityStatus) {
+                        self::assertNoClash($clashes, [mb_strtolower($auditTable)]);
+                        $status = $this->integrityStatus($connection, $auditTable, $entity);
+                    }
+                } catch (DBALException|InvalidArgumentException) {
+                    continue 2;
+                }
+
+                // the entities of a table share its status (single table inheritance)
+                $statuses[$entity] = $status->entity === $entity ? $status : new IntegrityStatus($entity, $status->auditTable, $status->lastVerification, $status->verificationSignature, $status->lastSeal, $status->unsealedEntries, $status->adoptionInProgress, $status->lastRunAt);
+            }
+        }
+
+        return $statuses;
+    }
+
+    /**
      * Refuses a chained audit table that two storages both have (names compared without case), or any such table
      * without $auditTable: the integrity commands, the checkpoints and their anchored copy name a chained table by its
      * name alone. Called by the schema update and by each method that reads a table.
@@ -373,6 +511,97 @@ final readonly class IntegrityManager
     {
         [, $clashes] = $this->collectChainedTables();
         self::assertNoClash($clashes, null === $auditTable ? array_keys($clashes) : [mb_strtolower($auditTable)]);
+    }
+
+    /**
+     * @throws InvalidArgumentException when the last seal cannot be read
+     */
+    private function integrityStatus(Connection $connection, string $auditTable, string $entity): IntegrityStatus
+    {
+        if (!$connection->isTransactionActive() || !$connection->getDatabasePlatform() instanceof PostgreSQLPlatform) {
+            return $this->readIntegrityStatus($connection, $auditTable, $entity);
+        }
+
+        // a failed query aborts the transaction on PostgreSQL: read in a savepoint, so that a failure leaves it usable
+        // (not a nested transaction, whose level would stay raised if the savepoint failed in an aborted transaction)
+        $connection->createSavepoint(self::STATUS_SAVEPOINT);
+
+        try {
+            $status = $this->readIntegrityStatus($connection, $auditTable, $entity);
+        } catch (\Throwable $throwable) {
+            try {
+                $connection->rollbackSavepoint(self::STATUS_SAVEPOINT);
+            } catch (DBALException) {
+                // the connection is gone: the failure of the read tells it
+            }
+
+            throw $throwable;
+        }
+
+        $connection->releaseSavepoint(self::STATUS_SAVEPOINT);
+
+        return $status;
+    }
+
+    private function readIntegrityStatus(Connection $connection, string $auditTable, string $entity): IntegrityStatus
+    {
+        $signer = $this->configuration->getCheckpointSigner();
+        $verifier = $signer instanceof CheckpointSigner && $signer->canVerify() ? $signer : null;
+
+        $record = $this->lastVerification($connection, $auditTable, lastRunAt: $lastRunAt);
+        $signature = match (true) {
+            !$record instanceof VerificationRecord => null,
+            null === $record->signature, '' === $record->signature => SignatureStatus::Unsigned,
+            $verifier instanceof CheckpointSigner => $verifier->verify($record),
+            default => null,
+        };
+
+        $seal = $connection->createQueryBuilder()
+            ->select('*')
+            ->from($this->configuration->getCheckpointTableName())
+            ->where('audit_table = :audit_table')
+            ->andWhere('kind = :kind')
+            ->andWhere('entry_id IS NOT NULL')
+            ->setParameter('audit_table', $auditTable)
+            ->setParameter('kind', CheckpointKind::Seal->value)
+            ->orderBy('id', 'DESC')
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchAssociative()
+        ;
+
+        try {
+            $seal = false === $seal ? null : Checkpoint::fromRow(array_change_key_case($seal));
+        } catch (InvalidArgumentException) {
+            // a seal that cannot be read is no seal (the table keeps its state): audit:verify reports it
+            $seal = null;
+        }
+
+        if ($seal instanceof Checkpoint && $verifier instanceof CheckpointSigner && SignatureStatus::Valid !== $verifier->verify($seal)) {
+            // a seal that does not verify is no seal: audit:verify reports it
+            $seal = null;
+        }
+
+        $unsealed = $connection->createQueryBuilder()
+            ->select('id')
+            ->from($auditTable)
+            ->where('id > :after')
+            ->setParameter('after', $seal->entryId ?? 0, ParameterType::INTEGER)
+            ->setMaxResults(IntegrityStatus::UNSEALED_COUNT_LIMIT + 1)
+        ;
+        $count = $connection->fetchOne(\sprintf('SELECT COUNT(*) FROM (%s) unsealed', $unsealed->getSQL()), $unsealed->getParameters(), $unsealed->getParameterTypes());
+        $chain = $this->chainRow($connection, $auditTable);
+
+        return new IntegrityStatus(
+            $entity,
+            $auditTable,
+            $record,
+            $signature,
+            $seal,
+            is_numeric($count) ? (int) $count : 0,
+            false !== $chain && null !== $chain['adoption'],
+            $lastRunAt,
+        );
     }
 
     /**
@@ -435,6 +664,122 @@ final readonly class IntegrityManager
     private static function mayBeAnAdoptionRace(IntegrityReport $report): bool
     {
         return array_any($report->getViolations(), static fn (Violation $violation): bool => \in_array($violation->kind, [ViolationKind::BrokenLink, ViolationKind::HeadMismatch, ViolationKind::UnchainedEntry], true));
+    }
+
+    /**
+     * The last record of the table, latest by the start of its verification, a record that cannot be read skipped
+     * (read by LAST_RECORDS_READ, then by MORE_RECORDS_READ).
+     *
+     * @param bool $trusted null unless its signature verifies, when there are verify keys (its start is signed again by
+     *                      the next record: a forged one would be kept); never an older one, which a newer failure hides,
+     *                      except past the runs that could not read the table (unverifiable only); read on the primary,
+     *                      which a replica may lag behind
+     */
+    private function lastVerification(Connection $connection, string $auditTable, bool $trusted = false, ?\DateTimeImmutable &$lastRunAt = null): ?VerificationRecord
+    {
+        if ($trusted && $connection instanceof PrimaryReadReplicaConnection) {
+            $connection->ensureConnectedToPrimary();
+        }
+
+        $query = $connection->createQueryBuilder()
+            ->select('*')
+            ->from($this->configuration->getVerificationTableName())
+            ->where('audit_table = :audit_table')
+            ->setParameter('audit_table', $auditTable)
+            // a record dated in the future (by a host whose clock is ahead) would hide every later run until that date
+            ->andWhere('verified_at <= :latest')
+            ->setParameter('latest', self::latestVerificationDate())
+            ->orderBy('verified_at', 'DESC')
+            ->addOrderBy('id', 'DESC')
+        ;
+        if ($this->configuration->getCheckpointSigner()?->canVerify()) {
+            // with a key, only the signed records: one written without it, by someone who can write the database, would
+            // be trusted otherwise
+            $query->andWhere('signature IS NOT NULL')->andWhere("signature <> ''")->andWhere('key_id IS NOT NULL');
+        }
+
+        $signer = $this->configuration->getCheckpointSigner();
+        $limit = self::LAST_RECORDS_READ;
+        $after = null;
+        $last = null;
+        $confirmation = null;
+        while (true) {
+            $page = clone $query;
+            if (null !== $after) {
+                // after the last row read, by keyset: the rows written meanwhile do not move the pages
+                $page->andWhere('verified_at < :after_verified_at OR (verified_at = :after_verified_at AND id < :after_id)')
+                    ->setParameter('after_verified_at', $after[0])
+                    ->setParameter('after_id', $after[1], ParameterType::INTEGER)
+                ;
+            }
+
+            $rows = $page->setMaxResults($limit)->executeQuery()->fetchAllAssociative();
+            foreach ($rows as $row) {
+                $row = array_change_key_case($row);
+                $after = [$row['verified_at'] ?? null, $row['id'] ?? null];
+
+                try {
+                    $record = VerificationRecord::fromRow($row);
+                } catch (InvalidArgumentException) {
+                    // written by hand: the one before it tells the last verification
+                    continue;
+                }
+
+                // the start of the latest run recorded, whatever the record that tells the state (one whose signature does
+                // not verify is that record too, untrusted)
+                $lastRunAt ??= $record->verifiedAt;
+
+                if ($last instanceof VerificationRecord) {
+                    // back to the verification that tells whether the last one, which passed, cleared nothing (one from
+                    // the last seal, then the verification of the whole table that confirms it; or one of the whole
+                    // table started in the same second as a failure): a confirmation whose signature does not verify
+                    // tells nothing, a failure takes its place whatever its signature (it only withholds the verified
+                    // state)
+                    $judge = $confirmation ?? $last;
+                    $prevails = $judge->prevailsOver($record);
+                    if (null === $prevails || ($prevails && $judge->fromLastSeal && $signer?->canVerify() && SignatureStatus::Valid !== $signer->verify($record))) {
+                        continue;
+                    }
+
+                    if (!$prevails) {
+                        return $record;
+                    }
+
+                    if ($judge->fromLastSeal) {
+                        // unless a run started in the same second as the confirmation found the table broken
+                        $confirmation = $record;
+
+                        continue;
+                    }
+
+                    return $last;
+                }
+
+                if ($trusted && $signer?->canVerify() && SignatureStatus::Valid !== $signer->verify($record)) {
+                    return null;
+                }
+
+                // a run that could not read the table tells nothing of its chain: the one before it does
+                if ($trusted && [ViolationKind::Unverifiable->value] === array_keys($record->violations)) {
+                    continue;
+                }
+
+                if (!$record->valid) {
+                    return $record;
+                }
+
+                $last = $record;
+                // the next pages: the failures and the verifications of the whole table only
+                $query->andWhere('valid = :no OR from_last_seal = :no')->setParameter('no', false, Types::BOOLEAN);
+            }
+
+            if (\count($rows) < $limit) {
+                // no record before it that tells otherwise
+                return $last;
+            }
+
+            $limit = self::MORE_RECORDS_READ;
+        }
     }
 
     /**
@@ -614,6 +959,14 @@ final readonly class IntegrityManager
                 yield $row;
             }
         } while (self::PAGE_SIZE === \count($rows));
+    }
+
+    /**
+     * The latest date of a verification record that is read: now, give or take the clock skew between the hosts.
+     */
+    private static function latestVerificationDate(): string
+    {
+        return new \DateTimeImmutable('now', new \DateTimeZone('UTC'))->modify(\sprintf('+%d seconds', ChainVerifier::CLOCK_SKEW))->format('Y-m-d H:i:s');
     }
 
     private function connection(string $auditTable): Connection

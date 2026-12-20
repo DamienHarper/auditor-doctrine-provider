@@ -241,6 +241,7 @@ final class IntegrityManagerTest extends TestCase
             $this->fail('The schema update should have been refused.');
         } catch (InvalidArgumentException $exception) {
             $this->assertStringContainsString('is chained, but its "integrity" option is off', $exception->getMessage());
+            $this->assertStringContainsString('its rows of "audit_verification"', $exception->getMessage());
         }
 
         $this->assertContains('hash', $this->columns(Author::class));

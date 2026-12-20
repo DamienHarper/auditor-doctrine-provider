@@ -477,6 +477,14 @@ final class Configuration implements ConfigurationInterface
     }
 
     /**
+     * Name of the table of the verification records (see DH\Auditor\Integrity\VerificationRecord).
+     */
+    public function getVerificationTableName(): string
+    {
+        return $this->tablePrefix.'audit_verification';
+    }
+
+    /**
      * Whether the large JSON columns of audit tables (diffs, extra_data) are stored compressed.
      *
      * Only effective on MariaDB, where these columns are declared with the COMPRESSED attribute
