@@ -13,6 +13,7 @@ This section contains the upgrade guides between versions.
 - ⬆️ [Upgrading to 2.0](v2.md) - From 1.x to 2.0
 - ⬆️ Upgrading to 2.1 - From 2.0 to 2.1, below
 - ⬆️ Upgrading to 2.2 - From 2.1 to 2.2, below
+- ⬆️ Upgrading to 2.3 - From 2.2 to 2.3, below
 
 ## ⬆️ Upgrading to 2.1
 
@@ -55,21 +56,6 @@ Each triggers an `E_USER_DEPRECATED` and will throw or be removed in 3.0:
 `Reader` implements the core read contract `DH\Auditor\Reader\AuditReaderInterface` (see
 [Querying](../querying/index.md)).
 
-## ⬆️ Upgrading to 2.3
-
-2.3 needs `damienharper/auditor` 5.3. The schema only changes when [integrity](../providers/doctrine/integrity.md) is
-turned on (it is off by default): then run `audit:schema:update`, which adds the hash columns to the chained audit
-tables and creates the tables of the chain heads, the checkpoints and the verification records.
-
-### New
-
-- Verifiable integrity: hash chain per audit table, signed checkpoints, `audit:verify`, `audit:checkpoint`,
-  `audit:integrity:keygen` and `audit:integrity:adopt` (see [Integrity](../providers/doctrine/integrity.md)).
-  `audit:verify` stores a verification record per table: run it with `--no-record` on a host that has the verify keys
-  only, or with a read-only database user, where storing it fails the command.
-- `Reader` implements the core `IntegrityStatusReaderInterface`: the integrity status of each chained table, as the
-  last verification record left it (see [Verification records](../providers/doctrine/integrity.md#-verification-records)).
-
 ## ⬆️ Upgrading to 2.2
 
 2.2 needs `damienharper/auditor` 5.2 and no schema change: update the packages, then check the points below.
@@ -98,6 +84,28 @@ tables and creates the tables of the chain heads, the checkpoints and the verifi
   with the same criteria (see [Provider-agnostic reading](../querying/index.md#-provider-agnostic-reading-find)).
 - `FieldValueFilter` keeps the entries that changed a field from or to a value (see
   [FieldValueFilter](../querying/filters.md#-fieldvaluefilter)).
+
+## ⬆️ Upgrading to 2.3
+
+2.3 needs `damienharper/auditor` 5.3. The schema only changes when [integrity](../providers/doctrine/integrity.md) is
+turned on (it is off by default): then run `audit:schema:update`, which adds the hash columns to the chained audit
+tables and creates the tables of the chain heads, the checkpoints and the verification records.
+
+### New
+
+- Verifiable integrity: hash chain per audit table, signed checkpoints, `audit:verify`, `audit:checkpoint`,
+  `audit:integrity:keygen` and `audit:integrity:adopt` (see [Integrity](../providers/doctrine/integrity.md)).
+  `audit:verify` stores a verification record per table: run it with `--no-record` on a host that has the verify keys
+  only, or with a read-only database user, where storing it fails the command.
+- `Reader` implements the core `IntegrityStatusReaderInterface`: the integrity status of each chained table, as the
+  last verification record left it (see [Verification records](../providers/doctrine/integrity.md#-verification-records)).
+
+### Before turning integrity on
+
+- **Isolation level**: PostgreSQL needs `READ COMMITTED` (its default), MariaDB 11.6 and later `READ COMMITTED` or
+  `innodb_snapshot_isolation=OFF` (see [Isolation level](../providers/doctrine/integrity.md#isolation-level)).
+- **`created_at`** is stored to the second for the chained tables.
+- **ext-sodium** is needed to sign and verify.
 
 ## 📋 Version Support
 
