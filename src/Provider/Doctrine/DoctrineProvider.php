@@ -303,27 +303,27 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     }
 
     /**
-     * New chain heads for a database transaction, null when no audit table is chained.
+     * New chain heads for the database transaction of $connection, null when no audit table is chained.
      *
      * @internal
      */
-    public function createChainHeads(): ?ChainHeads
+    public function createChainHeads(?Connection $connection = null): ?ChainHeads
     {
         \assert($this->configuration instanceof Configuration);   // helps PHPStan
 
-        return $this->configuration->hasIntegrity() ? $this->newChainHeads() : null;
+        return $this->configuration->hasIntegrity() ? $this->newChainHeads($connection) : null;
     }
 
     /**
-     * New chain heads, e.g. to write a checkpoint.
+     * New chain heads, e.g. to write a checkpoint; with $connection, the heads of another connection are refused.
      *
      * @internal
      */
-    public function newChainHeads(): ChainHeads
+    public function newChainHeads(?Connection $connection = null): ChainHeads
     {
         \assert($this->configuration instanceof Configuration);   // helps PHPStan
 
-        return new ChainHeads($this->configuration->getChainTableName(), $this->knownHeads);
+        return new ChainHeads($this->configuration->getChainTableName(), $this->knownHeads, $connection);
     }
 
     /**
@@ -420,9 +420,9 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
             $payload['created_at'] = mb_substr($payload['created_at'], 0, 19);
         }
 
-        if ($isChained && !$this->chainHeads instanceof ChainHeads) {
-            // outside of a commit (an entry dispatched by hand): linked in a database transaction of its own, or in a
-            // savepoint of the current one
+        if ($isChained && $this->isPersistedApart($entity, $payload['transaction_id'] ?? null)) {
+            // outside of a commit (an entry dispatched by hand, also while another connection commits): linked in a
+            // database transaction of its own, or in a savepoint of the current one
             $this->persistLinked($event, $entity);
 
             return;
@@ -858,6 +858,21 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     }
 
     /**
+     * Whether an entry of a chained audit table is persisted apart from the commit in progress: there is none, or it
+     * commits another connection and the entry is not one of its transactions (an entry dispatched by hand). An entry
+     * of that transaction stored on another connection is refused when its head is locked.
+     */
+    private function isPersistedApart(string $entity, mixed $transactionId): bool
+    {
+        if (!$this->chainHeads instanceof ChainHeads) {
+            return true;
+        }
+
+        return !$this->chainHeads->accepts($this->getStorageServiceForEntity($entity)->getEntityManager()->getConnection())
+            && !$this->chainHeads->hasTransaction($transactionId);
+    }
+
+    /**
      * Persists an entry of a chained audit table outside of a commit: its chain head is locked and saved around it,
      * in a database transaction of its own, or a savepoint of the current one.
      */
@@ -868,11 +883,15 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
             \assert($this->configuration instanceof Configuration);   // helps PHPStan
             $chainHeads = $this->newChainHeads();
             $previous = $this->useChainHeads($chainHeads);
+            // written now, with its head: never in the buffer of a commit of another connection, written later
+            [$buffer, $batchSize] = [$this->activeBuffer, $this->activeBatchSize];
+            [$this->activeBuffer, $this->activeBatchSize] = [null, 0];
 
             try {
                 $this->persist($event);
                 $chainHeads->save();
             } finally {
+                [$this->activeBuffer, $this->activeBatchSize] = [$buffer, $batchSize];
                 $this->useChainHeads($previous);
             }
         };

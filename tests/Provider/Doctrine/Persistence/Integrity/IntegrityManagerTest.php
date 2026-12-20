@@ -52,6 +52,7 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Uid\Ulid;
 
@@ -2044,18 +2045,26 @@ final class IntegrityManagerTest extends TestCase
 
     /**
      * An audit table stored on another connection than its entity manager would be written outside of the flushed
-     * transaction: the flush is refused and rolled back.
+     * transaction: the flush is refused and rolled back, also while that connection has a transaction of its own open
+     * (it would commit the entries apart).
      */
-    public function testEntriesStoredOnAnotherConnectionAreRefused(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testEntriesStoredOnAnotherConnectionAreRefused(bool $otherTransaction): void
     {
-        $this->provider->registerStorageService(new StorageService('other', $this->createEntityManager(null, 'integrity_other', [
+        $other = $this->createEntityManager(null, 'integrity_other', [
             'driver' => 'pdo_sqlite',
             'memory' => true,
-        ])));
+        ]);
+        $this->provider->registerStorageService(new StorageService('other', $other));
         $this->configuration()->setStorageMapper(
             static fn (string $entity, array $services): StorageService => $services[Tag::class === $entity ? 'other' : 'default']
         );
         new SchemaManager($this->provider)->updateAuditSchema();
+
+        if ($otherTransaction) {
+            $other->getConnection()->beginTransaction();
+        }
 
         $em = $this->entityManager();
         $em->persist(new Tag()->setTitle('elsewhere'));
@@ -2065,9 +2074,15 @@ final class IntegrityManagerTest extends TestCase
             $this->fail('The flush should have been refused.');
         } catch (\Throwable $throwable) {
             $this->assertStringContainsString('store the audit table on the connection of the entity manager it audits', $throwable->getMessage());
+        } finally {
+            if ($otherTransaction) {
+                $other->getConnection()->commit();
+            }
         }
 
         $this->assertSame(0, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM tag'));
+        $this->assertSame(0, (int) $other->getConnection()->fetchOne('SELECT COUNT(*) FROM tag_audit'), 'Nothing is written on the other connection.');
+        $this->assertSame(0, (int) $other->getConnection()->fetchOne('SELECT COUNT(*) FROM '.$this->configuration()->getChainTableName()));
     }
 
     private static function keyPair(): KeyPair
