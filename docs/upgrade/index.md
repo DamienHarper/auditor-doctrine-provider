@@ -55,6 +55,21 @@ Each triggers an `E_USER_DEPRECATED` and will throw or be removed in 3.0:
 `Reader` implements the core read contract `DH\Auditor\Reader\AuditReaderInterface` (see
 [Querying](../querying/index.md)).
 
+## ⬆️ Upgrading to 2.3
+
+2.3 needs `damienharper/auditor` 5.3. The schema only changes when [integrity](../providers/doctrine/integrity.md) is
+turned on (it is off by default): then run `audit:schema:update`, which adds the hash columns to the chained audit
+tables and creates the tables of the chain heads, the checkpoints and the verification records.
+
+### New
+
+- Verifiable integrity: hash chain per audit table, signed checkpoints, `audit:verify`, `audit:checkpoint`,
+  `audit:integrity:keygen` and `audit:integrity:adopt` (see [Integrity](../providers/doctrine/integrity.md)).
+  `audit:verify` stores a verification record per table: run it with `--no-record` on a host that has the verify keys
+  only, or with a read-only database user, where storing it fails the command.
+- `Reader` implements the core `IntegrityStatusReaderInterface`: the integrity status of each chained table, as the
+  last verification record left it (see [Verification records](../providers/doctrine/integrity.md#-verification-records)).
+
 ## ⬆️ Upgrading to 2.2
 
 2.2 needs `damienharper/auditor` 5.2 and no schema change: update the packages, then check the points below.

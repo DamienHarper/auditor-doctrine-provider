@@ -419,12 +419,14 @@ See [Histories](https://damienharper.github.io/auditor-docs/auditor/history) and
 
 Verifies the chained audit tables (see [Integrity](providers/doctrine/integrity.md)): every entry is hashed again
 and compared with the chain, the checkpoints are checked (signatures included when verify keys are configured), and
-the end of each chain is compared with its head. Read-only.
+the end of each chain is compared with its head. It changes no entry nor checkpoint: it only stores the result of each
+table in `{table_prefix}audit_verification` (see
+[Verification records](providers/doctrine/integrity.md#-verification-records)), unless `--no-record` is given.
 
 ### Usage
 
 ```bash
-php bin/console audit:verify [<entities>...] [--from-last-seal] [--anchor=FILE] [--format=text|json]
+php bin/console audit:verify [<entities>...] [--from-last-seal] [--anchor=FILE] [--format=text|json] [--no-record]
 ```
 
 ### Arguments and options
@@ -436,6 +438,7 @@ php bin/console audit:verify [<entities>...] [--from-last-seal] [--anchor=FILE] 
 | `--from-last-seal` |  |  | Verify the entries written after the last seal of each table only (faster; the seal itself is checked) |
 | `--anchor=ANCHOR` |  |  | Copy of the checkpoints kept outside the database (an NDJSON file): every checkpoint it holds must be in the database, unchanged |
 | `--format=FORMAT` |  | `text` | Output format: "text" or "json" |
+| `--no-record` |  |  | Do not store the result of the verification of each table (by default, a verification record is stored, signed when the signing key is configured) |
 <!-- /reference -->
 
 ### Exit Codes
@@ -443,7 +446,7 @@ php bin/console audit:verify [<entities>...] [--from-last-seal] [--anchor=FILE] 
 | Code | Meaning |
 |------|---------|
 | 0    | Every chain is intact (notices, such as entries written before the table was chained, do not count) |
-| 1    | A finding: a modified, deleted, inserted or unchained entry, a broken or unsigned checkpoint…; or an anchored copy that cannot be read (the tables are verified without it), or that does not exist although a table has checkpoints (`anchor_unavailable`); or a table that cannot be verified (`unverifiable`: the others are verified) |
+| 1    | A finding: a modified, deleted, inserted or unchained entry, a broken or unsigned checkpoint…; or an anchored copy that cannot be read (the tables are verified without it), or that does not exist although a table has checkpoints (`anchor_unavailable`); or a table that cannot be verified (`unverifiable`: the others are verified); or a verification record that cannot be stored (the verification is reported as usual) |
 | 2    | Invalid `--format` |
 
 ```bash
@@ -524,8 +527,8 @@ php bin/console audit:integrity:adopt [<entities>...] [--batch-size=1000] [--sea
 ## 🔑 `audit:integrity:keygen`
 
 Generates an Ed25519 key pair (needs `ext-sodium`): the signing key goes in a secret of the application
-(`integrity_signing_key`), the verify key to whoever verifies the audit tables (`integrity_verify_keys`). Nothing is
-stored.
+(`integrity_signing_key`), the verify key to whoever verifies the audit tables (`integrity_verify_keys`; without the
+signing key, they run `audit:verify --no-record`). Nothing is stored.
 
 ### Usage
 

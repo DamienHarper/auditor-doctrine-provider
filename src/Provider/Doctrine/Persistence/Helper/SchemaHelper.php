@@ -325,6 +325,107 @@ abstract class SchemaHelper
     }
 
     /**
+     * Columns of the verification table (see DH\Auditor\Integrity\VerificationRecord::toRow()).
+     *
+     * @return array<string, array{type: string, options: array<string, mixed>}>
+     */
+    public static function getVerificationTableColumns(array $defaultTableOptions = []): array
+    {
+        $string = static fn (int $length, bool $notnull = true, bool $fixed = false): array => [
+            'type' => Types::STRING,
+            'options' => [
+                'notnull' => $notnull,
+                'length' => $length,
+                'fixed' => $fixed,
+                'platformOptions' => $defaultTableOptions,
+            ] + ($notnull ? [] : ['default' => null]),
+        ];
+
+        return [
+            'id' => [
+                'type' => Types::BIGINT,
+                'options' => [
+                    'autoincrement' => true,
+                    'unsigned' => true,
+                ],
+            ],
+            'audit_table' => $string(191),
+            'verified_at' => [
+                'type' => Types::DATETIME_IMMUTABLE,
+                'options' => [
+                    'notnull' => true,
+                ],
+            ],
+            'valid' => [
+                'type' => Types::BOOLEAN,
+                'options' => [
+                    'notnull' => true,
+                ],
+            ],
+            // read back from the data, which the signature covers: the column only narrows the reads
+            'from_last_seal' => [
+                'type' => Types::BOOLEAN,
+                'options' => [
+                    'notnull' => true,
+                    'default' => false,
+                ],
+            ],
+            'violation_count' => [
+                'type' => Types::INTEGER,
+                'options' => [
+                    'notnull' => true,
+                    'unsigned' => true,
+                ],
+            ],
+            'last_entry_id' => [
+                'type' => Types::BIGINT,
+                'options' => [
+                    'default' => null,
+                    'notnull' => false,
+                    'unsigned' => true,
+                ],
+            ],
+            'last_hash' => $string(64, true, true),
+            // kept as written: the signature covers it
+            'data' => [
+                'type' => Types::TEXT,
+                'options' => [
+                    'notnull' => true,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
+            'key_id' => $string(16, false, true),
+            'algorithm' => $string(32, false),
+            // TEXT, as for the checkpoints: a post-quantum signature takes kilobytes
+            'signature' => [
+                'type' => Types::TEXT,
+                'options' => [
+                    'notnull' => false,
+                    'default' => null,
+                    'platformOptions' => $defaultTableOptions,
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * @return array<string, array{type: string, name?: string, columns?: non-empty-list<string>}>
+     */
+    public static function getVerificationTableIndices(string $tablename): array
+    {
+        return [
+            'id' => [
+                'type' => 'primary',
+            ],
+            '__composite_audit_table' => [
+                'type' => 'index',
+                'columns' => ['audit_table', 'verified_at', 'id'],
+                'name' => 'audit_table_'.md5($tablename).'_idx',
+            ],
+        ];
+    }
+
+    /**
      * Return indices of an audit table.
      *
      * Single-column entries: keyed by the column name.

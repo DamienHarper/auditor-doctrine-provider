@@ -131,7 +131,7 @@ trait SchemaSetupTrait
         foreach ($tables as $table) {
             $regex = '#^'.$this->provider->getConfiguration()->getTablePrefix().'.*'.$this->provider->getConfiguration()->getTableSuffix().'$#';
             $configuration = $this->provider->getConfiguration();
-            if (preg_match($regex, $table->getName()) || \in_array($table->getName(), [$configuration->getRootIndexTableName(), $configuration->getChainTableName(), $configuration->getCheckpointTableName()], true)) {
+            if (preg_match($regex, $table->getName()) || \in_array($table->getName(), [$configuration->getRootIndexTableName(), $configuration->getChainTableName(), $configuration->getCheckpointTableName(), $configuration->getVerificationTableName()], true)) {
                 $schema->dropTable($table->getName());
             }
         }

@@ -10,6 +10,7 @@ use DH\Auditor\Integrity\EntryHasher;
 use DH\Auditor\Integrity\KeyPair;
 use DH\Auditor\Integrity\Timestamp\Timestamp;
 use DH\Auditor\Integrity\Timestamp\TimestampAuthorityInterface;
+use DH\Auditor\Integrity\VerificationRecord;
 use DH\Auditor\Integrity\ViolationKind;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\AdoptAuditLogsCommand;
@@ -82,6 +83,8 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertTrue($report['valid']);
         $this->assertCount(1, $report['tables']);
         $this->assertSame(2, $report['tables'][0]['entries']);
+        $this->assertTrue($report['tables'][0]['recorded']);
+        $this->assertTrue($report['recorded']);
     }
 
     public function testATableThatCannotBeVerifiedDoesNotStopTheOthers(): void
@@ -116,6 +119,75 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertSame(ViolationKind::Unverifiable->value, $report['tables'][0]['violations'][0]['kind']);
         $this->assertStringStartsWith('The table could not be verified: ', $report['tables'][0]['violations'][0]['message']);
         $this->assertTrue($report['tables'][1]['valid']);
+        // the table that could not be verified is recorded as such
+        $records = $this->connection()->fetchAllAssociative(\sprintf('SELECT * FROM %s WHERE audit_table = ?', $this->verificationTable()), [$this->auditTable(Author::class)]);
+        $this->assertCount(2, $records);
+        $this->assertSame([ViolationKind::Unverifiable->value => 1], VerificationRecord::fromRow(array_change_key_case($records[0]))->violations);
+
+        // compared with the anchored copy: the table that could not be verified was not
+        $anchor = (string) tempnam(sys_get_temp_dir(), 'dh_auditor_anchor_');
+
+        try {
+            $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $anchor], ['capture_stderr_separately' => true]));
+        } finally {
+            unlink($anchor);
+        }
+
+        $manager = new IntegrityManager($this->provider);
+        $this->assertFalse($manager->getLastVerification($this->auditTable(Author::class))?->anchored);
+        $this->assertTrue($manager->getLastVerification($this->auditTable(Post::class))?->anchored);
+    }
+
+    public function testVerifyRecordsTheResultOfEachTable(): void
+    {
+        $this->writeAuthors();
+        $tester = new CommandTester($this->verifyCommand());
+
+        $tester->execute([]);
+        $tester->assertCommandIsSuccessful();
+        $this->connection()->executeStatement(\sprintf('UPDATE %s SET object_id = ? WHERE id = (SELECT MIN(id) FROM (SELECT id FROM %1$s) t)', $this->auditTable(Author::class)), ['42']);
+        $this->assertSame(Command::FAILURE, $tester->execute(['--from-last-seal' => true]));
+        $this->assertSame(Command::FAILURE, $tester->execute(['--no-record' => true]));
+
+        $records = $this->connection()->fetchAllAssociative(\sprintf('SELECT * FROM %s ORDER BY id', $this->verificationTable()));
+        $this->assertCount(2, $records, 'one per run, but the one with --no-record');
+        $first = VerificationRecord::fromRow(array_change_key_case($records[0]));
+        $second = VerificationRecord::fromRow(array_change_key_case($records[1]));
+        $this->assertSame($this->auditTable(Author::class), $first->auditTable);
+        $this->assertTrue($first->valid);
+        $this->assertSame(2, $first->entries);
+        $this->assertFalse($first->fromLastSeal);
+        $this->assertFalse($first->anchored);
+        $this->assertNotNull($first->signature, 'signed with the signing key');
+        $this->assertFalse($second->valid);
+        $this->assertSame(['modified_entry' => 1], $second->violations);
+        $this->assertFalse($second->fromLastSeal, 'no seal to start from: the whole table was read');
+        $this->assertSame($first->firstEntryId, $second->firstEntryId);
+    }
+
+    public function testAVerificationThatCannotBeRecordedFailsTheCommand(): void
+    {
+        $this->writeAuthors();
+        $this->connection()->executeStatement('DROP TABLE '.$this->verificationTable());
+        $tester = new CommandTester($this->verifyCommand());
+
+        $this->assertSame(Command::FAILURE, $tester->execute([], ['capture_stderr_separately' => true]));
+        $this->assertStringContainsString(\sprintf('The verification of "%s" could not be recorded (--no-record verifies without storing it):', $this->auditTable(Author::class)), self::flat($tester->getErrorOutput()));
+        $this->assertStringContainsString('The chain is intact.', $tester->getDisplay());
+
+        $this->assertSame(Command::FAILURE, $tester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]));
+        $report = json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($report);
+        $this->assertTrue($report['valid'], 'the verification stands');
+        $this->assertSame([false], array_unique(array_column($report['tables'], 'recorded')), 'what failed is told');
+        $this->assertFalse($report['recorded']);
+        $this->assertTrue($report['valid'], 'the chains are intact');
+
+        $this->assertSame(Command::SUCCESS, $tester->execute(['--no-record' => true, '--format' => 'json']));
+        $report = json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($report);
+        $this->assertSame([null], array_unique(array_column($report['tables'], 'recorded'), SORT_REGULAR), 'nothing to record');
+        $this->assertNull($report['recorded']);
     }
 
     public function testVerifyRefusesAnUnknownFormatAndAnEntityNotChained(): void
@@ -216,6 +288,9 @@ final class IntegrityCommandsTest extends TestCase
             $tester->execute(['--anchor' => $path]);
             $tester->assertCommandIsSuccessful();
             $this->assertStringContainsString('1 checkpoints, 1 found in the anchored copy', $tester->getDisplay());
+            $record = $this->connection()->fetchAssociative(\sprintf('SELECT * FROM %s ORDER BY id DESC', $this->verificationTable()));
+            $this->assertIsArray($record);
+            $this->assertTrue(VerificationRecord::fromRow(array_change_key_case($record))->anchored, 'recorded as compared with the anchored copy');
 
             $this->connection()->executeStatement('DELETE FROM '.$this->checkpointTable());
             $this->assertSame(Command::FAILURE, $tester->execute(['--anchor' => $path]));
@@ -575,7 +650,7 @@ final class IntegrityCommandsTest extends TestCase
         $tester = new CommandTester($this->verifyCommand());
         $tester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]);
         $tester->assertCommandIsSuccessful();
-        $this->assertSame(['valid' => true, 'tables' => []], json_decode($tester->getDisplay(), true));
+        $this->assertSame(['valid' => true, 'recorded' => null, 'tables' => []], json_decode($tester->getDisplay(), true));
     }
 
     public function testKeygenPrintsAUsableKeyPair(): void
@@ -672,6 +747,14 @@ final class IntegrityCommandsTest extends TestCase
         $this->assertInstanceOf(Configuration::class, $configuration);
 
         return $configuration->getCheckpointTableName();
+    }
+
+    private function verificationTable(): string
+    {
+        $configuration = $this->provider->getConfiguration();
+        $this->assertInstanceOf(Configuration::class, $configuration);
+
+        return $configuration->getVerificationTableName();
     }
 
     private function checkpointCommand(): CreateCheckpointCommand

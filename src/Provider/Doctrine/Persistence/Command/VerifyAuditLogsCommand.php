@@ -46,6 +46,7 @@ final class VerifyAuditLogsCommand extends Command
             ->addOption('from-last-seal', null, InputOption::VALUE_NONE, 'Verify the entries written after the last seal of each table only (faster; the seal itself is checked)')
             ->addOption('anchor', null, InputOption::VALUE_REQUIRED, 'Copy of the checkpoints kept outside the database (an NDJSON file): every checkpoint it holds must be in the database, unchanged')
             ->addOption('format', null, InputOption::VALUE_REQUIRED, 'Output format: "text" or "json"', 'text')
+            ->addOption('no-record', null, InputOption::VALUE_NONE, 'Do not store the result of the verification of each table (by default, a verification record is stored, signed when the signing key is configured)')
         ;
     }
 
@@ -77,7 +78,7 @@ final class VerifyAuditLogsCommand extends Command
         if ([] === $tables) {
             $io->getErrorStyle()->warning('No audit table is chained: enable the "integrity" option of the provider or of an entity.');
 
-            return 'json' === $format ? $this->json($output, []) : Command::SUCCESS;
+            return 'json' === $format ? $this->json($output, [], []) : Command::SUCCESS;
         }
 
         // a copy that cannot be read does not stop the verification: the tables are verified without it, and each
@@ -98,27 +99,49 @@ final class VerifyAuditLogsCommand extends Command
             }
         }
 
+        $fromLastSeal = (bool) $input->getOption('from-last-seal');
+        $record = !$input->getOption('no-record');
+        $recorded = true;
         $reports = [];
+        $stored = [];
         foreach (array_keys($tables) as $auditTable) {
+            $compared = null !== $anchored;
+
+            // the record of a run that fails is dated when it started, as the others
+            $startedAt = new \DateTimeImmutable();
+
             try {
-                $report = $manager->verify($auditTable, (bool) $input->getOption('from-last-seal'), $anchored);
+                $report = $manager->verify($auditTable, $fromLastSeal, $anchored);
                 if ($unreadable) {
                     $report->add(new Violation(ViolationKind::AnchorUnavailable, \sprintf('The anchored copy "%s" cannot be read: the table was verified without it.', $anchor)));
-                } elseif ($log instanceof NdjsonCheckpointLog && null === $anchored && [] !== $manager->getCheckpoints($auditTable)) {
+                } elseif ($log instanceof NdjsonCheckpointLog && null === $anchored && 0 < $report->checkpoints) {
                     $report->add(new Violation(ViolationKind::AnchorUnavailable, \sprintf('The anchored copy "%s" does not exist, although the table has checkpoints: they were never published, or the copy was deleted.', $anchor)));
                 }
             } catch (\Throwable $throwable) {
                 // a table that cannot be verified does not stop the others: it is reported as unverifiable
                 $io->getErrorStyle()->error(\sprintf('The audit table "%s" could not be verified: %s', $auditTable, $throwable->getMessage()));
-                $report = new IntegrityReport($auditTable);
+                $report = new IntegrityReport($auditTable, startedAt: $startedAt);
                 $report->add(new Violation(ViolationKind::Unverifiable, \sprintf('The table could not be verified: %s', $throwable->getMessage())));
+                $compared = false;
+            }
+
+            $stored[\count($reports)] = $record ? true : null;
+            if ($record) {
+                try {
+                    $manager->recordVerification($report, $compared);
+                } catch (\Throwable $throwable) {
+                    // the verification stands, but the viewers and the agents would show an older one: the command fails
+                    $io->getErrorStyle()->error(\sprintf('The verification of "%s" could not be recorded (--no-record verifies without storing it): %s', $auditTable, $throwable->getMessage()));
+                    $recorded = false;
+                    $stored[\count($reports)] = false;
+                }
             }
 
             $reports[] = $report;
         }
 
         if ('json' === $format) {
-            return $this->json($output, $reports);
+            return Command::SUCCESS === $this->json($output, $reports, $stored) && $recorded ? Command::SUCCESS : Command::FAILURE;
         }
 
         $valid = true;
@@ -126,18 +149,21 @@ final class VerifyAuditLogsCommand extends Command
             $valid = $this->text($io, $report) && $valid;
         }
 
-        return $valid ? Command::SUCCESS : Command::FAILURE;
+        return $valid && $recorded ? Command::SUCCESS : Command::FAILURE;
     }
 
     /**
      * @param list<IntegrityReport> $reports
+     * @param array<int, ?bool>     $stored  whether the verification of each report was recorded, null with --no-record
      */
-    private function json(OutputInterface $output, array $reports): int
+    private function json(OutputInterface $output, array $reports, array $stored): int
     {
         $valid = array_all($reports, static fn (IntegrityReport $report): bool => $report->isValid());
         $output->writeln(json_encode([
             'valid' => $valid,
-            'tables' => array_map(static fn (IntegrityReport $report): array => $report->toArray(), $reports),
+            // whether every verification was recorded (null with --no-record): "valid" tells the chains only
+            'recorded' => \in_array(false, $stored, true) ? false : (\in_array(true, $stored, true) ? true : null),
+            'tables' => array_map(static fn (IntegrityReport $report, int $index): array => $report->toArray() + ['recorded' => $stored[$index] ?? null], $reports, array_keys($reports)),
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
 
         return $valid ? Command::SUCCESS : Command::FAILURE;
