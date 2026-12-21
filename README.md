@@ -7,6 +7,7 @@
 [![License](https://poser.pugx.org/damienharper/auditor-doctrine-provider/license)](https://packagist.org/packages/damienharper/auditor-doctrine-provider)
 [![Total Downloads](https://poser.pugx.org/damienharper/auditor-doctrine-provider/downloads)](https://packagist.org/packages/damienharper/auditor-doctrine-provider)
 [![Monthly Downloads](https://poser.pugx.org/damienharper/auditor-doctrine-provider/d/monthly)](https://packagist.org/packages/damienharper/auditor-doctrine-provider)
+[![Sponsor](https://img.shields.io/badge/sponsor-DamienHarper-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/DamienHarper)
 
 `auditor-doctrine-provider` brings the auditing features of [`auditor`](https://github.com/DamienHarper/auditor) to applications using [Doctrine ORM](https://www.doctrine-project.org/projects/orm.html).
 
@@ -43,6 +44,12 @@ The documentation is also available as [llms.txt](https://damienharper.github.io
 
 Changelog is available in the [releases](https://github.com/DamienHarper/auditor-doctrine-provider/releases), and the upgrade guides in the [documentation](https://damienharper.github.io/auditor-docs/auditor-doctrine-provider/upgrade).
 
+
+## Sponsoring
+
+auditor is free and MIT licensed. If you or your company rely on it, [sponsoring its development](https://github.com/sponsors/DamienHarper)
+keeps it maintained and up to date with each Symfony, Laravel, Doctrine and PHP release. Organizations can sponsor
+from their GitHub account and are billed by GitHub. See the [sponsors of auditor](https://damienharper.github.io/auditor-docs/sponsors).
 
 ## Contributing
 `auditor-doctrine-provider` is an open source project. Contributions made by the community are welcome.
