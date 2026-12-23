@@ -136,7 +136,7 @@ jobs:
           echo "BENCH_DATABASE_URL=$url" >> "$GITHUB_ENV"
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: head
           fetch-depth: 0
@@ -160,7 +160,7 @@ jobs:
           echo "BASE_LABEL=$(git -C base describe --tags --always)" >> "$GITHUB_ENV"
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: '8.4'
           extensions: composer:v2, pdo_sqlite, pdo_mysql, pdo_pgsql
@@ -171,7 +171,7 @@ jobs:
         run: echo "dir=$(composer config cache-files-dir --working-dir=head)" >> $GITHUB_OUTPUT
 
       - name: Cache dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.composer-cache.outputs.dir }}
           key: bench-composer-${{ hashFiles('head/composer.json') }}
@@ -220,7 +220,7 @@ jobs:
           cat "$RUNNER_TEMP/report-${{ matrix.db }}-${{ matrix.batch }}.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the report
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-report-${{ matrix.db }}-${{ matrix.batch }}
           path: ${{ runner.temp }}/report-${{ matrix.db }}-${{ matrix.batch }}.md
@@ -236,7 +236,7 @@ jobs:
     steps:
       - name: Download the reports
         continue-on-error: true # no report when every benchmark job failed: the comment says so
-        uses: actions/download-artifact@v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bench-report-*
           path: reports

@@ -52,6 +52,9 @@ Do not forget to provide unit tests when contributing to this project.
 See [docs/contributing.md](docs/contributing.md) for setup and guidelines.
 
 
+## Security
+Please report a vulnerability privately, not in a public issue: see [SECURITY.md](SECURITY.md).
+
 ## Credits
 - Thanks to [all contributors](https://github.com/DamienHarper/auditor-doctrine-provider/graphs/contributors)
 - Special thanks to [JetBrains](https://www.jetbrains.com/?from=auditor) for their *Licenses for Open Source Development*

@@ -97,6 +97,12 @@ make profile                # Blackfire, needs the BLACKFIRE_* credentials
 ```
 Compare back to back, with the same `BENCH_N` and `XDEBUG_MODE=off`. See `docs/contributing.md`.
 
+### GitHub Actions
+In `.github/workflows/`, every action is pinned to a full commit SHA with its version in a comment (`@<sha> # v7.0.1`),
+updated by Dependabot after a cooldown of 7 days (security fixes too: GitHub raises no alert for a SHA, update the pin by
+hand when one is announced): never a tag nor a branch. The reusable workflow of auditor-docs is pinned the same way and
+updated by hand.
+
 ## Architecture
 
 ### How auditing works
