@@ -14,6 +14,7 @@ This section contains the upgrade guides between versions.
 - ⬆️ Upgrading to 2.1 - From 2.0 to 2.1, below
 - ⬆️ Upgrading to 2.2 - From 2.1 to 2.2, below
 - ⬆️ Upgrading to 2.3 - From 2.2 to 2.3, below
+- ⬆️ Upgrading to 2.4 - From 2.3 to 2.4, below
 
 ## ⬆️ Upgrading to 2.1
 
@@ -106,6 +107,13 @@ tables and creates the tables of the chain heads, the checkpoints and the verifi
   `innodb_snapshot_isolation=OFF` (see [Isolation level](../providers/doctrine/integrity.md#isolation-level)).
 - **`created_at`** is stored to the second for the chained tables.
 - **ext-sodium** is needed to sign and verify.
+
+## ⬆️ Upgrading to 2.4
+
+2.4 needs `damienharper/auditor` 5.4 and no schema change.
+
+- `blame_origin` and `BlameOriginFilter` take `BlameOrigin::Agent`: the changes made by the tools of AI agents, written
+  in a `BlameContext::agent()` context.
 
 ## 📋 Version Support
 
