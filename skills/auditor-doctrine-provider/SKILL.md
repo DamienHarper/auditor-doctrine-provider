@@ -245,7 +245,7 @@ $query = $reader->createQuery(Post::class, [
     'blame_id' => '7',            // 'user_id' is an alias
     'transaction_id' => null,
     'changed_field' => 'title',   // string|list, needs native JSON + v2 table
-    'blame_origin' => null,       // 'http'|'console'|'messenger'|'system'
+    'blame_origin' => null,       // 'http'|'console'|'messenger'|'agent'|'system'
     'page' => 1, 'page_size' => 50, // page_size null = no limit
 ]);
 $query->addFilter(new DateRangeFilter(Query::CREATED_AT, new \DateTimeImmutable('-30 days'), null));

@@ -16,7 +16,7 @@ use Doctrine\DBAL\Platforms\SQLitePlatform;
 
 /**
  * Keeps the entries made from some origins (see BlameOrigin): a web request of an authenticated user, a console
- * command, a message handler or anything else.
+ * command, a message handler, an AI agent or anything else.
  *
  * Reads the blame JSON column of schema v2 tables: it needs a platform with native JSON functions.
  *
@@ -82,7 +82,8 @@ final readonly class BlameOriginFilter implements PlatformAwareFilterInterface
 
         $console = BlameOrigin::CONSOLE_CONTEXT;
         $messenger = BlameOrigin::MESSENGER_CONTEXT;
-        $noContext = \sprintf("(%1\$s IS NULL OR %1\$s NOT IN ('%2\$s', '%3\$s'))", $viaType, $console, $messenger);
+        $agent = BlameOrigin::AGENT_CONTEXT;
+        $noContext = \sprintf("(%1\$s IS NULL OR %1\$s NOT IN ('%2\$s', '%3\$s', '%4\$s'))", $viaType, $console, $messenger, $agent);
         $hasFirewall = \sprintf("(%1\$s IS NOT NULL AND %1\$s <> '')", $firewall);
 
         $conditions = [];
@@ -90,6 +91,7 @@ final readonly class BlameOriginFilter implements PlatformAwareFilterInterface
             $conditions[] = match ($origin) {
                 BlameOrigin::Console => \sprintf("%s = '%s'", $viaType, $console),
                 BlameOrigin::Messenger => \sprintf("%s = '%s'", $viaType, $messenger),
+                BlameOrigin::Agent => \sprintf("%s = '%s'", $viaType, $agent),
                 BlameOrigin::Http => \sprintf('(%s AND %s)', $noContext, $hasFirewall),
                 BlameOrigin::System => \sprintf('(%s AND NOT %s)', $noContext, $hasFirewall),
             };
