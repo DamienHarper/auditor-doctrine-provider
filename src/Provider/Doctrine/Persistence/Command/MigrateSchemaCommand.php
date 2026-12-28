@@ -37,7 +37,7 @@ use Symfony\Component\Uid\Ulid;
 /**
  * Migrates audit table schemas from v1 (legacy) to v2 (unified format).
  *
- * Schema v1 has: transaction_hash, blame_user, blame_user_fqdn, blame_user_firewall, ip
+ * Schema v1 has: transaction_hash, blame_user, blame_user_fqdn, blame_user_firewall, ip (no extra_data before auditor 4)
  * Schema v2 has: transaction_id (CHAR 26), blame (JSON), schema_version
  *
  * Migration is split into two DDL phases so that optional data conversions can run
@@ -68,9 +68,10 @@ final class MigrateSchemaCommand extends Command
     private const array LEGACY_COLUMNS = ['transaction_hash', 'blame_user', 'blame_user_fqdn', 'blame_user_firewall', 'ip'];
 
     /**
-     * New columns introduced in schema v2.
+     * Columns of schema v2 that a legacy table may lack: extra_data, which the tables of auditor 3.x and older do not
+     * have, and the columns introduced in schema v2.
      */
-    private const array NEW_COLUMNS = ['schema_version', 'transaction_id', 'blame'];
+    private const array NEW_COLUMNS = ['extra_data', 'schema_version', 'transaction_id', 'blame'];
 
     /**
      * Batch size for converting diffs rows (--convert-diffs).

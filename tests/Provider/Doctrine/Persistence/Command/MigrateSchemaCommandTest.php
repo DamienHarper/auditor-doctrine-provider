@@ -1073,6 +1073,22 @@ final class MigrateSchemaCommandTest extends TestCase
     }
 
     /**
+     * The audit tables of auditor 3.x have no extra_data column: 2.x cannot write into them without it.
+     */
+    public function testTableWithoutExtraDataColumnGetsIt(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $connection = $this->auditConnection();
+        $connection->executeStatement('ALTER TABLE post_audit DROP COLUMN extra_data');
+        $id = $this->insertLegacyRow('post_audit', 'insert', '1', ['title' => ['new' => 'First']]);
+
+        $this->assertSame(Command::SUCCESS, new CommandTester($this->createCommand())->execute(['--force' => true, '--convert-all' => true]));
+
+        $this->assertTrue($this->auditTable('post_audit')->hasColumn('extra_data'));
+        $this->assertNull($connection->fetchOne('SELECT extra_data FROM post_audit WHERE id = ?', [$id]));
+    }
+
+    /**
      * A run limited by --limit keeps the legacy columns: rows written by 1.x meanwhile are v1 rows, the default stays 1.
      */
     public function testLimitedMigrationKeepsTheLegacyDefaultOfSchemaVersion(): void
