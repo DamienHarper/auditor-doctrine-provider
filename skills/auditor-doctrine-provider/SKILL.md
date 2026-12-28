@@ -220,8 +220,9 @@ v1 tables have `transaction_hash`, `blame_user`, `blame_user_fqdn`, `blame_user_
 1. Back up the audit tables (no rollback: legacy columns are dropped). Rehearse on a copy.
 2. Stop every writer of audited entities (maintenance mode, workers, crons).
    From auditor 3.x / auditor-bundle 6.x on Symfony 7.4, upgrade directly to >= 2.4 (1.x needs Symfony 8): same sequence,
-   but first replace `DH\Auditor\Provider\Doctrine\Auditing\Annotation\*` with `DH\Auditor\Attribute\*`, otherwise
-   `audit:schema:migrate` skips the tables of these entities without an error.
+   but replace `DH\Auditor\Provider\Doctrine\Auditing\Annotation\*` with `DH\Auditor\Attribute\*`: PHP silently ignores
+   the former attributes, and `audit:schema:migrate` refuses to start while an entity has them. It also lists the legacy
+   audit tables that belong to no audited entity: check that they were left out on purpose.
 3. Install 2.x. Do **not** run `doctrine:schema:update` or a generated Doctrine migration on audit tables yet: on v1
    tables they drop the legacy columns without converting their data.
 4. `audit:schema:migrate --dump-sql --convert-all` (preview), then `audit:schema:migrate --force --convert-all`.

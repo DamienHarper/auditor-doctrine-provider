@@ -30,7 +30,8 @@ When using auditor-bundle or the standalone `auditor-doctrine-provider`, these c
 
 ## 🛠️ `audit:schema:update`
 
-Creates new audit tables and updates existing ones to match the current schema.
+Creates new audit tables and updates existing ones to match the current schema. It warns about the entities that still have
+the attributes of a previous version (see [`audit:schema:migrate`](#before-it-migrates)).
 
 ### Usage
 
@@ -93,6 +94,17 @@ Safe to run multiple times; skips already-migrated tables.
 > [!CAUTION]
 > `audit:schema:update` refuses to run while any audit table still has the legacy v1 schema.
 > Always run `audit:schema:migrate --force` first when upgrading from auditor-bundle 7.x or earlier.
+
+### Before It Migrates
+
+The command only migrates the tables of the audited entities. It tells you what it would leave out:
+
+- **Attributes of a previous version**: it fails, and changes nothing, while an entity still has
+  `DH\Auditor\Provider\Doctrine\Auditing\Annotation\{Auditable,Ignore,Security}` (auditor 3.x) or
+  `DH\Auditor\Provider\Doctrine\Auditing\Attribute\{Auditable,Ignore,Security}` (auditor 4.x, provider 1.x). Their classes are
+  gone, so PHP ignores them, and the entity is not audited any more. Replace them with `DH\Auditor\Attribute\*`.
+- **Legacy tables without audited entity**: it lists them, and migrates the others. Either the entity is no longer audited
+  on purpose, or its configuration got lost (`#[Auditable]`, `entities`, `table_prefix`, `table_suffix`).
 
 ### Usage
 

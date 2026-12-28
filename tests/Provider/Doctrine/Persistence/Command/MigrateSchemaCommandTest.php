@@ -9,6 +9,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Command\MigrateSchemaCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
+use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Bike;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
@@ -17,6 +18,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\DummyEntity;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\ObsoleteAttributes\FormerAnnotationEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
@@ -1135,6 +1137,50 @@ final class MigrateSchemaCommandTest extends TestCase
     }
 
     /**
+     * PHP ignores the attributes whose class is gone: these entities are not audited any more, and the command would
+     * leave their tables out while reporting a complete migration.
+     */
+    public function testObsoleteAttributesRefuseTheMigration(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $this->registerObsoleteAttributeEntities();
+
+        $commandTester = new CommandTester($this->createCommand());
+
+        $this->assertSame(Command::FAILURE, $commandTester->execute(['--force' => true, '--convert-all' => true]));
+        $this->assertStringContainsString(FormerAnnotationEntity::class, $commandTester->getDisplay());
+        $this->assertStringContainsString('Nothing was migrated', $commandTester->getDisplay());
+        $this->assertTrue($this->auditTable('post_audit')->hasColumn('transaction_hash'));
+    }
+
+    public function testLegacyTablesOfUnauditedEntitiesAreReported(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $this->simulateLegacySchema('comment_audit');
+        $configuration = $this->provider->getConfiguration();
+        $configuration->setEntities(array_diff_key($configuration->getEntities(), [Post::class => true]));
+
+        $commandTester = new CommandTester($this->createCommand());
+
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--force' => true, '--convert-all' => true]));
+        $display = $commandTester->getDisplay();
+        $this->assertStringContainsString('1 table(s) hold legacy audit entries', $display);
+        $this->assertMatchesRegularExpression('/\* "?(\w+\.)?"?post_audit"?\s/', $display);
+        $this->assertTrue($this->auditTable('post_audit')->hasColumn('transaction_hash'));
+        $this->assertFalse($this->auditTable('comment_audit')->hasColumn('transaction_hash'));
+    }
+
+    public function testNoTableIsReportedWhenEveryLegacyTableIsMigrated(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+
+        $commandTester = new CommandTester($this->createCommand());
+        $commandTester->execute(['--force' => true, '--convert-all' => true]);
+
+        $this->assertStringNotContainsString('hold legacy audit entries', $commandTester->getDisplay());
+    }
+
+    /**
      * Manipulates the first audit table to look like a v1 schema:
      * drops schema_version, adds transaction_hash (VARCHAR 40).
      */
@@ -1317,6 +1363,12 @@ final class MigrateSchemaCommandTest extends TestCase
     private function auditTable(string $tableName): Table
     {
         return $this->auditConnection()->createSchemaManager()->introspectSchema()->getTable($tableName);
+    }
+
+    private function registerObsoleteAttributeEntities(): void
+    {
+        $entityManager = $this->createEntityManager([__DIR__.'/../../Fixtures/ObsoleteAttributes'], 'obsolete', ['driver' => 'pdo_sqlite', 'memory' => true]);
+        $this->provider->registerAuditingService(new AuditingService('obsolete', $entityManager));
     }
 
     private function schemaVersionDefault(string $tableName): int

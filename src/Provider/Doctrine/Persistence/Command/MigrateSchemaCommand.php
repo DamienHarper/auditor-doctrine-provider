@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Auditor;
+use DH\Auditor\Provider\Doctrine\Auditing\Attribute\ObsoleteAttributeFinder;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
+use DH\Auditor\Provider\Doctrine\Service\StorageService;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Command\MigrateSchemaCommandTest;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
@@ -61,11 +63,17 @@ use Symfony\Component\Uid\Ulid;
 final class MigrateSchemaCommand extends Command
 {
     use LockableTrait;
+    use ObsoleteAttributesReportTrait;
 
     /**
      * Old columns present in schema v1 that are removed in v2.
      */
     private const array LEGACY_COLUMNS = ['transaction_hash', 'blame_user', 'blame_user_fqdn', 'blame_user_firewall', 'ip'];
+
+    /**
+     * Columns that tell a v1 audit table from any other table, whatever its name.
+     */
+    private const array V1_SIGNATURE = ['type', 'object_id', 'discriminator', 'transaction_hash', 'diffs', 'blame_id', 'created_at'];
 
     /**
      * Columns of schema v2 that a legacy table may lack: extra_data, which the tables of auditor 3.x and older do not
@@ -174,7 +182,28 @@ final class MigrateSchemaCommand extends Command
         $provider = $this->auditor->getProvider(DoctrineProvider::class);
         $provider->getConfiguration();
 
+        // The audit tables of these entities would be left out, and the migration reported as complete.
+        $obsoleteAttributes = new ObsoleteAttributeFinder($provider)->find();
+        if ([] !== $obsoleteAttributes) {
+            $this->reportObsoleteAttributes($io, $obsoleteAttributes);
+            $io->error('Nothing was migrated: replace these attributes, then run the command again.');
+
+            return Command::FAILURE;
+        }
+
         $schemaManager = new SchemaManager($provider);
+
+        $orphanTables = $this->collectOrphanLegacyTables($provider, $schemaManager);
+        if ([] !== $orphanTables) {
+            $io->warning(\sprintf('%d table(s) hold legacy audit entries but belong to no audited entity: they are not migrated.', \count($orphanTables)));
+            $io->listing($orphanTables);
+            $io->text([
+                'If their entities should still be audited, check their configuration first: #[Auditable] or "entities",',
+                '"table_prefix" and "table_suffix".',
+            ]);
+            $io->newLine();
+        }
+
         $tables = $this->collectLegacyTables($provider, $schemaManager);
 
         // Tables whose legacy columns are gone but that still hold unconverted diffs (schema_version = 1): left by
@@ -453,6 +482,35 @@ final class MigrateSchemaCommand extends Command
         }
 
         return $legacyTables;
+    }
+
+    /**
+     * Returns the names of the v1 audit tables that belong to no audited entity: an entity that is not audited any more,
+     * or that lost its configuration in the upgrade.
+     *
+     * @return list<string>
+     */
+    private function collectOrphanLegacyTables(DoctrineProvider $provider, SchemaManager $schemaManager): array
+    {
+        $known = [];
+        foreach ($this->collectAuditTables($provider, $schemaManager) as [$connection, $table]) {
+            $known[spl_object_id($connection)][$table->getObjectName()->toString()] = true;
+        }
+
+        $orphans = [];
+
+        /** @var StorageService $storageService */
+        foreach ($provider->getStorageServices() as $storageService) {
+            $connection = $storageService->getEntityManager()->getConnection();
+            foreach ($connection->createSchemaManager()->introspectSchema()->getTables() as $table) {
+                $name = $table->getObjectName()->toString();
+                if (!isset($known[spl_object_id($connection)][$name]) && array_all(self::V1_SIGNATURE, $table->hasColumn(...))) {
+                    $orphans[] = $name;
+                }
+            }
+        }
+
+        return array_values(array_unique($orphans));
     }
 
     /**
