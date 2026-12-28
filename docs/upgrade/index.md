@@ -14,6 +14,7 @@ This section contains the upgrade guides between versions.
 - ⬆️ Upgrading to 2.1 - From 2.0 to 2.1, below
 - ⬆️ Upgrading to 2.2 - From 2.1 to 2.2, below
 - ⬆️ Upgrading to 2.3 - From 2.2 to 2.3, below
+- ⬆️ [From auditor 3.x on Symfony 7.4](v2.md) - From 3.x directly to 2.4 or later, see its prerequisites
 
 ## ⬆️ Upgrading to 2.1
 
