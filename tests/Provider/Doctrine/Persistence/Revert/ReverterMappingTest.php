@@ -1,0 +1,237 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Revert;
+
+use DH\Auditor\Provider\Doctrine\DoctrineProvider;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
+use DH\Auditor\Provider\Doctrine\Persistence\Revert\Reverter;
+use DH\Auditor\Provider\Doctrine\Service\AuditingService;
+use DH\Auditor\Provider\Doctrine\Service\StorageService;
+use DH\Auditor\Revert\ConflictStrategy;
+use DH\Auditor\Revert\ObstacleKind;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Animal;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Cat;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Product;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\ProductStatus;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Sheet;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Warranty;
+use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\DefaultSchemaSetupTrait;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Doctrine\ORM\EntityManagerInterface;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\Attributes\TestWith;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Every kind of field, of identifier and of inheritance goes back to the database as it was.
+ *
+ * @internal
+ */
+#[Small]
+final class ReverterMappingTest extends TestCase
+{
+    use DefaultSchemaSetupTrait;
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testADeletedEntityHasItsValuesAgain(bool $snapshot): void
+    {
+        $this->assertSame($snapshot, $this->provider->getConfiguration()->isFullSnapshotOnRemoveEnabled());
+        $product = $this->product();
+        $id = $product->id;
+        $before = $this->row($id);
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($product), Product::class);
+
+        $plan = new Reverter($this->provider)->plan($transaction);
+        $this->assertSame([ObstacleKind::MaskedValue], array_column($plan->obstacles, 'kind'));
+
+        $plan = new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
+
+        $this->assertSame(array_replace($before, ['secret' => null, 'note' => null, 'version' => 1]), $this->row($id));
+        $this->assertSame(['secret', 'note'], array_column($plan->notices, 'field'));
+        $product = $this->entityManager()->find(Product::class, $id);
+        $this->assertSame(ProductStatus::Published, $product->status);
+        $this->assertSame(['color' => 'red', 'sizes' => [1, 2]], $product->options);
+        $this->assertSame(30, $product->size->width);
+    }
+
+    public function testAnUpdateOfEveryField(): void
+    {
+        $product = $this->product();
+        $before = $this->row($product->id);
+        $transaction = $this->flush(static function () use ($product): void {
+            $product->status = ProductStatus::Draft;
+            $product->price = '10.00';
+            $product->weight = 3.0;
+            $product->available = false;
+            $product->views = null;
+            $product->releasedOn = null;
+            $product->options = ['color' => 'blue', 'new' => ['a' => 1]];
+            $product->codes = ['z'];
+            $product->size->width = null;
+        }, Product::class);
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertCount(9, $plan->operations[0]->values);
+        $this->assertSame(array_replace($before, ['version' => 3]), $this->row($product->id));
+    }
+
+    public function testABinaryValueIsNotReadFromTheEntries(): void
+    {
+        $product = $this->product();
+        $transaction = $this->flush(static function () use ($product): void {
+            $product->hash = 'abc';
+        }, Product::class);
+
+        $this->assertSame([ObstacleKind::UnreadableValue], array_column(new Reverter($this->provider)->plan($transaction)->obstacles, 'kind'));
+    }
+
+    public function testAValueThatIsNotAuditedIsAnObstacleWhenItIsNeeded(): void
+    {
+        $sheet = new Sheet('5f0c2c9e-8a63-4f0e-9d8b-0d2c1b5a7e11', $this->product());
+        $this->flush(fn () => $this->entityManager()->persist($sheet), Sheet::class);
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($sheet), Sheet::class);
+
+        $plan = new Reverter($this->provider)->plan($transaction, ConflictStrategy::Skip);
+
+        $this->assertSame([ObstacleKind::MissingValue], array_column($plan->obstacles, 'kind'));
+        $this->assertSame('lang', $plan->obstacles[0]->field);
+    }
+
+    public function testAnIdentifierThatIsAnAssociation(): void
+    {
+        $product = $this->product();
+        $warranty = new Warranty($product, 5);
+        $created = $this->flush(fn () => $this->entityManager()->persist($warranty), Warranty::class);
+        $deleted = $this->flush(fn () => $this->entityManager()->remove($warranty), Warranty::class);
+        $id = $product->id;
+        $this->entityManager()->clear();
+
+        new Reverter($this->provider)->revert($deleted);
+        $this->assertSame(5, $this->entityManager()->find(Warranty::class, $id)->years);
+
+        $this->entityManager()->clear();
+        new Reverter($this->provider)->revert($created);
+        $this->assertNull($this->entityManager()->find(Warranty::class, $id));
+    }
+
+    /**
+     * @param class-string<Animal|Vehicle> $class
+     */
+    #[TestWith([Cat::class])]
+    #[TestWith([Car::class])]
+    public function testAnInheritedEntity(string $class): void
+    {
+        $connection = $this->entityManager()->getConnection();
+        if ($connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            // Doctrine relies on the foreign keys to delete the rows of the subclasses
+            $connection->executeStatement('PRAGMA foreign_keys = ON');
+        }
+
+        $entity = new $class();
+        $entity->setLabel('Before');
+        if ($entity instanceof Vehicle) {
+            $entity->setWheels(4);
+        }
+
+        $this->flush(fn () => $this->entityManager()->persist($entity), $class);
+        $id = $entity->getId();
+        $updated = $this->flush(static fn () => $entity->setLabel('After'), $class);
+        $deleted = $this->flush(fn () => $this->entityManager()->remove($entity), $class);
+
+        new Reverter($this->provider)->revert([$updated, $deleted]);
+
+        $this->entityManager()->clear();
+        $entity = $this->entityManager()->find($class, $id);
+        $this->assertInstanceOf($class, $entity);
+        $this->assertSame('Before', $entity->getLabel());
+    }
+
+    public function testTheMetadataOfTheApplicationIsLeftAsItWas(): void
+    {
+        $meta = $this->entityManager()->getClassMetadata(Product::class);
+        $before = [$meta->idGenerator, $meta->generatorType];
+        $product = $this->product();
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($product), Product::class);
+
+        new Reverter($this->provider)->plan($transaction, ConflictStrategy::Skip);
+        new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
+
+        $this->assertSame($before, [$meta->idGenerator, $meta->generatorType]);
+    }
+
+    private function product(): Product
+    {
+        $product = new Product();
+        $product->status = ProductStatus::Published;
+        $product->price = '12.50';
+        $product->weight = 60.0;
+        $product->available = true;
+        $product->views = 9_000_000_000;
+        $product->releasedOn = new \DateTimeImmutable('2026-02-03');
+        $product->options = ['color' => 'red', 'sizes' => [1, 2]];
+        $product->codes = ['a', 'b'];
+        $product->size->width = 30;
+        $product->secret = 'secret';
+        $product->note = 'note';
+        $this->entityManager()->persist($product);
+        $this->entityManager()->flush();
+
+        return $product;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function row(?int $id): array
+    {
+        $row = $this->entityManager()->getConnection()->fetchAssociative('SELECT * FROM revert_product WHERE id = ?', [$id]);
+        $this->assertIsArray($row);
+
+        return $row;
+    }
+
+    private function flush(callable $change, string $class): string
+    {
+        $change();
+        $this->entityManager()->flush();
+
+        return (string) new Reader($this->provider)->createQuery($class, ['page' => 1, 'page_size' => 1])->resetOrderBy()->addOrderBy('id')->execute()[0]->transactionId;
+    }
+
+    private function entityManager(): EntityManagerInterface
+    {
+        return $this->provider->getAuditingServiceForEntity(Product::class)->getEntityManager();
+    }
+
+    private function createAndInitDoctrineProvider(): void
+    {
+        $this->provider = new DoctrineProvider($this->createProviderConfiguration(['full_snapshot_on_remove' => true === ($this->providedData()[0] ?? false)]));
+        $this->createAuditor()->registerProvider($this->provider);
+        $entityManager = $this->createEntityManager([
+            __DIR__.'/../../Fixtures/Revert',
+            __DIR__.'/../../Fixtures/Entity/Inheritance',
+        ]);
+        $this->provider->registerStorageService(new StorageService('default', $entityManager));
+        $this->provider->registerAuditingService(new AuditingService('default', $entityManager));
+    }
+
+    private function configureEntities(): void
+    {
+        $this->provider->getConfiguration()->setEntities([
+            Product::class => ['enabled' => true],
+            Sheet::class => ['enabled' => true],
+            Warranty::class => ['enabled' => true],
+            Cat::class => ['enabled' => true],
+            Vehicle::class => ['enabled' => true],
+            Car::class => ['enabled' => true],
+        ]);
+    }
+
+    private function setupEntities(): void {}
+}

@@ -114,6 +114,8 @@ tables and creates the tables of the chain heads, the checkpoints and the verifi
 
 - `blame_origin` and `BlameOriginFilter` take `BlameOrigin::Agent`: the changes made by the tools of AI agents, written
   in a `BlameContext::agent()` context.
+- `Reverter` and the `audit:revert` command revert whole actions (see
+  [Reverting an action](../providers/doctrine/revert.md)).
 
 ## 📋 Version Support
 

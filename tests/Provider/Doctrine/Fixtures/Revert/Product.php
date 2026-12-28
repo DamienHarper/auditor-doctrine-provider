@@ -1,0 +1,74 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert;
+
+use DH\Auditor\Attribute\Auditable;
+use DH\Auditor\Attribute\Ignore;
+use DH\Auditor\Attribute\Mask;
+use Doctrine\DBAL\Types\Types;
+use Doctrine\ORM\Mapping as ORM;
+
+/**
+ * A field of each kind.
+ */
+#[ORM\Entity]
+#[ORM\Table(name: 'revert_product')]
+#[Auditable]
+class Product
+{
+    #[ORM\Id]
+    #[ORM\GeneratedValue(strategy: 'IDENTITY')]
+    #[ORM\Column]
+    public ?int $id = null;
+
+    #[ORM\Column(length: 20, enumType: ProductStatus::class)]
+    public ProductStatus $status = ProductStatus::Draft;
+
+    #[ORM\Column(type: Types::DECIMAL, precision: 10, scale: 2)]
+    public string $price = '0.00';
+
+    #[ORM\Column]
+    public float $weight = 0.0;
+
+    #[ORM\Column]
+    public bool $available = false;
+
+    #[ORM\Column(type: Types::BIGINT, nullable: true)]
+    public ?int $views = null;
+
+    #[ORM\Column(type: Types::DATE_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $releasedOn = null;
+
+    /** @var null|array<string, mixed> */
+    #[ORM\Column(type: Types::JSON, nullable: true)]
+    public ?array $options = null;
+
+    /** @var list<string> */
+    #[ORM\Column(type: Types::SIMPLE_ARRAY, nullable: true)]
+    public array $codes = [];
+
+    #[ORM\Embedded]
+    public Size $size;
+
+    #[ORM\Column(nullable: true)]
+    #[Mask]
+    public ?string $secret = null;
+
+    #[ORM\Column(nullable: true)]
+    #[Ignore]
+    public ?string $note = null;
+
+    #[ORM\Column(type: Types::BINARY, length: 16, nullable: true)]
+    public mixed $hash = null;
+
+    #[ORM\Version]
+    #[ORM\Column(type: Types::INTEGER)]
+    public int $version = 1;
+
+    public function __construct()
+    {
+        $this->size = new Size();
+    }
+}

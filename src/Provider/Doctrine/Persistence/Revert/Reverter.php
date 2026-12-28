@@ -1,0 +1,411 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Provider\Doctrine\Persistence\Revert;
+
+use DH\Auditor\Blame\BlameContext;
+use DH\Auditor\Exception\InvalidArgumentException;
+use DH\Auditor\Exception\RevertException;
+use DH\Auditor\Model\Entry;
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\DoctrineProvider;
+use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\JsonFilter;
+use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\TransactionIdFilter;
+use DH\Auditor\Revert\ConflictStrategy;
+use DH\Auditor\Revert\Obstacle;
+use DH\Auditor\Revert\ObstacleKind;
+use DH\Auditor\Revert\OperationKind;
+use DH\Auditor\Revert\Reference;
+use DH\Auditor\Revert\ReverterInterface;
+use DH\Auditor\Revert\RevertOperation;
+use DH\Auditor\Revert\RevertPlan;
+use DH\Auditor\Revert\RevertPlanner;
+use DH\Auditor\Tests\Provider\Doctrine\Persistence\Revert\ReverterTest;
+use Doctrine\Common\Collections\ArrayCollection;
+use Doctrine\Common\Collections\Collection;
+use Doctrine\ORM\EntityManager;
+use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Mapping\ClassMetadata;
+
+/**
+ * Reverts whole actions: the entities a transaction created are deleted, the ones it deleted are created again with
+ * their identifier, the fields and the many-to-many links it changed are put back.
+ *
+ * The changes go through Doctrine, so that they are audited and that the listeners of the application run, on an entity
+ * manager of their own (same connection, configuration and event manager): what the one of the application holds is
+ * neither flushed nor refreshed. Clear it, or refresh its entities, after a revert.
+ *
+ * @see ReverterTest
+ */
+final readonly class Reverter implements ReverterInterface
+{
+    public function __construct(private DoctrineProvider $provider) {}
+
+    /**
+     * Nothing is flushed, but the prePersist and preRemove events are dispatched: what they fill, and what a deletion
+     * cascades to, is part of the plan.
+     */
+    public function plan(array|string $transactionIds, ConflictStrategy $strategy = ConflictStrategy::Refuse): RevertPlan
+    {
+        $transactionIds = self::ids($transactionIds);
+        $entries = $this->getEntries($transactionIds);
+        $entityManager = $this->entityManager($entries);
+
+        $identifiers = new AssignedIdentifiers();
+
+        try {
+            return $this->prepare($entityManager, new RevertStore($this->provider, $entityManager), $identifiers, $entries, $transactionIds, $strategy);
+        } finally {
+            $identifiers->restore();
+        }
+    }
+
+    public function revert(array|string $transactionIds, ConflictStrategy $strategy = ConflictStrategy::Refuse): RevertPlan
+    {
+        $transactionIds = self::ids($transactionIds);
+        $entries = $this->getEntries($transactionIds);
+        $entityManager = $this->entityManager($entries);
+        $identifiers = new AssignedIdentifiers();
+        $stack = $this->provider->getAuditor()->getConfiguration()->getBlameContextStack();
+
+        try {
+            return $entityManager->getConnection()->transactional(function () use ($entityManager, $identifiers, $entries, $transactionIds, $strategy, $stack): RevertPlan {
+                $plan = $this->prepare($entityManager, new RevertStore($this->provider, $entityManager, true), $identifiers, $entries, $transactionIds, $strategy);
+                if ([] !== $plan->obstacles) {
+                    throw new RevertException($plan);
+                }
+
+                if (!$plan->isEmpty()) {
+                    $stack->run(BlameContext::revert($transactionIds, $stack->current()), $entityManager->flush(...));
+                }
+
+                return $plan;
+            });
+        } finally {
+            $identifiers->restore();
+            $this->provider->getDoctrineSubscriber()->forget($entityManager);
+        }
+    }
+
+    public function findAgentRun(string $run): array
+    {
+        $transactionIds = [];
+        foreach ($this->auditTables() as $class) {
+            $query = RevertStore::query($this->provider, $class)->addFilter(new JsonFilter('blame', 'via.data.run', $run, '=', true));
+            foreach ($query->execute() as $entry) {
+                if ('agent' === ($entry->via['type'] ?? null) && null !== $entry->transactionId) {
+                    $transactionIds[$entry->transactionId] ??= $entry->getSortKey();
+                }
+            }
+        }
+
+        asort($transactionIds, SORT_STRING);
+
+        return array_map(strval(...), array_keys($transactionIds));
+    }
+
+    /**
+     * All the entries of the transactions, whatever the roles and the read scope of the current user: an interface that
+     * lets a user revert an action checks that they can read all of it.
+     *
+     * @param list<string> $transactionIds
+     *
+     * @return list<Entry>
+     */
+    public function getEntries(array $transactionIds): array
+    {
+        $entries = [];
+        foreach ($this->auditTables() as $class) {
+            foreach ($transactionIds as $transactionId) {
+                $query = RevertStore::query($this->provider, $class)->addFilter(new TransactionIdFilter($transactionId));
+                array_push($entries, ...$query->execute());
+            }
+        }
+
+        return $entries;
+    }
+
+    /**
+     * An entity of each audit table.
+     *
+     * @return list<string>
+     */
+    private function auditTables(): array
+    {
+        /** @var Configuration $configuration */
+        $configuration = $this->provider->getConfiguration();
+        $classes = [];
+        foreach (array_keys($configuration->getEntities()) as $class) {
+            $class = (string) $class;
+            if ($this->provider->hasAuditTable($class)) {
+                $query = RevertStore::query($this->provider, $class);
+                $classes[spl_object_id($query->getConnection()).'.'.$query->getTable()] ??= $class;
+            }
+        }
+
+        return array_values($classes);
+    }
+
+    /**
+     * @param list<string>|string $transactionIds
+     *
+     * @return non-empty-list<string>
+     */
+    private static function ids(array|string $transactionIds): array
+    {
+        $transactionIds = array_values(array_unique((array) $transactionIds));
+        if ([] === $transactionIds || \in_array('', $transactionIds, true)) {
+            throw new InvalidArgumentException('Give the id of the transaction to revert.');
+        }
+
+        return $transactionIds;
+    }
+
+    /**
+     * A new entity manager, set as the one that manages the entities of the entries.
+     *
+     * @param list<Entry> $entries
+     */
+    private function entityManager(array $entries): EntityManagerInterface
+    {
+        if ([] === $entries) {
+            throw new InvalidArgumentException('There is no audit entry for this transaction.');
+        }
+
+        $entityManagers = [];
+        foreach ($entries as $entry) {
+            $class = $entry->getDiffSource()['class'] ?? null;
+            if (\is_string($class)) {
+                $entityManager = $this->provider->getAuditingServiceForEntity($class)->getEntityManager();
+                $entityManagers[spl_object_id($entityManager)] = $entityManager;
+            }
+        }
+
+        if (1 !== \count($entityManagers)) {
+            throw new InvalidArgumentException([] === $entityManagers
+                ? 'The audit entries of this transaction have the format of an older version: they cannot be reverted.'
+                : 'The entities of these transactions belong to several entity managers: revert them one transaction at a time.');
+        }
+
+        $entityManager = reset($entityManagers);
+
+        return new EntityManager($entityManager->getConnection(), $entityManager->getConfiguration(), $entityManager->getEventManager());
+    }
+
+    /**
+     * Applies the plan to the unit of work, which tells its last obstacles. Nothing is written before the flush.
+     *
+     * @param list<Entry>            $entries
+     * @param non-empty-list<string> $transactionIds
+     */
+    private function prepare(EntityManagerInterface $entityManager, RevertStore $store, AssignedIdentifiers $identifiers, array $entries, array $transactionIds, ConflictStrategy $strategy): RevertPlan
+    {
+        $plan = new RevertPlanner($store)->plan($entries, $transactionIds, $strategy);
+        if ([] !== $plan->obstacles) {
+            return $plan;
+        }
+        $obstacles = [];
+        $notices = [];
+        $created = [];
+        foreach ($plan->operations as $operation) {
+            if (OperationKind::Create === $operation->kind) {
+                $created[(string) $operation->object] = $this->instantiate($entityManager, $store, $identifiers, $operation->object);
+            }
+        }
+
+        $find = static fn (Reference $object): object => $created[(string) $object] ?? $store->find($object) ?? throw new InvalidArgumentException(\sprintf('%s does not exist any more.', $object));
+        foreach ($plan->operations as $operation) {
+            $entity = $find($operation->object);
+            $meta = $entityManager->getClassMetadata($operation->object->class);
+            match ($operation->kind) {
+                OperationKind::Create, OperationKind::Update, OperationKind::Restore => $this->write($store, $meta, $entity, $operation, $find, $obstacles),
+                OperationKind::Link => self::collection($meta, $entity, (string) $operation->field)->add($find($operation->target ?? $operation->object)),
+                OperationKind::Unlink => self::collection($meta, $entity, (string) $operation->field)->removeElement($find($operation->target ?? $operation->object)),
+                OperationKind::Delete => null,
+            };
+        }
+
+        foreach ($plan->operations as $operation) {
+            if (OperationKind::Create === $operation->kind) {
+                $entity = $created[(string) $operation->object];
+                $entityManager->persist($entity);
+                $this->checkCreated($store, $entityManager->getClassMetadata($operation->object->class), $entity, $operation, $obstacles, $notices);
+            }
+        }
+
+        $this->remove($entityManager, $store, $plan, $obstacles);
+
+        return $plan->with($obstacles, $notices);
+    }
+
+    /**
+     * A new entity that keeps the identifier it is given: a generated one is written as an assigned one.
+     */
+    private function instantiate(EntityManagerInterface $entityManager, RevertStore $store, AssignedIdentifiers $identifiers, Reference $object): object
+    {
+        $meta = $entityManager->getClassMetadata($object->class);
+        foreach ([$object->class, ...$meta->parentClasses] as $class) {
+            $identifiers->assign($entityManager->getClassMetadata($class));
+        }
+
+        $entity = $meta->newInstance();
+        foreach ($meta->associationMappings as $name => $mapping) {
+            if ($mapping->isToMany()) {
+                $meta->setFieldValue($entity, $name, new ArrayCollection());
+            }
+        }
+
+        $idField = $meta->getSingleIdentifierFieldName();
+        if ($meta->hasField($idField)) {
+            $meta->setFieldValue($entity, $idField, $store->phpValue($meta, $idField, $object->id));
+        }
+
+        return $entity;
+    }
+
+    /**
+     * @param ClassMetadata<object>       $meta
+     * @param \Closure(Reference): object $find
+     * @param list<Obstacle>              $obstacles
+     */
+    private function write(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, \Closure $find, array &$obstacles): void
+    {
+        $values = $operation->values;
+        $softDeleteField = $store->softDeleteField($operation->object->class);
+        if (OperationKind::Restore === $operation->kind && null !== $softDeleteField) {
+            $values[$softDeleteField] = null;
+        }
+
+        foreach ($values as $name => $value) {
+            if (OperationKind::Create === $operation->kind && $meta->isIdentifier($name) && !$value instanceof Reference) {
+                continue;
+            }
+
+            try {
+                $meta->setFieldValue($entity, $name, $value instanceof Reference ? $find($value) : $store->phpValue($meta, $name, $value));
+            } catch (\Throwable $throwable) {
+                // a type or an enum changed since, a property that refuses null or cannot be written twice…
+                $obstacles[] = new Obstacle(ObstacleKind::Unsupported, $operation->object, \sprintf('%s (%s): its value cannot be written: %s', $operation->object, $name, $throwable->getMessage()), $name);
+            }
+        }
+    }
+
+    /**
+     * Once the listeners had their chance to fill them, looks for the values the entity needs and nobody knows.
+     *
+     * @param ClassMetadata<object> $meta
+     * @param list<Obstacle>        $obstacles
+     * @param list<Obstacle>        $notices
+     */
+    private function checkCreated(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, array &$obstacles, array &$notices): void
+    {
+        $object = $operation->object;
+        foreach ([...array_keys($meta->fieldMappings), ...array_keys($meta->associationMappings)] as $name) {
+            if (\array_key_exists($name, $operation->values) || $meta->isIdentifier($name) || $meta->versionField === $name) {
+                continue;
+            }
+
+            $isField = isset($meta->fieldMappings[$name]);
+            if ($isField ? ($meta->fieldMappings[$name]->notInsertable ?? false) : !$meta->associationMappings[$name]->isToOneOwningSide()) {
+                if (!$isField && $meta->associationMappings[$name]->isManyToMany() && $meta->associationMappings[$name]->isOwningSide()) {
+                    $notices[] = new Obstacle(ObstacleKind::MissingValue, $object, \sprintf('%s (%s): the links an entity loses when it is deleted are not audited, they are not put back.', $object, $name), $name);
+                }
+
+                continue;
+            }
+
+            $isNullable = $isField ? true === $meta->fieldMappings[$name]->nullable : $store->isNullableAssociation($meta, $name);
+            if (!$isNullable && null === DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity)) {
+                $obstacles[] = new Obstacle(ObstacleKind::MissingValue, $object, \sprintf('%s (%s): it needs a value, which is not in the audit entries.', $object, $name), $name);
+            } elseif ($store->isIgnored($entity, $name)) {
+                $notices[] = new Obstacle(ObstacleKind::MissingValue, $object, \sprintf('%s (%s): its value is not audited, it is not put back.', $object, $name), $name);
+            }
+        }
+    }
+
+    /**
+     * Schedules the deletions, and looks for the entities that they would take along, or leave without the entity they
+     * refer to.
+     *
+     * @param list<Obstacle> $obstacles
+     */
+    private function remove(EntityManagerInterface $entityManager, RevertStore $store, RevertPlan $plan, array &$obstacles): void
+    {
+        $removed = [];
+        foreach ($plan->operations as $operation) {
+            if (OperationKind::Delete === $operation->kind) {
+                $removed[(string) $operation->object] = [$operation->object, $store->find($operation->object)];
+            }
+        }
+
+        $planned = array_filter(array_column($removed, 1));
+        foreach ($planned as $entity) {
+            $entityManager->remove($entity);
+        }
+
+        foreach ($entityManager->getUnitOfWork()->getScheduledEntityDeletions() as $entity) {
+            if (!\in_array($entity, $planned, true)) {
+                $reference = $store->reference($entity);
+                $obstacles[] = new Obstacle(ObstacleKind::Referenced, $reference, \sprintf('%s: it would be deleted too, but the action did not create it.', $reference));
+            }
+        }
+
+        foreach ($removed as [$object, $entity]) {
+            if (null === $entity || null !== $store->softDeleteField($object->class)) {
+                continue;
+            }
+
+            foreach ($this->referrers($entityManager, $object->class, $entity, \count($plan->operations)) as [$referrer, $field]) {
+                $reference = $store->reference($referrer);
+                $obstacles[] = new Obstacle(ObstacleKind::Referenced, $reference, \sprintf('%s (%s): it refers to %s, which would be deleted.', $reference, $field, $object), $field);
+            }
+        }
+    }
+
+    /**
+     * The entities that refer to $entity once the plan is applied.
+     *
+     * @return iterable<array{object, string}>
+     */
+    private function referrers(EntityManagerInterface $entityManager, string $class, object $entity, int $changed): iterable
+    {
+        $uow = $entityManager->getUnitOfWork();
+
+        /** @var ClassMetadata<object> $meta */
+        foreach ($entityManager->getMetadataFactory()->getAllMetadata() as $meta) {
+            if ($meta->isMappedSuperclass || $meta->isEmbeddedClass) {
+                continue;
+            }
+
+            foreach ($meta->associationMappings as $name => $mapping) {
+                // an inherited association is read once, with the class that declares it
+                if (!$mapping->isToOneOwningSide() || null !== $mapping->inherited || !is_a($class, $mapping->targetEntity, true)) {
+                    continue;
+                }
+
+                // the plan changes $changed objects at most: one more tells whether another one is left
+                foreach ($entityManager->getRepository($meta->getName())->findBy([$name => $entity], null, $changed + 1) as $referrer) {
+                    if (!$uow->isScheduledForDelete($referrer) && $entity === DoctrineHelper::getReflectionPropertyValue($meta, $name, $referrer)) {
+                        yield [$referrer, $name];
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * @param ClassMetadata<object> $meta
+     *
+     * @return Collection<int, object>
+     */
+    private static function collection(ClassMetadata $meta, object $entity, string $field): Collection
+    {
+        $collection = DoctrineHelper::getReflectionPropertyValue($meta, $field, $entity);
+        \assert($collection instanceof Collection);
+
+        /** @var Collection<int, object> $collection */
+        return $collection;
+    }
+}

@@ -207,6 +207,18 @@ final class DoctrineSubscriber implements ResetInterface
         }
     }
 
+    /**
+     * Forgets an entity manager that is not used any more, once its entries are written.
+     */
+    public function forget(EntityManagerInterface $entityManager): void
+    {
+        $id = spl_object_id($entityManager);
+        // inside an outer database transaction, the entries are written later: when it is committed
+        if (!$entityManager->getConnection()->isTransactionActive()) {
+            unset($this->transactions[$id], $this->flushers[$id], $this->pendingTransactions[$id], $this->confirmedTransactions[$id], $this->runningFlushers[$id], $this->remoteAuditTables[$id]);
+        }
+    }
+
     public function reset(): void
     {
         // the single-row statements kept by the insert buffers may reference stale database connections

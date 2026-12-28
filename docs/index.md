@@ -123,6 +123,7 @@ flowchart TD
 - [Audit entries](https://damienharper.github.io/auditor-docs/auditor/concepts/entries): what an entry records, in the core
 - [Querying Audits](querying/index.md)
 - [Histories](querying/history.md)
+- [Reverting an action](providers/doctrine/revert.md)
 - [Performance](providers/doctrine/performance.md)
 - [Upgrade Guide](upgrade/index.md)
 

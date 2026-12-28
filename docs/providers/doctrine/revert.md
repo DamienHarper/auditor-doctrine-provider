@@ -1,0 +1,83 @@
+---
+description: "Revert a whole action with the Doctrine provider: the Reverter service and the audit:revert command, entities deleted in cascade, soft deletion, many-to-many links, and the limits."
+---
+
+# Reverting an action
+
+> **Put back everything that one transaction changed**
+
+`Reverter` reverts a transaction from its audit entries: the entities it created are deleted, the ones it deleted are
+created again with their identifier, the fields and the many-to-many links it changed are put back, all of it or
+nothing. The plan, the conflicts and the obstacles are described in
+[Reverting an action](https://damienharper.github.io/auditor-docs/auditor/concepts/revert); this page covers what is
+specific to Doctrine.
+
+## ⚡ Usage
+
+From a terminal, with the [`audit:revert`](../../commands.md#-auditrevert) command:
+
+```bash
+php bin/console audit:revert 01JGM3Q4T8Z7V5N2K6X9B1C0DE --dry-run
+```
+
+From the code:
+
+```php
+use DH\Auditor\Exception\RevertException;
+use DH\Auditor\Provider\Doctrine\Persistence\Revert\Reverter;
+use DH\Auditor\Revert\ConflictStrategy;
+
+$reverter = new Reverter($provider);        // the DoctrineProvider
+
+try {
+    $reverter->revert($transactionId, ConflictStrategy::Refuse);
+} catch (RevertException $exception) {
+    foreach ($exception->plan->obstacles as $obstacle) {
+        $logger->warning($obstacle->message);
+    }
+}
+
+$entityManager->clear();                    // what was loaded before is out of date
+```
+
+`findAgentRun($run)` returns the transactions written by a run of an AI agent, to give to `plan()` or `revert()`.
+`getEntries($transactionIds)` returns all their entries: compare them with what the current user can read before
+offering them the revert, which ignores the roles and the read scope.
+
+## ⚙️ How it works
+
+- The reverter works on **an entity manager of its own**, with the connection, the configuration and the event manager
+  of yours: your listeners run, and what your entity manager holds is neither flushed nor refreshed. Clear it
+  afterwards.
+- The rows are locked (`SELECT … FOR UPDATE`) before they are compared with the audit entries.
+- The values are written in the properties, as Doctrine does when it reads a row: the setters and the constructor are not
+  called.
+- `plan()` flushes nothing, but it schedules the changes to see their effects: the `prePersist` and `preRemove`
+  listeners run. Keep side effects (an e-mail, a file) in the `post*` events.
+- A generated identifier is written as it was. The sequence or the auto-increment does not move.
+
+## 🗑️ Deleted entities
+
+With [`full_snapshot_on_remove`](configuration.md), the `remove` entry holds every audited value of the entity: this is
+what the reverter reads. Without it, the values are rebuilt from the entries of the entity since its creation, or since
+its [snapshot](../../commands.md#-auditsnapshot); an entity older than its audit entries cannot be created again.
+
+An entity deleted **by Doctrine** in cascade (`cascade: ['remove']`, `orphanRemoval`) has its own entry in the
+transaction: it comes back with the others, linked to them.
+
+With the `SoftDeleteable` extension of Gedmo, a soft deleted entity is restored, and reverting the creation of an entity
+soft deletes it.
+
+## 🚧 Limits
+
+- Rows deleted **by the database** (`ON DELETE CASCADE`) or by a DQL or SQL query are not audited: they do not come
+  back.
+- The many-to-many links that an entity loses when it is deleted are not audited: they are not put back (the plan tells
+  it).
+- [Masked](attributes.md) and binary fields are not put back. Ignored fields come back empty; a mandatory one prevents
+  the entity from being created again, unless a `prePersist` listener fills it.
+- An entity cannot be deleted while another one, which the action did not create, refers to it.
+- The transactions reverted together must belong to one entity manager.
+- Entries in the format of auditor 4 (schema v1) are refused, even in a migrated table, unless their diffs were
+  converted (`audit:schema:migrate --convert-diffs`).
+- On SQL Server, an entity with an `IDENTITY` column cannot be created again with its identifier.

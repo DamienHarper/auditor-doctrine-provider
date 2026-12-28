@@ -21,6 +21,7 @@ When using auditor-bundle or the standalone `auditor-doctrine-provider`, these c
 | `audit:schema:migrate`   | Migrate legacy v1 audit tables to schema v2          |
 | `audit:clean`            | Remove old audit entries                             |
 | `audit:snapshot`         | Record the current state of existing entities        |
+| `audit:revert`           | Revert whole actions (transactions, or an agent run) |
 | `audit:export`           | Export audit entries as NDJSON, JSON or CSV          |
 | `audit:roots:rebuild`    | Index existing entries under their audit roots       |
 | `audit:verify`           | Verify the chained audit tables (integrity)          |
@@ -361,6 +362,53 @@ php bin/console audit:snapshot --all --batch-size=2000
 | 0    | Success (or already running)                    |
 | 1    | Error (e.g. entity not audited)                 |
 | 2    | Invalid arguments                               |
+
+## 🔁 `audit:revert`
+
+Puts back what an action changed: everything that one or several transactions wrote, together, all of it or nothing.
+See [Reverting an action](providers/doctrine/revert.md) for what can and cannot be reverted.
+
+### Usage
+
+```bash
+php bin/console audit:revert [options] [--] [<transactions>...]
+```
+
+### Arguments and options
+
+<!-- reference:command audit:revert -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `transactions...` |  |  | Ids of the transactions to revert, together |
+| `--agent-run=AGENT_RUN` |  |  | Revert everything that a run of an AI agent changed (the "run" of its blame context) |
+| `--conflict=CONFLICT` |  | `refuse` | What to do with a value changed since: "refuse" the revert, "skip" the value, or "overwrite" it |
+| `--dry-run` |  |  | Show what the revert would do without writing anything |
+| `--no-confirm` |  |  | Skip the confirmation question |
+<!-- /reference -->
+
+### Examples
+
+```bash
+# What would be done, and what prevents it
+php bin/console audit:revert 01JGM3Q4T8Z7V5N2K6X9B1C0DE --dry-run
+
+# Revert, after a confirmation
+php bin/console audit:revert 01JGM3Q4T8Z7V5N2K6X9B1C0DE
+
+# Everything an AI agent changed in one run, except what was changed since
+php bin/console audit:revert --agent-run=0197c1f0-6f0e-7b1c-9a52-3f1f7f0f4a11 --conflict=skip
+```
+
+The command reads the entries whatever the roles and the read scope. Without interaction (`-n`, a cron job), it needs
+`--no-confirm`.
+
+### Exit Codes
+
+| Code | Meaning                                                                      |
+|------|------------------------------------------------------------------------------|
+| 0    | Reverted, nothing to revert, dry run without obstacle, or cancelled by user  |
+| 1    | An obstacle prevents the revert (nothing is written), or no entry was found  |
+| 2    | Invalid arguments, or no confirmation possible                               |
 
 ## 📤 `audit:export`
 
