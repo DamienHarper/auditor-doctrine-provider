@@ -16,6 +16,8 @@ use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Provider\Doctrine\Service\StorageService;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Diagnostic\AuditableWithoutEntityAttribute;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Diagnostic\MappedSuperclass\Document;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Diagnostic\MappedSuperclass\Quote;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\AuditedEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Bike;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
@@ -25,6 +27,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
+use Doctrine\Common\EventManager;
 use Doctrine\DBAL\Configuration as DbalConfiguration;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\ORM\EntityManager;
@@ -133,6 +136,28 @@ final class DoctorTest extends TestCase
         ], $this->problems($this->auditorOf($this->otherEntityManager(), $provider)));
     }
 
+    /**
+     * The event manager of doctrine-bridge does not know an event without listener.
+     */
+    public function testEventManagerWithoutListener(): void
+    {
+        $eventManager = new class extends EventManager {
+            #[\Override]
+            public function getListeners(string $event): array
+            {
+                return $this->hasListeners($event) ? parent::getListeners($event) : throw new \TypeError('Unsupported operand types: array + null');
+            }
+        };
+        $entityManager = new EntityManager($this->entityManager()->getConnection(), $this->entityManager()->getConfiguration(), $eventManager);
+        $provider = $this->createUnregisteredDoctrineProvider($this->createProviderConfiguration(['entities' => [Tag::class => null]]));
+        $provider->disableListenerAttachment();
+
+        $this->assertContains(
+            'Error: The auditor does not listen to the "onFlush" event of the entity manager: its changes are not detected.',
+            $this->problems($this->auditorOf($entityManager, $provider)),
+        );
+    }
+
     public function testSubscriberDeclaredTwice(): void
     {
         $this->entityManager()->getEventManager()->addEventListener([Events::onFlush, Events::postFlush], new DoctrineSubscriber($this->provider));
@@ -238,6 +263,27 @@ final class DoctorTest extends TestCase
         $this->assertNotContains($message, $this->problems($this->auditorOf($entityManager, $provider)));
     }
 
+    public function testAttributeOfAMappedSuperclass(): void
+    {
+        $configuration = ORMSetup::createAttributeMetadataConfiguration([__DIR__.'/../Fixtures/Diagnostic/MappedSuperclass'], true);
+        $configuration->enableNativeLazyObjects(true);
+        $entityManager = new EntityManager($this->entityManager()->getConnection(), $configuration);
+
+        $attributeProblems = fn (?DoctrineProvider $provider = null): array => array_values(array_filter(
+            $this->problems($this->auditorOf($entityManager, $provider)),
+            static fn (string $problem): bool => str_contains($problem, '#[Auditable]'),
+        ));
+
+        $this->assertSame(
+            [\sprintf('Warning: The #[Auditable] attribute of the mapped superclass "%s" is not inherited, and these entities are not audited: %s.', Document::class, Quote::class)],
+            $attributeProblems(),
+            'Neither the entity that has the attribute nor the embeddable is reported.',
+        );
+
+        $provider = $this->createUnregisteredDoctrineProvider($this->createProviderConfiguration(['entities' => [Quote::class => null]]));
+        $this->assertSame([], $attributeProblems($provider));
+    }
+
     /**
      * @param array<string, mixed> $options
      */
@@ -320,6 +366,20 @@ final class DoctorTest extends TestCase
         $this->assertSame([], $this->problems($this->auditorOf($this->otherEntityManager(), $provider)));
     }
 
+    /**
+     * Nothing is written to it: no flush fails.
+     */
+    public function testMissingAuditTableOfADisabledEntity(): void
+    {
+        $provider = $this->createUnregisteredDoctrineProvider($this->createProviderConfiguration([
+            'entities' => [Tag::class => null, Vehicle::class => ['enabled' => false]],
+        ]));
+
+        $problems = $this->problems($this->auditorOf($this->otherEntityManager(), $provider));
+        $this->assertCount(1, $problems);
+        $this->assertStringStartsWith('Warning: The audit tables are not up to date', $problems[0]);
+    }
+
     public function testResolveEntity(): void
     {
         $doctor = new Doctor($this->provider->getAuditor());
@@ -350,6 +410,16 @@ final class DoctorTest extends TestCase
         $report = $doctor->report(Tag::class);
         $this->assertSame(NotAuditedReason::EntityNotAuditable, $report->reason);
         $this->assertNull($report->auditTable);
+        $this->assertNull($report->lastEntry);
+    }
+
+    public function testReportWithoutStorageMapper(): void
+    {
+        $this->provider->registerStorageService(new StorageService('other', $this->entityManager()));
+
+        $report = new Doctor($this->provider->getAuditor())->report(Post::class);
+
+        $this->assertSame('post_audit', $report->auditTable);
         $this->assertNull($report->lastEntry);
     }
 

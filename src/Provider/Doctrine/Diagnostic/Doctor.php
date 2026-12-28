@@ -133,12 +133,11 @@ final class Doctor
 
         $lastEntry = null;
         if (null !== $auditTable) {
-            $connection = $provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
-
             try {
+                $connection = $provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
                 $lastEntry = $connection->createQueryBuilder()->select('created_at')->from($auditTable)->orderBy('id', 'DESC')->setMaxResults(1)->fetchOne();
             } catch (\Exception) {
-                // the table does not exist: reported by checkTables()
+                // no storage mapper, or no table: reported by examine()
             }
         }
 
@@ -209,7 +208,9 @@ final class Doctor
 
         $duplicates = 0;
         foreach ([Events::onFlush, Events::postFlush] as $event) {
-            $subscribers = array_filter($entityManager->getEventManager()->getListeners($event), static fn (object $listener): bool => $listener instanceof DoctrineSubscriber);
+            $eventManager = $entityManager->getEventManager();
+            // the event manager of doctrine-bridge fails on an event without listener
+            $subscribers = array_filter($eventManager->hasListeners($event) ? $eventManager->getListeners($event) : [], static fn (object $listener): bool => $listener instanceof DoctrineSubscriber);
             $duplicates = max($duplicates, \count($subscribers) - (int) \in_array($subscriber, $subscribers, true));
             if (!\in_array($subscriber, $subscribers, true)) {
                 $findings[] = new Finding(Severity::Error, \sprintf('The auditor does not listen to the "%s" event of the entity manager: its changes are not detected.', $event), 'Register the entity manager with DoctrineProvider::registerAuditingService() (after disableListenerAttachment(), attach the listeners yourself), and check that nothing replaces its event manager.');
@@ -294,7 +295,16 @@ final class Doctor
 
         foreach ($this->mappedClasses() as $class => $metadata) {
             $reflection = $metadata->getReflectionClass();
-            if (!isset($entities[$class]) && [] !== $reflection->getAttributes(Auditable::class, \ReflectionAttribute::IS_INSTANCEOF) && [] === $reflection->getAttributes(Entity::class)) {
+            if (isset($entities[$class]) || [] === $reflection->getAttributes(Auditable::class, \ReflectionAttribute::IS_INSTANCEOF)) {
+                continue;
+            }
+
+            if ($metadata->isMappedSuperclass) {
+                $children = array_filter($this->mappedClasses(), static fn (ClassMetadata $child): bool => !$child->isMappedSuperclass && is_subclass_of($child->getName(), $class) && !isset($entities[$child->getName()]));
+                if ([] !== $children) {
+                    $findings[] = new Finding(Severity::Warning, \sprintf('The #[Auditable] attribute of the mapped superclass "%s" is not inherited, and these entities are not audited: %s.', $class, $this->names(array_keys($children))), 'Add #[Auditable] to each entity.', $class);
+                }
+            } elseif (!$metadata->isEmbeddedClass && [] === $reflection->getAttributes(Entity::class)) {
                 $findings[] = new Finding(Severity::Error, \sprintf('The #[Auditable] attribute of "%s" is not read: the class is not mapped with the #[ORM\Entity] attribute.', $class), 'List the class in the "entities" option.', $class);
             }
         }
@@ -362,7 +372,8 @@ final class Doctor
                 ];
                 foreach ($tables as $index => $table) {
                     if (!$schema->hasTable($table)) {
-                        $missing[$table] = true;
+                        // nothing is written to the table of a disabled entity: it is only one of the pending statements
+                        $missing += ($options['enabled'] ?? true) ? [$table => true] : [];
                     } elseif (0 === $index && $schemaManager->isLegacyAuditTable($schema->getTable($table))) {
                         $legacy[$table] = true;
                     }
@@ -441,7 +452,8 @@ final class Doctor
         $entityManagers = [];
         foreach ($provider->getAuditingServices() as $service) {
             \assert($service instanceof AuditingService);   // helps PHPStan
-            $entityManagers[$service->getName()] = $service->getEntityManager();
+            // auditor-bundle names a service after its own service ID, which ends with the one of the entity manager
+            $entityManagers[str_replace('dh_auditor.provider.doctrine.auditing_services.', '', $service->getName())] = $service->getEntityManager();
         }
 
         return $entityManagers;
