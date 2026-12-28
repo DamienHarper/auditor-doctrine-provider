@@ -24,7 +24,9 @@ use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
+use Gedmo\Mapping\MappedEventSubscriber;
 use Gedmo\SoftDeleteable\SoftDeleteableListener;
+use Gedmo\Timestampable\TimestampableListener;
 
 /**
  * The entities of one entity manager, as the audit entries write them.
@@ -96,6 +98,7 @@ final class RevertStore implements RevertStoreInterface
 
             return new Field(match (true) {
                 $isMasked => FieldKind::Masked,
+                $this->isAutomatic($meta, $field) => FieldKind::Automatic,
                 // nothing converts an auditable value back; a binary value may be written as the name of its resource
                 $type instanceof NeedsConversionToAuditableType,
                 \in_array(DoctrineHelper::getTypeName($connection, $type), [Types::BLOB, Types::BINARY], true) => FieldKind::Unreadable,
@@ -109,6 +112,27 @@ final class RevertStore implements RevertStoreInterface
         }
 
         return null;
+    }
+
+    public function readValue(string $class, string $field, mixed $value): mixed
+    {
+        return $this->metadata($class)?->hasAssociation($field) ? Reference::fromSummary($value) : $value;
+    }
+
+    public function instant(string $class, string $field, mixed $value): ?\DateTimeInterface
+    {
+        $meta = $this->metadata($class);
+        if (!$meta instanceof ClassMetadata || !$meta->hasField($field) || !\is_string($value)) {
+            return null;
+        }
+
+        try {
+            $value = $this->phpValue($meta, $field, $value);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return $value instanceof \DateTimeInterface ? $value : null;
     }
 
     public function isLinked(Reference $object, string $field, Reference $target): ?bool
@@ -222,22 +246,10 @@ final class RevertStore implements RevertStoreInterface
      */
     public function softDeleteField(string $class): ?string
     {
-        if (!class_exists(SoftDeleteableListener::class)) {
-            return null;
-        }
+        $configuration = $this->gedmoConfiguration(SoftDeleteableListener::class, $class);
+        $field = $configuration['fieldName'] ?? null;
 
-        foreach ($this->entityManager->getEventManager()->getAllListeners() as $listeners) {
-            foreach ($listeners as $listener) {
-                if ($listener instanceof SoftDeleteableListener) {
-                    $configuration = $listener->getConfiguration($this->entityManager, $class);
-                    $field = $configuration['fieldName'] ?? null;
-
-                    return true === ($configuration['softDeleteable'] ?? false) && \is_string($field) ? $field : null;
-                }
-            }
-        }
-
-        return null;
+        return true === ($configuration['softDeleteable'] ?? false) && \is_string($field) ? $field : null;
     }
 
     /**
@@ -248,6 +260,36 @@ final class RevertStore implements RevertStoreInterface
         $mapping = $meta->getAssociationMapping($field);
 
         return !$mapping->isToOneOwningSide() || array_all($mapping->joinColumns, static fn (object $column): bool => false !== $column->nullable);
+    }
+
+    /**
+     * What the listener of a Gedmo extension knows of a class; empty when the listener is not registered.
+     *
+     * @return array<array-key, mixed>
+     */
+    private function gedmoConfiguration(string $listenerClass, string $class): array
+    {
+        foreach ($this->entityManager->getEventManager()->getAllListeners() as $listeners) {
+            foreach ($listeners as $listener) {
+                if ($listener instanceof $listenerClass && $listener instanceof MappedEventSubscriber) {
+                    return $listener->getConfiguration($this->entityManager, $class);
+                }
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * Whether Doctrine (#[ORM\Version]) or Gedmo (Timestampable) writes a field at each change.
+     *
+     * @param ClassMetadata<object> $meta
+     */
+    private function isAutomatic(ClassMetadata $meta, string $field): bool
+    {
+        $timestamps = $this->gedmoConfiguration(TimestampableListener::class, $meta->getName())['update'] ?? [];
+
+        return $meta->versionField === $field || \is_array($timestamps) && \in_array($field, $timestamps, true);
     }
 
     /**

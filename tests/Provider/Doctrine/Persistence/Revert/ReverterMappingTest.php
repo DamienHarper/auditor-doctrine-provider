@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Revert;
 
+use DH\Auditor\Exception\RevertException;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Provider\Doctrine\Persistence\Revert\Reverter;
@@ -20,8 +21,10 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\ProductStatus;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Sheet;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Warranty;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\DefaultSchemaSetupTrait;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
+use Gedmo\Timestampable\TimestampableListener;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -79,6 +82,54 @@ final class ReverterMappingTest extends TestCase
 
         $this->assertCount(9, $plan->operations[0]->values);
         $this->assertSame(array_replace($before, ['version' => 3]), $this->row($product->id));
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testTheDateOfTheLastUpdateIsNoConflict(bool $gedmo): void
+    {
+        $listener = new TimestampableListener();
+        if ($gedmo) {
+            $this->entityManager()->getEventManager()->addEventSubscriber($listener);
+        }
+
+        $product = $this->product();
+        $this->flush(static fn () => $product->updatedAt = new \DateTimeImmutable('2020-01-01'), Product::class);
+        $transaction = $this->flush(static function () use ($product, $gedmo): void {
+            $product->sku = 'B';
+            $gedmo || $product->updatedAt = new \DateTimeImmutable('-2 seconds');
+        }, Product::class);
+        $this->flush(static function () use ($product): void {
+            $product->weight = 9.0;
+            $product->updatedAt = new \DateTimeImmutable('+1 hour');
+        }, Product::class);
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame([['sku' => null]], array_column($plan->operations, 'values'));
+        $this->assertTrue(new Reverter($this->provider)->plan($transaction)->isEmpty());
+    }
+
+    public function testAValueTakenSinceIsRefusedByTheDatabase(): void
+    {
+        $product = $this->product();
+        $this->flush(static fn (): string => $product->sku = 'A', Product::class);
+        $transaction = $this->flush(static fn (): string => $product->sku = 'B', Product::class);
+        $this->flush(function (): void {
+            $other = new Product();
+            $other->sku = 'A';
+            $this->entityManager()->persist($other);
+        }, Product::class);
+
+        try {
+            new Reverter($this->provider)->revert($transaction);
+            $this->fail('The SKU is taken.');
+        } catch (RevertException $exception) {
+            $this->assertSame([ObstacleKind::Rejected], array_column($exception->plan->obstacles, 'kind'));
+            $this->assertInstanceOf(UniqueConstraintViolationException::class, $exception->getPrevious());
+        }
+
+        $this->assertSame('B', $this->row($product->id)['sku']);
     }
 
     public function testABinaryValueIsNotReadFromTheEntries(): void

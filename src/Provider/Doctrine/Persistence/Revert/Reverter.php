@@ -25,6 +25,7 @@ use DH\Auditor\Revert\RevertPlanner;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Revert\ReverterTest;
 use Doctrine\Common\Collections\ArrayCollection;
 use Doctrine\Common\Collections\Collection;
+use Doctrine\DBAL\Exception\ConstraintViolationException;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
@@ -83,6 +84,9 @@ final readonly class Reverter implements ReverterInterface
 
                 return $plan;
             });
+        } catch (ConstraintViolationException $constraintViolationException) {
+            // an unique value taken since, a row of a table that no entity maps…
+            throw self::rejected($entries, $transactionIds, $constraintViolationException);
         } finally {
             $identifiers->restore();
             $this->provider->getDoctrineSubscriber()->forget($entityManager);
@@ -125,6 +129,18 @@ final readonly class Reverter implements ReverterInterface
         }
 
         return $entries;
+    }
+
+    /**
+     * @param non-empty-list<Entry>  $entries
+     * @param non-empty-list<string> $transactionIds
+     */
+    private static function rejected(array $entries, array $transactionIds, ConstraintViolationException $exception): RevertException
+    {
+        $object = new Reference((string) ($entries[0]->getDiffSource()['class'] ?? $entries[0]->entity), $entries[0]->objectId);
+        $message = \sprintf('The database refused the changes: %s', $exception->getPrevious()?->getMessage() ?? $exception->getMessage());
+
+        return new RevertException(new RevertPlan($transactionIds, [], [new Obstacle(ObstacleKind::Rejected, $object, $message)]), $exception);
     }
 
     /**

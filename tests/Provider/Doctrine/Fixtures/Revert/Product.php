@@ -9,6 +9,7 @@ use DH\Auditor\Attribute\Ignore;
 use DH\Auditor\Attribute\Mask;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\Mapping as ORM;
+use Gedmo\Mapping\Annotation as Gedmo;
 
 /**
  * A field of each kind.
@@ -62,6 +63,14 @@ class Product
 
     #[ORM\Column(type: Types::BINARY, length: 16, nullable: true)]
     public mixed $hash = null;
+
+    #[ORM\Column(length: 20, unique: true, nullable: true)]
+    public ?string $sku = null;
+
+    /** Written by the Gedmo listener in the tests that register it, by the tests themselves otherwise. */
+    #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
+    #[Gedmo\Timestampable(on: 'update')]
+    public ?\DateTimeImmutable $updatedAt = null;
 
     #[ORM\Version]
     #[ORM\Column(type: Types::INTEGER)]
