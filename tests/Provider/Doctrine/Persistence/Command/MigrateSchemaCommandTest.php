@@ -10,6 +10,8 @@ use DH\Auditor\Provider\Doctrine\Persistence\Helper\SchemaHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
+use DH\Auditor\Provider\Doctrine\Service\StorageService;
+use DH\Auditor\Provider\Service\StorageServiceInterface;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Bike;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
@@ -21,6 +23,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\DummyEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\ObsoleteAttributes\FormerAnnotationEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
@@ -29,6 +32,7 @@ use Doctrine\DBAL\Schema\ColumnDiff;
 use Doctrine\DBAL\Schema\Index\IndexedColumn;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Schema\Table;
+use Doctrine\ORM\EntityManager;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Depends;
 use PHPUnit\Framework\Attributes\Small;
@@ -1168,6 +1172,64 @@ final class MigrateSchemaCommandTest extends TestCase
         $this->assertMatchesRegularExpression('/\* "?(\w+\.)?"?post_audit"?\s/', $display);
         $this->assertTrue($this->auditTable('post_audit')->hasColumn('transaction_hash'));
         $this->assertFalse($this->auditTable('comment_audit')->hasColumn('transaction_hash'));
+
+        $commandTester->execute(['--force' => true, '--convert-all' => true]);
+        $this->assertStringContainsString('only the 1 table(s) above are left', $commandTester->getDisplay());
+        $this->assertStringNotContainsString('All audit tables are already at schema version 2', $commandTester->getDisplay());
+    }
+
+    /**
+     * A table that lost transaction_hash to a Doctrine migration still holds the legacy blame columns.
+     */
+    public function testPartlyMigratedTableOfAnUnauditedEntityIsReported(): void
+    {
+        $this->simulateLegacySchema('post_audit');
+        $this->auditConnection()->executeStatement('ALTER TABLE post_audit DROP COLUMN transaction_hash');
+        $configuration = $this->provider->getConfiguration();
+        $configuration->setEntities(array_diff_key($configuration->getEntities(), [Post::class => true]));
+
+        $commandTester = new CommandTester($this->createCommand());
+        $commandTester->execute([]);
+
+        $this->assertStringContainsString('1 table(s) hold legacy audit entries', $commandTester->getDisplay());
+    }
+
+    /**
+     * Two storages may have their own connection to the same database: the tables migrated through one of them are not
+     * reported as left out by the other.
+     */
+    public function testTableKnownThroughAnotherConnectionIsNotReported(): void
+    {
+        $path = $this->temporaryDatabase();
+
+        try {
+            $commandTester = $this->executeWithASecondStorage($path, $path);
+
+            $this->assertStringContainsString('Found 1 audit table(s) to migrate', $commandTester->getDisplay());
+            $this->assertStringNotContainsString('hold legacy audit entries', $commandTester->getDisplay());
+        } finally {
+            unlink($path);
+        }
+    }
+
+    /**
+     * The search for the forgotten tables reads databases the migration does not need: a column type that DBAL does not
+     * know must not stop it.
+     */
+    public function testStorageThatCannotBeReadDoesNotStopTheMigration(): void
+    {
+        $path = $this->temporaryDatabase();
+        $otherPath = $this->temporaryDatabase();
+
+        try {
+            $commandTester = $this->executeWithASecondStorage($path, $otherPath, 'CREATE TABLE place (position geometry)');
+
+            $this->assertStringContainsString('The tables of the storage "second" could not be searched', $commandTester->getDisplay());
+            $this->assertStringContainsString('Found 1 audit table(s) to migrate', $commandTester->getDisplay());
+        } finally {
+            unlink($path);
+            unlink($otherPath);
+        }
     }
 
     public function testNoTableIsReportedWhenEveryLegacyTableIsMigrated(): void
@@ -1369,6 +1431,47 @@ final class MigrateSchemaCommandTest extends TestCase
     {
         $entityManager = $this->createEntityManager([__DIR__.'/../../Fixtures/ObsoleteAttributes'], 'obsolete', ['driver' => 'pdo_sqlite', 'memory' => true]);
         $this->provider->registerAuditingService(new AuditingService('obsolete', $entityManager));
+    }
+
+    private function temporaryDatabase(): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'auditor');
+        $this->assertIsString($path);
+
+        return $path;
+    }
+
+    /**
+     * Runs the command (without --force) on a provider that stores the audits of Author, in the v1 format, in a first
+     * database, and has a second storage.
+     */
+    private function executeWithASecondStorage(string $path, string $secondPath, ?string $secondStorageSql = null): CommandTester
+    {
+        $ormConfiguration = $this->provider->getAuditingServiceForEntity(Author::class)->getEntityManager()->getConfiguration();
+        $first = new EntityManager(DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $path]), $ormConfiguration);
+        $second = new EntityManager(DriverManager::getConnection(['driver' => 'pdo_sqlite', 'path' => $secondPath]), $ormConfiguration);
+
+        $first->getConnection()->executeStatement('CREATE TABLE author_audit (id INTEGER PRIMARY KEY, type VARCHAR(10), object_id VARCHAR(255), discriminator VARCHAR(255), transaction_hash VARCHAR(40), diffs CLOB, blame_id VARCHAR(255), created_at DATETIME)');
+        if (null !== $secondStorageSql) {
+            $second->getConnection()->executeStatement($secondStorageSql);
+        }
+
+        $provider = $this->createUnregisteredDoctrineProvider();
+        $provider->registerStorageService(new StorageService('first', $first));
+        $provider->registerStorageService(new StorageService('second', $second));
+        $provider->registerAuditingService(new AuditingService('first', $first));
+        $provider->setStorageMapper(static fn (string $entity, array $storageServices): StorageServiceInterface => $storageServices['first']);
+        $auditor = $this->createAuditor();
+        $auditor->registerProvider($provider);
+        $provider->getConfiguration()->setEntities([Author::class => ['enabled' => true]]);
+
+        $command = new MigrateSchemaCommand();
+        $command->setAuditor($auditor);
+
+        $commandTester = new CommandTester($command);
+        $commandTester->execute([]);
+
+        return $commandTester;
     }
 
     private function schemaVersionDefault(string $tableName): int

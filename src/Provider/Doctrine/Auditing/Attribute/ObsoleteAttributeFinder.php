@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Auditing\Attribute;
 
+use DH\Auditor\Attribute\Auditable;
+use DH\Auditor\Attribute\Ignore;
+use DH\Auditor\Attribute\Security;
+use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\Attribute\ObsoleteAttributeFinderTest;
@@ -23,29 +27,27 @@ final readonly class ObsoleteAttributeFinder
         'DH\Auditor\Provider\Doctrine\Auditing\Attribute\\',
     ];
 
-    private const string REPLACEMENT_NAMESPACE = 'DH\Auditor\Attribute\\';
-
-    private const array NAMES = ['Auditable', 'Ignore', 'Security'];
-
     public function __construct(private DoctrineProvider $provider) {}
 
     /**
-     * An attribute that stands next to its replacement (code made ready for both versions) is not reported.
+     * Only reports what changes the audit: the former Auditable of an entity that nothing else audits, the former Ignore
+     * and Security of an audited entity (as AttributeLoader, which only reads them on an Auditable entity). An attribute
+     * next to its replacement, or whose former class still exists (alias or subclass of the replacement declared by the
+     * application), is not reported.
      *
      * @return array<string, list<string>> former attributes (FQCN) keyed by entity
      */
     public function find(): array
     {
+        $configuration = $this->provider->getConfiguration();
+        \assert($configuration instanceof Configuration);
+        $audited = $configuration->getEntities();
         $obsolete = [];
 
         /** @var AuditingService $auditingService */
         foreach ($this->provider->getAuditingServices() as $auditingService) {
             foreach ($auditingService->getEntityManager()->getMetadataFactory()->getAllMetadata() as $metadata) {
-                if ($metadata->isMappedSuperclass) {
-                    continue; // read with the entities that extend it
-                }
-
-                $attributes = $this->findInClass($metadata->getReflectionClass());
+                $attributes = $this->findInEntity($metadata->getReflectionClass(), isset($audited[$metadata->getName()]));
                 if ([] !== $attributes) {
                     $obsolete[$metadata->getName()] = $attributes;
                 }
@@ -62,15 +64,22 @@ final readonly class ObsoleteAttributeFinder
      *
      * @return list<string>
      */
-    private function findInClass(\ReflectionClass $reflection): array
+    private function findInEntity(\ReflectionClass $reflection, bool $audited): array
     {
-        $found = [];
+        $formerAuditable = $this->findOnElement($reflection, Auditable::class);
+        if ([] === $formerAuditable && [] === $reflection->getAttributes(Auditable::class, \ReflectionAttribute::IS_INSTANCEOF)) {
+            return []; // never audited by attributes: the other ones are not read
+        }
 
-        // Auditable and Security are read on the entity itself, Ignore on its parent classes too
+        $found = [
+            ...($audited ? [] : $formerAuditable),
+            ...$this->findOnElement($reflection, Security::class),
+        ];
+
+        // Ignore is also read on the parent classes
         for ($class = $reflection; false !== $class; $class = $class->getParentClass()) {
-            $elements = $class === $reflection ? [$class, ...$class->getProperties()] : $class->getProperties();
-            foreach ($elements as $element) {
-                $found = [...$found, ...$this->findOnElement($element)];
+            foreach ($class->getProperties() as $property) {
+                $found = [...$found, ...$this->findOnElement($property, Ignore::class)];
             }
         }
 
@@ -79,22 +88,22 @@ final readonly class ObsoleteAttributeFinder
 
     /**
      * @param \ReflectionClass<object>|\ReflectionProperty $element
+     * @param class-string                                 $replacement
      *
      * @return list<string>
      */
-    private function findOnElement(\ReflectionClass|\ReflectionProperty $element): array
+    private function findOnElement(\ReflectionClass|\ReflectionProperty $element, string $replacement): array
     {
-        $names = array_map(static fn (\ReflectionAttribute $attribute): string => $attribute->getName(), $element->getAttributes());
-
-        $found = [];
-        foreach (self::NAMESPACES as $namespace) {
-            foreach (self::NAMES as $name) {
-                if (\in_array($namespace.$name, $names, true) && !\in_array(self::REPLACEMENT_NAMESPACE.$name, $names, true)) {
-                    $found[] = $namespace.$name;
-                }
-            }
+        if ([] !== $element->getAttributes($replacement, \ReflectionAttribute::IS_INSTANCEOF)) {
+            return [];
         }
 
-        return $found;
+        $shortName = mb_substr($replacement, (int) mb_strrpos($replacement, '\\') + 1);
+        $names = array_map(static fn (\ReflectionAttribute $attribute): string => $attribute->getName(), $element->getAttributes());
+
+        return array_values(array_intersect(
+            array_map(static fn (string $namespace): string => $namespace.$shortName, self::NAMESPACES),
+            $names,
+        ));
     }
 }

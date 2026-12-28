@@ -99,10 +99,10 @@ Safe to run multiple times; skips already-migrated tables.
 
 The command only migrates the tables of the audited entities. It tells you what it would leave out:
 
-- **Attributes of a previous version**: it fails, and changes nothing, while an entity still has
-  `DH\Auditor\Provider\Doctrine\Auditing\Annotation\{Auditable,Ignore,Security}` (auditor 3.x) or
+- **Attributes of a previous version**: it fails, and changes nothing, while they change what is audited: an entity marked
+  with `DH\Auditor\Provider\Doctrine\Auditing\Annotation\{Auditable,Ignore,Security}` (auditor 3.x) or
   `DH\Auditor\Provider\Doctrine\Auditing\Attribute\{Auditable,Ignore,Security}` (auditor 4.x, provider 1.x). Their classes are
-  gone, so PHP ignores them, and the entity is not audited any more. Replace them with `DH\Auditor\Attribute\*`.
+  gone, so PHP ignores them. Replace them with `DH\Auditor\Attribute\*`.
 - **Legacy tables without audited entity**: it lists them, and migrates the others. Either the entity is no longer audited
   on purpose, or its configuration got lost (`#[Auditable]`, `entities`, `table_prefix`, `table_suffix`).
 

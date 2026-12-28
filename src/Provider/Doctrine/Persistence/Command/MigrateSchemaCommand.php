@@ -24,6 +24,7 @@ use Doctrine\DBAL\Schema\ColumnEditor;
 use Doctrine\DBAL\Schema\ComparatorConfig;
 use Doctrine\DBAL\Schema\Index\IndexedColumn;
 use Doctrine\DBAL\Schema\Name\UnqualifiedName;
+use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Schema\Table;
 use Doctrine\DBAL\Schema\TableEditor;
 use Doctrine\ORM\Mapping\FieldMapping;
@@ -71,9 +72,10 @@ final class MigrateSchemaCommand extends Command
     private const array LEGACY_COLUMNS = ['transaction_hash', 'blame_user', 'blame_user_fqdn', 'blame_user_firewall', 'ip'];
 
     /**
-     * Columns that tell a v1 audit table from any other table, whatever its name.
+     * Columns of every audit table: with one of the legacy columns, they tell a v1 audit table from any other table,
+     * whatever its name.
      */
-    private const array V1_SIGNATURE = ['type', 'object_id', 'discriminator', 'transaction_hash', 'diffs', 'blame_id', 'created_at'];
+    private const array COMMON_COLUMNS = ['type', 'object_id', 'discriminator', 'diffs', 'blame_id', 'created_at'];
 
     /**
      * Columns of schema v2 that a legacy table may lack: extra_data, which the tables of auditor 3.x and older do not
@@ -193,7 +195,7 @@ final class MigrateSchemaCommand extends Command
 
         $schemaManager = new SchemaManager($provider);
 
-        $orphanTables = $this->collectOrphanLegacyTables($provider, $schemaManager);
+        $orphanTables = $this->collectOrphanLegacyTables($provider, $schemaManager, $io);
         if ([] !== $orphanTables) {
             $io->warning(\sprintf('%d table(s) hold legacy audit entries but belong to no audited entity: they are not migrated.', \count($orphanTables)));
             $io->listing($orphanTables);
@@ -212,6 +214,12 @@ final class MigrateSchemaCommand extends Command
         $legacyDiffsRows = $this->countLegacyDiffsRows($diffsOnlyTables);
 
         if ([] === $tables && [] === $diffsOnlyTables) {
+            if ([] !== $orphanTables) {
+                $io->text(\sprintf('Nothing to migrate for the audited entities: only the %d table(s) above are left.', \count($orphanTables)));
+
+                return Command::SUCCESS;
+            }
+
             $io->success('All audit tables are already at schema version 2. Nothing to migrate.');
 
             return Command::SUCCESS;
@@ -486,26 +494,38 @@ final class MigrateSchemaCommand extends Command
 
     /**
      * Returns the names of the v1 audit tables that belong to no audited entity: an entity that is not audited any more,
-     * or that lost its configuration in the upgrade.
+     * or that lost its configuration in the upgrade. Informative: a database that cannot be read is only reported.
      *
      * @return list<string>
      */
-    private function collectOrphanLegacyTables(DoctrineProvider $provider, SchemaManager $schemaManager): array
+    private function collectOrphanLegacyTables(DoctrineProvider $provider, SchemaManager $schemaManager, SymfonyStyle $io): array
     {
+        $schemas = [];
         $known = [];
-        foreach ($this->collectAuditTables($provider, $schemaManager) as [$connection, $table]) {
-            $known[spl_object_id($connection)][$table->getObjectName()->toString()] = true;
+        foreach ($this->collectAuditTables($provider, $schemaManager, $schemas) as [$connection, $table]) {
+            $known[$this->databaseKey($connection)][$table->getObjectName()->toString()] = true;
         }
 
         $orphans = [];
 
         /** @var StorageService $storageService */
-        foreach ($provider->getStorageServices() as $storageService) {
+        foreach ($provider->getStorageServices() as $name => $storageService) {
             $connection = $storageService->getEntityManager()->getConnection();
-            foreach ($connection->createSchemaManager()->introspectSchema()->getTables() as $table) {
-                $name = $table->getObjectName()->toString();
-                if (!isset($known[spl_object_id($connection)][$name]) && array_all(self::V1_SIGNATURE, $table->hasColumn(...))) {
-                    $orphans[] = $name;
+
+            try {
+                $schema = $schemas[spl_object_id($connection)] ??= $connection->createSchemaManager()->introspectSchema();
+            } catch (\Exception $exception) {
+                $io->note(\sprintf('The tables of the storage "%s" could not be searched for forgotten audit tables: %s', $name, $exception->getMessage()));
+
+                continue;
+            }
+
+            foreach ($schema->getTables() as $table) {
+                $tableName = $table->getObjectName()->toString();
+                if (!isset($known[$this->databaseKey($connection)][$tableName])
+                    && array_all(self::COMMON_COLUMNS, $table->hasColumn(...))
+                    && array_any(self::LEGACY_COLUMNS, $table->hasColumn(...))) {
+                    $orphans[] = $tableName;
                 }
             }
         }
@@ -514,15 +534,31 @@ final class MigrateSchemaCommand extends Command
     }
 
     /**
+     * Two connections to the same database share the key: a table known through one of them is known through the other.
+     */
+    private function databaseKey(Connection $connection): string
+    {
+        $params = $connection->getParams();
+        if (true === ($params['memory'] ?? false)) {
+            return (string) spl_object_id($connection);
+        }
+
+        $params = ($params['primary'] ?? []) + $params;
+
+        return serialize([$params['host'] ?? null, $params['port'] ?? null, $params['unix_socket'] ?? null, $params['path'] ?? null, $connection->getDatabase()]);
+    }
+
+    /**
      * Returns the existing audit tables of the configured entities, each on the storage its entity is mapped to.
+     *
+     * @param array<int, Schema> $schemas schemas already read, keyed by connection (object id); completed by this method
      *
      * @return array<string, array{Connection, Table}> keyed by table name
      */
-    private function collectAuditTables(DoctrineProvider $provider, SchemaManager $schemaManager): array
+    private function collectAuditTables(DoctrineProvider $provider, SchemaManager $schemaManager, array &$schemas = []): array
     {
         /** @var Configuration $configuration */
         $configuration = $provider->getConfiguration();
-        $schemas = [];
         $auditTables = [];
 
         foreach (array_keys($configuration->getEntities()) as $entity) {
