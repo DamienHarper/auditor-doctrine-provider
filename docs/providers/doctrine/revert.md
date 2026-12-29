@@ -83,6 +83,11 @@ They add to the [limits that do not depend on the provider](https://damienharper
   `prePersist` listener fills it.
 - A nullable field that no audit entry mentions was empty when the entity was created: it comes back `null`, not with the
   default value of its class. The plan tells it (`UnknownState`), as the field may also have been added to the class since.
+- The `prePersist` listeners run on an entity created again, and may fill what the plan does not hold, but they do not
+  replace the values of the plan. On the update of an existing entity, the `preUpdate` listeners have the last word.
+- An entity that is not audited any more is an obstacle (`Unsupported`) when its entries are read with the ones of
+  another entity of the same table (single table inheritance). When its audit table is not read any more, nothing tells
+  that it was part of the action.
 - A field whose type never writes a value twice in the same way (an encryption with a nonce) is not put back: nothing
   tells whether it changed since. The type must be deterministic to be compared.
 - The `ignored_columns_resolver` is not asked about a deleted entity: a field that it ignores today comes back with the

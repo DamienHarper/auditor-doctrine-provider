@@ -26,6 +26,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use DH\Auditor\User\User;
 use Doctrine\DBAL\Exception as DBALException;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Event\PrePersistEventArgs;
 use Doctrine\ORM\Events;
 use Doctrine\ORM\ORMInvalidArgumentException;
 use Gedmo\SoftDeleteable\SoftDeleteableListener;
@@ -385,6 +386,22 @@ final class ReverterTest extends TestCase
         $this->assertSame(1, (int) $entityManager->getConnection()->fetchOne('SELECT COUNT(*) FROM author WHERE id = ?', [$author->getId()]));
     }
 
+    /**
+     * A date of creation, a slug: "prePersist" takes the entity for a new one.
+     */
+    public function testAListenerDoesNotReplaceTheValuesOfThePlan(): void
+    {
+        $author = $this->author('Ann');
+        $id = $author->getId();
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($author));
+        $this->listen(Events::prePersist, static fn (PrePersistEventArgs $event): Author => $event->getObject()->setFullname('New'));
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame('Ann', $plan->operations[0]->values['fullname']);
+        $this->assertSame('Ann', $this->fresh(Author::class, $id)->getFullname());
+    }
+
     public function testAListenerMayRefuseANewEntity(): void
     {
         $author = $this->author('Ann');
@@ -456,7 +473,7 @@ final class ReverterTest extends TestCase
              */
             public function __call(string $name, array $arguments): void
             {
-                ($this->listener)();
+                ($this->listener)(...$arguments);
             }
         });
     }

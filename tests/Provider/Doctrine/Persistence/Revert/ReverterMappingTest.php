@@ -346,6 +346,32 @@ final class ReverterMappingTest extends TestCase
         $this->assertEqualsWithDelta(12.5, (float) $this->row($second->id)['price'], 0.001);
     }
 
+    /**
+     * Its entries are read with the ones of the other entities of its table.
+     */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testAnEntityThatIsNotAuditedAnyMoreIsAnObstacle(bool $snapshot): void
+    {
+        $this->assertSame($snapshot, $this->provider->getConfiguration()->isFullSnapshotOnRemoveEnabled());
+        [$vehicle, $car] = [new Vehicle(), new Car()];
+        foreach ([$vehicle, $car] as $entity) {
+            $this->entityManager()->persist($entity->setLabel('A')->setWheels(4));
+        }
+
+        $this->entityManager()->flush();
+        $car = $this->entityManager()->find(Car::class, $id = $car->getId());
+        $transaction = $this->flush(function () use ($vehicle, $car): void {
+            $this->entityManager()->remove($vehicle);
+            $this->entityManager()->remove($car);
+        }, Vehicle::class);
+        $this->provider->getConfiguration()->setEntities([Vehicle::class => ['enabled' => true]]);
+
+        $plan = new Reverter($this->provider)->plan($transaction, ConflictStrategy::Skip);
+
+        $this->assertSame([[ObstacleKind::Unsupported, Car::class.'#'.$id]], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, (string) $obstacle->object], $plan->obstacles));
+    }
+
     public function testTheKeyOfAnEntityThatIsNotAuditedIsNoError(): void
     {
         $entityManager = $this->entityManager();

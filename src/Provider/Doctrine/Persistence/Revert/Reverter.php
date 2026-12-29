@@ -276,13 +276,18 @@ final readonly class Reverter implements ReverterInterface
         }
 
         $entries = array_merge(...array_values($read));
+        $obstacles = $this->notAudited($entries);
+        if ([] !== $obstacles) {
+            return new RevertPlan($transactionIds, [], $obstacles);
+        }
+
         $plan = new RevertPlanner($store)->plan($entries, $transactionIds, $strategy);
         // the planner read the history of the deleted objects
         $plan = $plan->with($store->altered([]));
         if ([] !== $plan->obstacles) {
             return $plan;
         }
-        $obstacles = [];
+
         $notices = [];
         $created = [];
         foreach ($plan->operations as $operation) {
@@ -307,14 +312,45 @@ final readonly class Reverter implements ReverterInterface
         foreach ($plan->operations as $operation) {
             if (OperationKind::Create === $operation->kind) {
                 $entity = $created[(string) $operation->object];
+                $meta = $entityManager->getClassMetadata($operation->object->class);
+                $written = array_map(static fn (string $name): mixed => $meta->getFieldValue($entity, $name), array_combine(array_keys($operation->values), array_keys($operation->values)));
                 self::call($operation->object, static fn () => $entityManager->persist($entity), $obstacles);
-                $this->checkCreated($store, $entityManager->getClassMetadata($operation->object->class), $entity, $operation, $obstacles, $notices);
+                foreach ($written as $name => $value) {
+                    // a "prePersist" listener takes it for a new entity (its date of creation…)
+                    if ($value !== $meta->getFieldValue($entity, $name)) {
+                        $meta->setFieldValue($entity, $name, $value);
+                    }
+                }
+
+                $this->checkCreated($store, $meta, $entity, $operation, $obstacles, $notices);
             }
         }
 
         $this->remove($entityManager, $store, $plan, $obstacles);
 
         return $plan->with($obstacles, $notices);
+    }
+
+    /**
+     * The objects of the entities that are not audited any more, whose entries are read with the ones of another entity of
+     * their table: nothing would tell that they were reverted.
+     *
+     * @param list<Entry> $entries
+     *
+     * @return list<Obstacle>
+     */
+    private function notAudited(array $entries): array
+    {
+        $obstacles = [];
+        foreach ($entries as $entry) {
+            $class = $entry->getDiffSource()['class'] ?? null;
+            if (\is_string($class) && !$this->provider->hasAuditTable($class)) {
+                $object = new Reference($class, $entry->objectId);
+                $obstacles[(string) $object] = new Obstacle(ObstacleKind::Unsupported, $object, \sprintf('%s: its entity is not audited any more.', $object));
+            }
+        }
+
+        return array_values($obstacles);
     }
 
     /**
