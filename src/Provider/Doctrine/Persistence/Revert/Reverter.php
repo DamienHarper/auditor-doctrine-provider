@@ -36,6 +36,7 @@ use Doctrine\ORM\Exception\ORMException;
 use Doctrine\ORM\Mapping\AssociationMapping;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\InverseSideMapping;
+use Doctrine\ORM\Mapping\JoinColumnMapping;
 use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
 use Doctrine\ORM\ORMInvalidArgumentException;
 use Doctrine\ORM\PersistentCollection;
@@ -86,10 +87,15 @@ final readonly class Reverter implements ReverterInterface
         $stack = $this->provider->getAuditor()->getConfiguration()->getBlameContextStack();
 
         try {
-            return $entityManager->getConnection()->transactional(function () use ($entityManager, $identifiers, $read, $entries, $transactionIds, $strategy, $fingerprint, $stack): RevertPlan {
+            return $entityManager->getConnection()->transactional(function () use (&$entityManager, $identifiers, $read, $entries, $transactionIds, $strategy, $fingerprint, $stack): RevertPlan {
                 $store = new RevertStore($this->provider, $entityManager, true);
                 self::lock($store, $entries);
-                $flush = static function () use ($entityManager, $transactionIds, $stack): void {
+                $plan = $this->prepare($entityManager, $store, $identifiers, $read, $transactionIds, $strategy);
+                if ([] !== $plan->obstacles || (null !== $fingerprint && !hash_equals($plan->fingerprint(), $fingerprint))) {
+                    throw new RevertException($plan);
+                }
+
+                $flush = static function () use (&$entityManager, $transactionIds, $stack): void {
                     try {
                         $stack->run(BlameContext::revert($transactionIds, $stack->current()), $entityManager->flush(...));
                     } catch (DBALException|ORMException|ORMInvalidArgumentException $exception) {
@@ -98,9 +104,13 @@ final readonly class Reverter implements ReverterInterface
                         throw self::rejected($transactionIds, self::REFUSED, $exception);
                     }
                 };
-                $plan = $this->prepare($entityManager, $store, $identifiers, $read, $transactionIds, $strategy, $flush);
-                if ([] !== $plan->obstacles || (null !== $fingerprint && !hash_equals($plan->fingerprint(), $fingerprint))) {
-                    throw new RevertException($plan);
+                if (self::needsTwoFlushes($plan)) {
+                    // from the start: nothing was flushed, so nothing was told to the listeners, before the plan was accepted
+                    $entityManager = $this->entityManager($entries);
+                    $plan = $this->prepare($entityManager, new RevertStore($this->provider, $entityManager, true), $identifiers, $read, $transactionIds, $strategy, $flush);
+                    if ([] !== $plan->obstacles) {
+                        throw new RevertException($plan);
+                    }
                 }
 
                 if (!$plan->isEmpty()) {
@@ -146,6 +156,21 @@ final readonly class Reverter implements ReverterInterface
     public function getEntries(array $transactionIds): array
     {
         return array_merge(...array_values($this->read($transactionIds)));
+    }
+
+    /**
+     * Whether the plan changes an entity that it deletes: Doctrine writes one or the other.
+     */
+    private static function needsTwoFlushes(RevertPlan $plan): bool
+    {
+        $deleted = [];
+        foreach ($plan->operations as $operation) {
+            if (OperationKind::Delete === $operation->kind) {
+                $deleted[(string) $operation->object] = true;
+            }
+        }
+
+        return array_any($plan->operations, static fn (RevertOperation $operation): bool => OperationKind::Update === $operation->kind && isset($deleted[(string) $operation->object]));
     }
 
     /**
@@ -273,7 +298,7 @@ final readonly class Reverter implements ReverterInterface
      *
      * @param array<string, list<Entry>> $read           by a class of their audit table
      * @param non-empty-list<string>     $transactionIds
-     * @param null|\Closure(): void      $flush          writes a first part of the plan, when the deletions need it
+     * @param null|\Closure(): void      $flush          writes the plan but its deletions, when it changes entities that it deletes
      */
     private function prepare(EntityManagerInterface $entityManager, RevertStore $store, AssignedIdentifiers $identifiers, array $read, array $transactionIds, ConflictStrategy $strategy, ?\Closure $flush = null): RevertPlan
     {
@@ -298,7 +323,11 @@ final readonly class Reverter implements ReverterInterface
 
         $deletions = array_values(array_filter($plan->operations, static fn (RevertOperation $operation): bool => OperationKind::Delete === $operation->kind));
         // the flush finds the order of the deletions, unless entities refer to each other
-        $emptied = new OperationSorter($store)->deletions($deletions)[1];
+        $emptied = new OperationSorter($store)->deletions(
+            $deletions,
+            static fn (Reference $object, string $name): bool => self::isEmptiable($entityManager->getClassMetadata($object->class), $name),
+            static fn (Reference $object, string $name): bool => 'set null' === mb_strtolower((string) self::joinColumn($entityManager->getClassMetadata($object->class), $name)?->onDelete),
+        )[1];
         $plan = new RevertPlan($plan->transactionIds, [...$emptied, ...$plan->operations], [], $plan->notices);
 
         $notices = [];
@@ -363,14 +392,35 @@ final readonly class Reverter implements ReverterInterface
             }
         }
 
-        if ([] !== $emptied && [] === $obstacles && $flush instanceof \Closure) {
-            // Doctrine does not update an entity that it deletes
+        if ([] === $obstacles && $flush instanceof \Closure) {
             $flush();
         }
 
         $this->remove($entityManager, $store, $plan, $obstacles);
 
         return $plan->with($obstacles, $notices);
+    }
+
+    /**
+     * @param ClassMetadata<object> $meta
+     */
+    private static function joinColumn(ClassMetadata $meta, string $name): ?JoinColumnMapping
+    {
+        $mapping = $meta->getAssociationMapping($name);
+
+        return $mapping->isToOneOwningSide() ? $mapping->joinColumns[0] ?? null : null;
+    }
+
+    /**
+     * Whether the property of an association takes null, once written.
+     *
+     * @param ClassMetadata<object> $meta
+     */
+    private static function isEmptiable(ClassMetadata $meta, string $name): bool
+    {
+        $property = $meta->getPropertyAccessor($name)?->getUnderlyingReflector();
+
+        return $property instanceof \ReflectionProperty && !$property->isReadOnly() && false !== $property->getType()?->allowsNull();
     }
 
     /**

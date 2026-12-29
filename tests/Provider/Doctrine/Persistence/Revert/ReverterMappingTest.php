@@ -23,6 +23,8 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Cat;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Card;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Cart;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\CartLine;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Claim;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Member;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\NonceType;
@@ -487,6 +489,64 @@ final class ReverterMappingTest extends TestCase
     }
 
     /**
+     * The database empties the first reference by itself, the property of the line is read-only.
+     *
+     * @param list<string> $operations
+     */
+    #[TestWith(['main', ['delete', 'delete']])]
+    #[TestWith(['last', ['update', 'delete', 'delete']])]
+    public function testACartAndItsLine(string $field, array $operations): void
+    {
+        // the entry of the line has the highest id: it is the first one of the plan
+        $other = new Cart();
+        foreach ([$other, new CartLine($other), new CartLine($other)] as $entity) {
+            $this->entityManager()->persist($entity);
+        }
+
+        $this->entityManager()->flush();
+        $cart = new Cart();
+        $cart->{$field} = new CartLine($cart);
+        $transaction = $this->flush(function () use ($cart, $field): void {
+            $this->entityManager()->persist($cart);
+            $this->entityManager()->persist($cart->{$field});
+        }, Cart::class);
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame($operations, array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
+        $this->assertSame([1, 2], [$this->entityManager()->getRepository(Cart::class)->count(), $this->entityManager()->getRepository(CartLine::class)->count()]);
+    }
+
+    public function testAPlanThatIsRefusedTellsNothingToTheListeners(): void
+    {
+        $cart = new Cart();
+        $cart->last = new CartLine($cart);
+        $transaction = $this->flush(function () use ($cart): void {
+            $this->entityManager()->persist($cart);
+            $this->entityManager()->persist($cart->last);
+        }, Cart::class);
+        $count = 0;
+        $this->entityManager()->getEventManager()->addEventListener(Events::postFlush, new class($count) {
+            public function __construct(public int &$count) {}
+
+            public function postFlush(): void
+            {
+                ++$this->count;
+            }
+        });
+
+        try {
+            new Reverter($this->provider)->revert($transaction, fingerprint: 'another one');
+            $this->fail('This is not the plan that was confirmed.');
+        } catch (RevertException) {
+            $this->assertSame(0, $count);
+        }
+
+        new Reverter($this->provider)->revert($transaction);
+        $this->assertSame(2, $count);
+    }
+
+    /**
      * The member that leaves its card deletes it, before the deletions.
      */
     public function testAnEntityThatRefersToItsOwner(): void
@@ -814,6 +874,8 @@ final class ReverterMappingTest extends TestCase
             Warranty::class => ['enabled' => true],
             Member::class => ['enabled' => true],
             Card::class => ['enabled' => true],
+            Cart::class => ['enabled' => true],
+            CartLine::class => ['enabled' => true],
             Cat::class => ['enabled' => true],
             Vehicle::class => ['enabled' => true],
             Car::class => ['enabled' => true],
