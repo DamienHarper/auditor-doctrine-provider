@@ -16,6 +16,7 @@ use DH\Auditor\Revert\ConflictStrategy;
 use DH\Auditor\Revert\Obstacle;
 use DH\Auditor\Revert\ObstacleKind;
 use DH\Auditor\Revert\RevertOperation;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\DummyCategoryResolver;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Animal;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Cat;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
@@ -33,6 +34,8 @@ use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\DefaultSchemaSetupTrait;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Event\PrePersistEventArgs;
+use Doctrine\ORM\Events;
 use Gedmo\Blameable\BlameableListener;
 use Gedmo\Timestampable\TimestampableListener;
 use PHPUnit\Framework\Attributes\Small;
@@ -407,6 +410,64 @@ final class ReverterMappingTest extends TestCase
         new Reverter($this->provider)->revert($transaction);
 
         $this->assertSame((float) $price, (float) $this->row($product->id)['price']);
+    }
+
+    /**
+     * Doctrine only writes the changes of an entity given to persist().
+     */
+    public function testAnEntityWhoseChangesAreTrackedExplicitly(): void
+    {
+        $card = new Card('A');
+        $this->entityManager()->persist($card);
+        $this->entityManager()->flush();
+        $transaction = $this->flush(function () use ($card): void {
+            $card->number = 'B';
+            $this->entityManager()->persist($card);
+        }, Card::class);
+
+        $this->assertCount(1, new Reverter($this->provider)->revert($transaction)->operations);
+
+        $this->entityManager()->clear();
+        $this->assertSame('A', $this->entityManager()->find(Card::class, $card->id)?->number);
+    }
+
+    /**
+     * persist() cascades from the member to its card, whose "prePersist" listener runs before its own turn.
+     */
+    public function testAListenerCalledByACascadeDoesNotReplaceTheValuesOfThePlan(): void
+    {
+        $member = new Member(Uuid::v7(), new Card('A'));
+        $this->entityManager()->persist($member);
+        $this->entityManager()->flush();
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($member), Member::class);
+        $this->entityManager()->getEventManager()->addEventListener(Events::prePersist, new class {
+            public function prePersist(PrePersistEventArgs $event): void
+            {
+                if ($event->getObject() instanceof Card) {
+                    $event->getObject()->number = 'new';
+                }
+            }
+        });
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame([Member::class, Card::class], array_map(static fn (RevertOperation $operation): string => $operation->object->class, $plan->operations));
+        $this->entityManager()->clear();
+        $this->assertSame('A', $this->entityManager()->find(Member::class, $member->id)?->card?->number);
+    }
+
+    /**
+     * Its entry mixes the document and its label.
+     */
+    public function testALabelledDocumentIsNotReadable(): void
+    {
+        $this->provider->getConfiguration()->setEntities([Product::class => ['enabled' => true, 'diff_label_resolvers' => ['options' => DummyCategoryResolver::class]]]);
+        $product = $this->product();
+        $transaction = $this->flush(static fn (): array => $product->options = ['color' => 'blue'], Product::class);
+
+        $plan = new Reverter($this->provider)->plan($transaction);
+
+        $this->assertSame([[ObstacleKind::UnreadableValue, 'options']], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
     }
 
     public function testTheKeyOfAnEntityThatIsNotAuditedIsNoError(): void

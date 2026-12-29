@@ -90,6 +90,8 @@ They add to the [limits that do not depend on the provider](https://damienharper
   not audited any more, when its entries are read with the ones of another entity of the same table (single table
   inheritance). When its audit table is not read any more, nothing tells
   that it was part of the action.
+- A JSON field with a [`#[DiffLabel]`](attributes.md) resolver is not put back (`UnreadableValue`): its entries mix the
+  document and its label.
 - A field whose type never writes a value twice in the same way (an encryption with a nonce) is not put back: nothing
   tells whether it changed since. The type must be deterministic to be compared.
 - The `ignored_columns_resolver` is not asked about a deleted entity: a field that it ignores today comes back with the

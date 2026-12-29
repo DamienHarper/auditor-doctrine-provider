@@ -309,13 +309,30 @@ final readonly class Reverter implements ReverterInterface
             };
         }
 
+        $written = [];
+        foreach ($plan->operations as $operation) {
+            if (OperationKind::Create === $operation->kind) {
+                $meta = $entityManager->getClassMetadata($operation->object->class);
+                foreach (array_keys($operation->values) as $name) {
+                    $written[(string) $operation->object][$name] = $meta->getFieldValue($created[(string) $operation->object], $name);
+                }
+            }
+        }
+
+        // all of them first: persist() cascades to the others
+        foreach ($plan->operations as $operation) {
+            if (OperationKind::Create === $operation->kind
+                || OperationKind::Delete !== $operation->kind && $entityManager->getClassMetadata($operation->object->class)->isChangeTrackingDeferredExplicit()
+            ) {
+                self::call($operation->object, static fn () => $entityManager->persist($find($operation->object)), $obstacles);
+            }
+        }
+
         foreach ($plan->operations as $operation) {
             if (OperationKind::Create === $operation->kind) {
                 $entity = $created[(string) $operation->object];
                 $meta = $entityManager->getClassMetadata($operation->object->class);
-                $written = array_map(static fn (string $name): mixed => $meta->getFieldValue($entity, $name), array_combine(array_keys($operation->values), array_keys($operation->values)));
-                self::call($operation->object, static fn () => $entityManager->persist($entity), $obstacles);
-                foreach ($written as $name => $value) {
+                foreach ($written[(string) $operation->object] ?? [] as $name => $value) {
                     // a "prePersist" listener takes it for a new entity (its date of creation…)
                     if ($value !== $meta->getFieldValue($entity, $name)) {
                         $meta->setFieldValue($entity, $name, $value);

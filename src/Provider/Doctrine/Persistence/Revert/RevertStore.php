@@ -143,7 +143,8 @@ final class RevertStore implements RevertStoreInterface
                 // nor is a field that is not audited any more read from its former entries
                 $isUnreadable, $type instanceof NeedsConversionToAuditableType,
                 \in_array($typeName, [Types::BLOB, Types::BINARY], true) => FieldKind::Unreadable,
-                \in_array($type, DoctrineHelper::jsonTypes($connection), true) => FieldKind::Json,
+                // the diff of a labelled document mixes the label and the document
+                \in_array($type, DoctrineHelper::jsonTypes($connection), true) => isset($config['diff_label_resolvers'][$field]) ? FieldKind::Unreadable : FieldKind::Json,
                 default => FieldKind::Value,
             }, true === $mapping->nullable, \in_array($typeName, [Types::DECIMAL, Types::NUMBER, Types::FLOAT, Types::SMALLFLOAT], true), $isDecimal ? $mapping->scale ?? 0 : null);
         }

@@ -9,6 +9,7 @@ use Doctrine\ORM\Mapping as ORM;
 
 #[ORM\Entity]
 #[ORM\Table(name: 'revert_card')]
+#[ORM\ChangeTrackingPolicy('DEFERRED_EXPLICIT')]
 #[Auditable]
 class Card
 {
