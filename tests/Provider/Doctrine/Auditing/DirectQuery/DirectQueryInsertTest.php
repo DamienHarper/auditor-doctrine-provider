@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
 
+use DH\Auditor\Event\LifecycleEvent;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryEvent;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryOutcome;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\UnauditableQueryException;
@@ -96,6 +97,64 @@ final class DirectQueryInsertTest extends TestCase
         $this->assertSame($ids, array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries()));
     }
 
+    /**
+     * MySQL without RETURNING: rows that cannot all be read back by the identifiers computed (here, an increment
+     * changed after it was read) are refused, the statement rolled back.
+     */
+    public function testRowsThatCannotBeReadBackAreRefused(): void
+    {
+        $connection = $this->connection();
+        if ($this->hasInsertReturning() || !$this->readsMultipleRows()) {
+            $this->markTestSkipped('MySQL with innodb_autoinc_lock_mode 0 or 1.');
+        }
+
+        // the increment is read once per connection
+        $connection->executeStatement("INSERT INTO tag (title) VALUES ('first')");
+        $connection->executeStatement('SET SESSION auto_increment_increment = 2');
+
+        try {
+            $this->expectRefusal('1 of the 2 rows it inserted could be read back', static fn (): int|string => $connection->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b')"));
+        } finally {
+            $connection->executeStatement('SET SESSION auto_increment_increment = 1');
+        }
+
+        $this->assertSame(0, (int) $connection->fetchOne("SELECT COUNT(*) FROM tag WHERE title IN ('a', 'b')"));
+        $this->assertCount(1, $this->newEntries());
+    }
+
+    /**
+     * With one INSERT per entry, the provider reads the identifier of each entry from the connection, which keeps the
+     * one of the direct INSERT for the application.
+     */
+    public function testTheIdentifiersOfTheEntriesWrittenOneByOne(): void
+    {
+        $this->rebuild(['batch_size' => 0]);
+        $ids = new \ArrayObject();
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(LifecycleEvent::class, static function (LifecycleEvent $event) use ($ids): void {
+            $ids[] = $event->getPayload()['id'] ?? null;
+        }, -1_000_001);
+        $connection = $this->connection();
+        // the INSERT of the entries is prepared at the commit of the first direct INSERT, not by the seeding
+        $this->provider->reset();
+
+        $connection->executeStatement("INSERT INTO tag (title) VALUES ('first')");
+        $this->assertNotSame((int) $connection->fetchOne('SELECT MAX(id) FROM tag_audit'), $this->maxTagId());
+        $this->assertSame($this->maxTagId(), (int) $connection->lastInsertId(), 'Kept while the INSERT of its entry is prepared.');
+        $connection->executeStatement("UPDATE tag SET title = 'first, changed' WHERE title = 'first'");
+        $connection->beginTransaction();
+        $connection->executeStatement("INSERT INTO tag (title) VALUES ('second')");
+        $connection->commit();
+
+        $this->assertSame(array_map(static fn (array $entry): int => (int) $entry['id'], $this->newEntries()), $ids->getArrayCopy());
+        $this->assertSame($this->maxTagId(), (int) $connection->lastInsertId(), 'The application gets the one of its INSERT.');
+    }
+
+    public function testATrailingSemicolon(): void
+    {
+        $this->assertSame(1, $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('semicolon');  "));
+        $this->assertSame(['semicolon'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries()));
+    }
+
     public function testAnInsertSelectIsAudited(): void
     {
         $sql = 'INSERT INTO tag (title) SELECT title FROM post WHERE id <= 2';
@@ -134,9 +193,13 @@ final class DirectQueryInsertTest extends TestCase
         $connection->executeStatement("INSERT INTO tag (title) VALUES ('first')");
         $this->assertSame($this->maxTagId(), (int) $connection->lastInsertId(), 'Outside of a transaction.');
 
+        // the identifiers of the audit table run ahead of those of the tags
+        $connection->executeStatement("UPDATE tag SET title = 'first, changed' WHERE title = 'first'");
+
         $connection->beginTransaction();
         $connection->executeStatement("INSERT INTO tag (title) VALUES ('second')");
         $connection->commit();
+        $this->assertNotSame((int) $connection->fetchOne('SELECT MAX(id) FROM tag_audit'), $this->maxTagId());
         $this->assertSame($this->maxTagId(), (int) $connection->lastInsertId(), 'After the commit of a transaction.');
 
         // a flush gives the identifiers of its own INSERTs
@@ -145,7 +208,7 @@ final class DirectQueryInsertTest extends TestCase
         $entityManager->persist($author);
         $entityManager->flush();
         $this->assertSame($author->getId(), (int) $connection->fetchOne("SELECT id FROM author WHERE fullname = 'Jane'"));
-        $this->assertCount(2, $this->newEntries());
+        $this->assertCount(3, $this->newEntries());
     }
 
     public function testAnIdentifierSetByTheStatement(): void
@@ -220,7 +283,7 @@ final class DirectQueryInsertTest extends TestCase
     {
         $this->rebuild(['direct_queries_max_rows' => 1]);
 
-        $this->expectRefusal('more than 1 rows', fn (): int|string => $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b')"));
+        $this->expectRefusal('it inserts more than 1 rows', fn (): int|string => $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b')"));
         $this->assertSame(0, (int) $this->connection()->fetchOne("SELECT COUNT(*) FROM tag WHERE title IN ('a', 'b')"), 'Refused before it runs.');
 
         if (!$this->hasInsertReturning()) {
@@ -228,7 +291,7 @@ final class DirectQueryInsertTest extends TestCase
         }
 
         // counted once it has run: rolled back
-        $this->expectRefusal('more than 1 rows', fn (): int|string => $this->connection()->executeStatement('INSERT INTO tag (title) SELECT title FROM post'));
+        $this->expectRefusal('it inserted more than 1 rows', fn (): int|string => $this->connection()->executeStatement('INSERT INTO tag (title) SELECT title FROM post'));
         $this->assertSame(0, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM tag WHERE title IN (SELECT title FROM post)'));
         $this->assertSame([], $this->newEntries());
     }

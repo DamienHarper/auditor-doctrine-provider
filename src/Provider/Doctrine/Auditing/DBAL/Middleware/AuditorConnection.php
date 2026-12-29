@@ -83,12 +83,13 @@ final class AuditorConnection extends AbstractConnectionMiddleware
 
     /**
      * The identifier of the last direct INSERT audited until the application runs another INSERT: the reads of the
-     * auditor and the audit INSERTs written at the commit change the one of the database.
+     * auditor and the audit INSERTs written at the commit change the one of the database. While the entries are written
+     * at the commit, the one of the database: the provider reads the identifiers of its audit INSERTs.
      */
     #[\Override]
     public function lastInsertId(): int|string
     {
-        return $this->lastInsertId ?? parent::lastInsertId();
+        return $this->writesAudit ? parent::lastInsertId() : $this->lastInsertId ?? parent::lastInsertId();
     }
 
     /**
