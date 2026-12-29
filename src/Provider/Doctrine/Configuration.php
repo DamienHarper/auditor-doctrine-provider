@@ -44,6 +44,15 @@ final class Configuration implements ConfigurationInterface
     /** `direct_queries`: a warning is logged for each UPDATE or DELETE statement run on an audited table outside of a flush. */
     public const string DIRECT_QUERIES_WARN = 'warn';
 
+    /** `direct_queries`: the rows an UPDATE or DELETE statement run outside of a flush changes are audited. */
+    public const string DIRECT_QUERIES_AUDIT = 'audit';
+
+    /** `direct_queries_unsupported`: a statement that cannot be audited is refused before it runs. */
+    public const string DIRECT_QUERIES_UNSUPPORTED_THROW = 'throw';
+
+    /** `direct_queries_unsupported`: a statement that cannot be audited runs without audit, and a warning is logged. */
+    public const string DIRECT_QUERIES_UNSUPPORTED_LOG = 'log';
+
     private ?DoctrineProvider $provider = null;
 
     private readonly string $tablePrefix;
@@ -73,8 +82,13 @@ final class Configuration implements ConfigurationInterface
 
     private readonly bool $compression;
 
-    /** @var self::DIRECT_QUERIES_* */
+    /** @var self::DIRECT_QUERIES_AUDIT|self::DIRECT_QUERIES_IGNORE|self::DIRECT_QUERIES_WARN */
     private readonly string $directQueries;
+
+    private readonly int $directQueriesMaxRows;
+
+    /** @var self::DIRECT_QUERIES_UNSUPPORTED_* */
+    private readonly string $directQueriesUnsupported;
 
     private readonly bool $skipDisabledEntities;
 
@@ -182,6 +196,8 @@ final class Configuration implements ConfigurationInterface
         $this->skipDisabledEntities = $config['skip_disabled_entities'];
         $this->compression = $config['compression'];
         $this->directQueries = $config['direct_queries'];
+        $this->directQueriesMaxRows = $config['direct_queries_max_rows'];
+        $this->directQueriesUnsupported = $config['direct_queries_unsupported'];
         $this->storageMapper = $config['storage_mapper'];
         $this->ignoredColumnsResolver = $config['ignored_columns_resolver'];
         $this->rootResolver = $config['root_resolver'];
@@ -496,14 +512,34 @@ final class Configuration implements ConfigurationInterface
 
     /**
      * What is done with the UPDATE and DELETE statements run on the tables of the audited entities outside of a flush
-     * (DQL, query builder of DBAL, SQL run on the connection): left alone ("ignore", the default) or reported by a
-     * warning ("warn").
+     * (DQL, query builder of DBAL, SQL run on the connection): left alone ("ignore", the default), reported by a
+     * warning ("warn"), or audited ("audit").
      *
-     * @return self::DIRECT_QUERIES_*
+     * @return self::DIRECT_QUERIES_AUDIT|self::DIRECT_QUERIES_IGNORE|self::DIRECT_QUERIES_WARN
      */
     public function getDirectQueries(): string
     {
         return $this->directQueries;
+    }
+
+    /**
+     * Rows an UPDATE or DELETE statement may change when its changes are audited ("direct_queries": "audit"): a
+     * statement that changes more cannot be audited (see getDirectQueriesUnsupported()).
+     */
+    public function getDirectQueriesMaxRows(): int
+    {
+        return $this->directQueriesMaxRows;
+    }
+
+    /**
+     * What is done with an UPDATE or DELETE statement that cannot be audited ("direct_queries": "audit"): refused
+     * before it runs ("throw", the default), or run without audit and reported by a warning ("log").
+     *
+     * @return self::DIRECT_QUERIES_UNSUPPORTED_*
+     */
+    public function getDirectQueriesUnsupported(): string
+    {
+        return $this->directQueriesUnsupported;
     }
 
     /**
@@ -965,6 +1001,8 @@ final class Configuration implements ConfigurationInterface
                 'skip_disabled_entities' => false,
                 'compression' => false,
                 'direct_queries' => self::DIRECT_QUERIES_IGNORE,
+                'direct_queries_max_rows' => 1_000,
+                'direct_queries_unsupported' => self::DIRECT_QUERIES_UNSUPPORTED_THROW,
                 'ignored_columns_resolver' => null,
                 'root_resolver' => null,
                 'entity_label_resolver' => null,
@@ -992,7 +1030,10 @@ final class Configuration implements ConfigurationInterface
             ->setAllowedValues('batch_size', static fn (int|string $value): bool => \is_int($value) ? $value >= 0 : self::BATCH_SIZE_AUTO === $value)
             ->setAllowedTypes('skip_disabled_entities', 'bool')
             ->setAllowedTypes('compression', 'bool')
-            ->setAllowedValues('direct_queries', [self::DIRECT_QUERIES_IGNORE, self::DIRECT_QUERIES_WARN])
+            ->setAllowedValues('direct_queries', [self::DIRECT_QUERIES_IGNORE, self::DIRECT_QUERIES_WARN, self::DIRECT_QUERIES_AUDIT])
+            ->setAllowedTypes('direct_queries_max_rows', 'int')
+            ->setAllowedValues('direct_queries_max_rows', static fn (int $value): bool => $value >= 1)
+            ->setAllowedValues('direct_queries_unsupported', [self::DIRECT_QUERIES_UNSUPPORTED_THROW, self::DIRECT_QUERIES_UNSUPPORTED_LOG])
             ->setAllowedTypes('ignored_columns_resolver', ['null', 'callable'])
             ->setAllowedTypes('root_resolver', ['null', 'callable'])
             ->setAllowedTypes('entity_label_resolver', ['null', 'callable'])
@@ -1017,7 +1058,9 @@ final class Configuration implements ConfigurationInterface
             ->setInfo('integrity_timestamp_untrusted_certificates', 'PEM files of intermediate certificates the timestamps do not include (see [Integrity](integrity.md#-timestamps))')
             ->setInfo('batch_size', "Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert))")
             ->setInfo('skip_disabled_entities', 'No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities))')
-            ->setInfo('direct_queries', "What is done with the `UPDATE` and `DELETE` statements run outside of a flush on the tables of the audited entities: `'ignore'` or `'warn'` (a warning is logged) (see [Direct Queries](direct-queries.md))")
+            ->setInfo('direct_queries', "What is done with the `UPDATE` and `DELETE` statements run outside of a flush on the tables of the audited entities: `'ignore'`, `'warn'` (a warning is logged) or `'audit'` (their changes are audited) (see [Direct Queries](direct-queries.md))")
+            ->setInfo('direct_queries_max_rows', "Rows a direct `UPDATE` or `DELETE` statement may change with `direct_queries: 'audit'` (1 or more) (see [Direct Queries](direct-queries.md#-limits-of-the-audit))")
+            ->setInfo('direct_queries_unsupported', "What is done with a direct statement that cannot be audited, with `direct_queries: 'audit'`: `'throw'` (refused before it runs) or `'log'` (run without audit, a warning is logged) (see [Direct Queries](direct-queries.md#-statements-that-cannot-be-audited))")
             ->setInfo('compression', 'Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression))')
             ->setInfo('ignored_columns_resolver', 'Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object))')
             ->setInfo('root_resolver', 'Callable returning extra audit roots of an entity object (see [Histories](../../querying/history.md#-declaring-roots))')

@@ -33,6 +33,11 @@ final class Transaction extends BaseTransaction
     private \WeakMap $roots;
 
     /**
+     * Whether the entries are the changes of a statement run outside of a flush (`direct_queries: 'audit'`).
+     */
+    private bool $direct = false;
+
+    /**
      * @param ?string $transactionId identifier shared with another transaction model written in the same database
      *                               transaction, generated when null
      */
@@ -48,6 +53,19 @@ final class Transaction extends BaseTransaction
     public function getTransactionId(): string
     {
         return $this->transactionId ?? parent::getTransactionId();
+    }
+
+    /**
+     * Marks the entries as the changes of a statement run outside of a flush: their diffs carry `"direct": true`.
+     */
+    public function markDirect(): void
+    {
+        $this->direct = true;
+    }
+
+    public function isDirect(): bool
+    {
+        return $this->direct;
     }
 
     public function getEntityManager(): EntityManagerInterface

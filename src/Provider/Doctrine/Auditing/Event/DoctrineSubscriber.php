@@ -88,7 +88,6 @@ final class DoctrineSubscriber implements ResetInterface
     {
         /** @var EntityManagerInterface $entityManager */
         $entityManager = $args->getObjectManager();
-        $entityManagerId = spl_object_id($entityManager);
         $driver = $this->auditorDriver($entityManager);
         $transaction = $this->transaction($entityManager, $driver);
         // Populate transaction, with the blame context current during this flush: the audits are written at commit
@@ -98,47 +97,42 @@ final class DoctrineSubscriber implements ResetInterface
         $this->provider->getTransactionManager()->populate($flushTransaction);
 
         // A single flusher per database transaction processes everything populated until the commit.
-        if ($driver instanceof AuditorDriver && !isset($this->flushers[$entityManagerId])) {
-            $this->flushers[$entityManagerId] = function () use ($transaction, $entityManager, $entityManagerId, $driver): void {
-                $this->runningFlushers[$entityManagerId] = true;
-                $hasEntries = false;
-                // with a positive `batch_size`, audit entries are written by the driver when the transaction is committed
-                $previousBuffer = $this->provider->useInsertBuffer($driver->getInsertBuffer());
-                $previousChainHeads = $this->provider->useChainHeads(null);
+        if ($driver instanceof AuditorDriver) {
+            $this->registerFlusher($entityManager, $transaction, $driver);
+        }
+    }
 
-                try {
-                    // chained audit tables (integrity): their heads are locked until the COMMIT; an invalid integrity
-                    // configuration throws here, and the flusher is still dropped
-                    $chainHeads = $this->provider->createChainHeads($entityManager->getConnection());
-                    $this->provider->useChainHeads($chainHeads);
-                    if ($chainHeads instanceof ChainHeads) {
-                        $this->provider->lockChainHeads($chainHeads, $entityManager->getConnection(), [
-                            $transaction,
-                            ...array_column($this->confirmedTransactions[$entityManagerId] ?? [], 0),
-                        ]);
-                    }
+    /**
+     * Records the changes of an UPDATE or DELETE statement run outside of a flush (`direct_queries: 'audit'`): they
+     * are written with the entries of the flushes when the database transaction is committed, unless it is rolled
+     * back to a savepoint created before the statement.
+     *
+     * @param list<array{object, array<string, array{mixed, mixed}>}> $updates  copies of the entities filled with their
+     *                                                                          new row, and their changesets
+     * @param list<array{object, mixed}>                              $removals copies of the entities filled with their
+     *                                                                          former row, and their identifiers
+     */
+    public function addDirectChanges(EntityManagerInterface $entityManager, array $updates, array $removals): void
+    {
+        $entityManagerId = spl_object_id($entityManager);
+        $driver = $this->auditorDriver($entityManager);
+        $transaction = $this->transaction($entityManager, $driver);
 
-                    // a listener of the audit events may flush again: its entries are written in the same pass
-                    for ($batch = $transaction; $batch instanceof Transaction; $batch = $this->nextConfirmedTransaction($entityManagerId)) {
-                        $chainHeads?->addTransaction($batch->getTransactionId());
-                        $hasEntries = $hasEntries || !$this->isEmpty($batch);
-                        $this->provider->getTransactionManager()->process($batch);
-                    }
+        $direct = new Transaction($entityManager, $transaction->getTransactionId());
+        $direct->markDirect();
+        $direct->setBlameContext($this->provider->getAuditor()->getConfiguration()->getBlameContextStack()->current());
+        foreach ($updates as [$entity, $changeset]) {
+            $direct->update($entity, $changeset);
+        }
 
-                    $chainHeads?->save();
-                } finally {
-                    // a listener may have committed another transaction while this one is processed
-                    $this->provider->useInsertBuffer($previousBuffer);
-                    $this->provider->useChainHeads($previousChainHeads);
-                    unset($this->runningFlushers[$entityManagerId], $this->confirmedTransactions[$entityManagerId], $this->flushers[$entityManagerId]);
-                    if ($hasEntries) {
-                        $this->addRollbackHandler($driver, $entityManager, $transaction->getTransactionId());
-                    }
+        foreach ($removals as [$entity, $id]) {
+            $direct->remove($entity, $id);
+            $direct->rememberRemovedId($entity, $id);
+        }
 
-                    $transaction->reset();
-                }
-            };
-            $driver->addFlusher($this->flushers[$entityManagerId]);
+        $this->confirmedTransactions[$entityManagerId][] = [$direct, $driver?->getCurrentSavepoint()];
+        if ($driver instanceof AuditorDriver) {
+            $this->registerFlusher($entityManager, $transaction, $driver);
         }
     }
 
@@ -254,6 +248,57 @@ final class DoctrineSubscriber implements ResetInterface
 
             return null;
         }, $driver, Driver::class)() ?: $driver;
+    }
+
+    /**
+     * Registers the flusher of the database transaction of the entity manager, unless it is registered already: it
+     * processes, before the COMMIT, the entries of its transaction model and those confirmed since.
+     */
+    private function registerFlusher(EntityManagerInterface $entityManager, Transaction $transaction, AuditorDriver $driver): void
+    {
+        $entityManagerId = spl_object_id($entityManager);
+        if (!isset($this->flushers[$entityManagerId])) {
+            $this->flushers[$entityManagerId] = function () use ($transaction, $entityManager, $entityManagerId, $driver): void {
+                $this->runningFlushers[$entityManagerId] = true;
+                $hasEntries = false;
+                // with a positive `batch_size`, audit entries are written by the driver when the transaction is committed
+                $previousBuffer = $this->provider->useInsertBuffer($driver->getInsertBuffer());
+                $previousChainHeads = $this->provider->useChainHeads(null);
+
+                try {
+                    // chained audit tables (integrity): their heads are locked until the COMMIT; an invalid integrity
+                    // configuration throws here, and the flusher is still dropped
+                    $chainHeads = $this->provider->createChainHeads($entityManager->getConnection());
+                    $this->provider->useChainHeads($chainHeads);
+                    if ($chainHeads instanceof ChainHeads) {
+                        $this->provider->lockChainHeads($chainHeads, $entityManager->getConnection(), [
+                            $transaction,
+                            ...array_column($this->confirmedTransactions[$entityManagerId] ?? [], 0),
+                        ]);
+                    }
+
+                    // a listener of the audit events may flush again: its entries are written in the same pass
+                    for ($batch = $transaction; $batch instanceof Transaction; $batch = $this->nextConfirmedTransaction($entityManagerId)) {
+                        $chainHeads?->addTransaction($batch->getTransactionId());
+                        $hasEntries = $hasEntries || !$this->isEmpty($batch);
+                        $this->provider->getTransactionManager()->process($batch);
+                    }
+
+                    $chainHeads?->save();
+                } finally {
+                    // a listener may have committed another transaction while this one is processed
+                    $this->provider->useInsertBuffer($previousBuffer);
+                    $this->provider->useChainHeads($previousChainHeads);
+                    unset($this->runningFlushers[$entityManagerId], $this->confirmedTransactions[$entityManagerId], $this->flushers[$entityManagerId]);
+                    if ($hasEntries) {
+                        $this->addRollbackHandler($driver, $entityManager, $transaction->getTransactionId());
+                    }
+
+                    $transaction->reset();
+                }
+            };
+            $driver->addFlusher($this->flushers[$entityManagerId]);
+        }
     }
 
     private function auditorDriver(EntityManagerInterface $entityManager): ?AuditorDriver

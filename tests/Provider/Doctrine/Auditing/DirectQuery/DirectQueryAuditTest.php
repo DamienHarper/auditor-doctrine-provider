@@ -1,0 +1,307 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
+
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\UnauditableQueryException;
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
+use Doctrine\DBAL\Connection;
+use Doctrine\ORM\EntityManagerInterface;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
+
+/**
+ * `direct_queries: 'audit'`.
+ *
+ * @internal
+ */
+#[Small]
+final class DirectQueryAuditTest extends TestCase
+{
+    use BlogSchemaSetupTrait;
+
+    /** @var array<string, mixed> */
+    private array $options = [];
+
+    /** @var list<array{string, array<string, mixed>}> */
+    private array $logs = [];
+
+    /** @var null|array<string, int> last id of each audit table after the seeding */
+    private ?array $seeded = null;
+
+    public function testADqlUpdateIsAudited(): void
+    {
+        $this->entityManager()->createQuery('UPDATE '.Post::class.' p SET p.title = :title WHERE p.id = :id')
+            ->setParameter('title', 'Changed')
+            ->setParameter('id', 1)
+            ->execute()
+        ;
+
+        $entries = $this->newEntries('post_audit');
+        $this->assertCount(1, $entries);
+        $this->assertSame('update', $entries[0]['type']);
+        $this->assertSame('1', (string) $entries[0]['object_id']);
+        $this->assertTrue($entries[0]['diffs']['direct']);
+        $this->assertSame(['new' => 'Changed', 'old' => 'First post'], $entries[0]['diffs']['changes']['title']);
+        $this->assertSame(Post::class, $entries[0]['diffs']['source']['class']);
+        $this->assertSame('Changed', $entries[0]['diffs']['source']['label'], 'The label is the one of the new state.');
+        $this->assertSame('1.2.3.4', $entries[0]['blame']['ip'], 'The blame is the one of a flush.');
+    }
+
+    public function testEachRowChangedGetsAnEntry(): void
+    {
+        $this->connection()->executeStatement("UPDATE post SET body = 'Same body for all' WHERE id IN (?, ?, ?)", [1, 2, 3]);
+
+        $entries = $this->newEntries('post_audit');
+        $this->assertCount(3, $entries);
+        $this->assertSame(['1', '2', '3'], $this->sorted(array_map(static fn (array $entry): string => (string) $entry['object_id'], $entries)));
+        $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')), 'One transaction.');
+    }
+
+    public function testRowsLeftUnchangedGetNoEntry(): void
+    {
+        $title = $this->connection()->fetchOne('SELECT title FROM post WHERE id = 1');
+        $this->connection()->executeStatement('UPDATE post SET title = ? WHERE id = 1', [$title]);
+        $this->connection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 0");
+
+        $this->assertSame([], $this->newEntries('post_audit'));
+    }
+
+    public function testADeleteIsAudited(): void
+    {
+        $comment = $this->connection()->quoteSingleIdentifier('comment');
+        $this->connection()->executeStatement('DELETE FROM '.$comment.' WHERE id = ?', [1]);
+
+        $entries = $this->newEntries('comment_audit');
+        $this->assertCount(1, $entries);
+        $this->assertSame('remove', $entries[0]['type']);
+        $this->assertSame('1', (string) $entries[0]['object_id']);
+        $this->assertTrue($entries[0]['diffs']['direct']);
+        $this->assertSame(Comment::class, $entries[0]['diffs']['source']['class']);
+        $this->assertFalse($this->connection()->fetchOne('SELECT id FROM '.$comment.' WHERE id = 1'));
+    }
+
+    public function testAChangedAssociationIsAudited(): void
+    {
+        $this->connection()->executeStatement('UPDATE post SET author_id = ? WHERE id = 1', [2]);
+
+        $entries = $this->newEntries('post_audit');
+        $this->assertCount(1, $entries);
+        $author = $entries[0]['diffs']['changes']['author'];
+        $this->assertSame(Author::class, $author['old']['class']);
+        $this->assertSame(1, (int) $author['old']['id']);
+        $this->assertSame(2, (int) $author['new']['id']);
+        $this->assertSame('Chuck Norris', $author['new']['label']);
+    }
+
+    public function testTheEntriesOfARolledBackTransactionAreNotWritten(): void
+    {
+        $connection = $this->connection();
+        $connection->beginTransaction();
+        $connection->executeStatement("UPDATE post SET title = 'rolled back' WHERE id = 1");
+        $connection->rollBack();
+
+        $this->assertSame([], $this->newEntries('post_audit'));
+        $this->assertSame('First post', $connection->fetchOne('SELECT title FROM post WHERE id = 1'));
+    }
+
+    public function testTheEntriesOfASavepointRolledBackAreNotWritten(): void
+    {
+        $connection = $this->connection();
+        $connection->beginTransaction();
+        $connection->executeStatement("UPDATE post SET title = 'kept' WHERE id = 1");
+        $connection->beginTransaction();
+        $connection->executeStatement("UPDATE post SET title = 'rolled back' WHERE id = 2");
+        $connection->rollBack();
+        $connection->commit();
+
+        $entries = $this->newEntries('post_audit');
+        $this->assertCount(1, $entries);
+        $this->assertSame('1', (string) $entries[0]['object_id']);
+    }
+
+    public function testAFlushAndADirectQueryShareTheTransaction(): void
+    {
+        $entityManager = $this->entityManager();
+        $entityManager->wrapInTransaction(static function (EntityManagerInterface $entityManager): void {
+            $post = $entityManager->find(Post::class, 2);
+            self::assertInstanceOf(Post::class, $post);
+            $post->setTitle('By the unit of work');
+            $entityManager->flush();
+
+            $entityManager->getConnection()->executeStatement("UPDATE post SET title = 'Direct' WHERE id = 1");
+        });
+
+        $entries = $this->newEntries('post_audit');
+        $this->assertCount(2, $entries);
+        $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
+        $this->assertSame([false, true], $this->sorted(array_map(static fn (array $entry): bool => $entry['diffs']['direct'] ?? false, $entries)));
+    }
+
+    public function testAStatementOverTheLimitIsRefused(): void
+    {
+        $this->rebuild(['direct_queries_max_rows' => 2]);
+
+        try {
+            $this->connection()->executeStatement("UPDATE post SET title = 'x'");
+            $this->fail('The statement is refused.');
+        } catch (UnauditableQueryException $exception) {
+            $this->assertSame('post', $exception->table);
+            $this->assertSame([Post::class], $exception->entities);
+            $this->assertStringContainsString('more than 2 rows', $exception->getMessage());
+        }
+
+        $this->assertSame([], $this->newEntries('post_audit'));
+        $this->assertSame(0, (int) $this->connection()->fetchOne("SELECT COUNT(*) FROM post WHERE title = 'x'"), 'Nothing is written.');
+    }
+
+    public function testAStatementOverTheLimitRunsWithoutAuditWithLog(): void
+    {
+        $this->rebuild(['direct_queries_max_rows' => 2, 'direct_queries_unsupported' => Configuration::DIRECT_QUERIES_UNSUPPORTED_LOG]);
+
+        $this->connection()->executeStatement("UPDATE post SET title = 'x'");
+
+        $this->assertSame([], $this->newEntries('post_audit'));
+        $this->assertGreaterThan(2, (int) $this->connection()->fetchOne("SELECT COUNT(*) FROM post WHERE title = 'x'"));
+        $this->assertCount(1, $this->logs);
+        $this->assertStringContainsString('cannot be audited', $this->logs[0][0]);
+        $this->assertStringContainsString('more than 2 rows', $this->logs[0][1]['reason']);
+    }
+
+    public function testUnsupportedStatementsAreRefused(): void
+    {
+        foreach ([
+            'UPDATE post SET id = 100 WHERE id = 1',
+            'UPDATE post SET title = (SELECT fullname FROM author WHERE author.id = post.author_id); UPDATE author SET fullname = fullname',
+            'TRUNCATE post',
+        ] as $sql) {
+            try {
+                $this->connection()->executeStatement($sql);
+                $this->fail('Refused: '.$sql);
+            } catch (UnauditableQueryException $exception) {
+                $this->assertSame('post', $exception->table, $sql);
+            }
+        }
+
+        $this->assertSame('First post', $this->connection()->fetchOne('SELECT title FROM post WHERE id = 1'));
+    }
+
+    public function testTheEntriesJoinTheHashChain(): void
+    {
+        $this->rebuild(['integrity' => true]);
+
+        $this->connection()->executeStatement("UPDATE post SET title = 'Chained' WHERE id = 1");
+        $this->connection()->executeStatement('DELETE FROM '.$this->connection()->quoteSingleIdentifier('comment').' WHERE id = 1');
+
+        $this->assertCount(1, $this->newEntries('post_audit'));
+        $manager = new IntegrityManager($this->provider);
+        foreach (['post_audit', 'comment_audit'] as $auditTable) {
+            $report = $manager->verify($auditTable);
+            $this->assertTrue($report->isValid(), $auditTable.': '.json_encode($report->toArray()));
+        }
+    }
+
+    public function testAFullSnapshotIsTakenOnRemove(): void
+    {
+        $this->rebuild(['full_snapshot_on_remove' => true]);
+
+        $this->connection()->executeStatement('DELETE FROM '.$this->connection()->quoteSingleIdentifier('comment').' WHERE id = 1');
+
+        $changes = $this->newEntries('comment_audit')[0]['diffs']['changes'];
+        $this->assertSame(['new' => null, 'old' => 'First comment about post #1'], $changes['body']);
+        $this->assertSame(['new' => null, 'old' => 'Dark Vador'], $changes['author']);
+    }
+
+    public function testNothingIsRecordedForEntitiesNotAudited(): void
+    {
+        $this->provider->getConfiguration()->disableAuditFor(Post::class);
+        $this->connection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 1");
+        $this->provider->getConfiguration()->enableAuditFor(Post::class);
+
+        $this->assertSame([], $this->newEntries('post_audit'));
+    }
+
+    private function createAndInitDoctrineProvider(): void
+    {
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration([
+            'direct_queries' => Configuration::DIRECT_QUERIES_AUDIT,
+        ] + $this->options));
+
+        $this->provider->setLogger(new class($this->logs) extends AbstractLogger {
+            /**
+             * @param list<array{string, array<string, mixed>}> $logs
+             */
+            public function __construct(private array &$logs) {}
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                $this->logs[] = [(string) $message, $context];
+            }
+        });
+    }
+
+    /**
+     * Builds the provider again with other options.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function rebuild(array $options): void
+    {
+        $this->options = $options;
+        $this->seeded = null;
+        $this->tearDown();
+        $this->setUp();
+    }
+
+    private function entityManager(): EntityManagerInterface
+    {
+        $entityManager = $this->provider->getAuditingServiceForEntity(Post::class)->getEntityManager();
+        foreach (['post_audit', 'comment_audit'] as $auditTable) {
+            $this->seeded[$auditTable] ??= (int) $entityManager->getConnection()->fetchOne('SELECT MAX(id) FROM '.$auditTable);
+        }
+
+        return $entityManager;
+    }
+
+    private function connection(): Connection
+    {
+        return $this->entityManager()->getConnection();
+    }
+
+    /**
+     * Entries written after the seeding, with their decoded diffs and blame.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function newEntries(string $auditTable): array
+    {
+        $this->assertNotNull($this->seeded, 'The test reads the entity manager before it changes anything.');
+        $rows = $this->connection()->fetchAllAssociative('SELECT * FROM '.$auditTable.' WHERE id > ? ORDER BY id', [$this->seeded[$auditTable]]);
+
+        return array_map(static function (array $row): array {
+            $row['diffs'] = json_decode((string) $row['diffs'], true);
+            $row['blame'] = json_decode((string) $row['blame'], true);
+
+            return $row;
+        }, $rows);
+    }
+
+    /**
+     * @param list<bool|string> $values
+     *
+     * @return list<bool|string>
+     */
+    private function sorted(array $values): array
+    {
+        sort($values);
+
+        return $values;
+    }
+}

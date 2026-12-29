@@ -9,9 +9,12 @@ use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditorTest;
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
 
@@ -20,7 +23,12 @@ use Doctrine\ORM\Mapping\ClassMetadata;
  * ("direct queries": DQL, the query builder of DBAL, SQL run on the connection), which the unit of work never sees.
  *
  * With `direct_queries: 'warn'`, each such statement is reported by a warning on the logger of the provider, before
- * it runs.
+ * it runs. With `'audit'`, the rows it is about to change are read first, with its own condition (and locked,
+ * `SELECT … FOR UPDATE`, where the platform has it), then it runs, then the rows of an UPDATE are read again by
+ * identifier. Each row changed gives an entry, built by the code of the flush from a copy of the entity filled with
+ * the row (never managed by the entity manager), marked `"direct": true` and written when the database transaction
+ * is committed. A statement run outside of a transaction runs in one, so that it is not committed without its
+ * entries.
  *
  * @internal
  *
@@ -28,12 +36,28 @@ use Doctrine\ORM\Mapping\ClassMetadata;
  */
 final class DirectQueryAuditor
 {
+    /** Identifiers per statement when the rows of an UPDATE are read again. */
+    private const int CHUNK_SIZE = 500;
+
+    /** Statements kept once read. */
+    private const int CACHE_SIZE = 100;
+
     /**
      * Per connection of the driver: the connection of its entity manager, and the audited entities by table.
      *
      * @var \WeakMap<AuditorConnection, array{string, ?Connection, array<string, array{EntityManagerInterface, list<ClassMetadata<object>>}>}>
      */
     private \WeakMap $tables;
+
+    /**
+     * Statements read, by SQL and platform kind (the same statements come back: prepared statements, loops).
+     *
+     * @var array<string, ?SqlStatement>
+     */
+    private array $statements = [];
+
+    /** @var array<string, string> the statements of the warnings, without their literals */
+    private array $redacted = [];
 
     public function __construct(private readonly DoctrineProvider $provider)
     {
@@ -62,7 +86,7 @@ final class DirectQueryAuditor
             return null;
         }
 
-        $statement = SqlStatement::parse($sql, $connection->getDatabasePlatform() instanceof AbstractMySQLPlatform);
+        $statement = $this->parse($sql, $connection->getDatabasePlatform() instanceof AbstractMySQLPlatform);
         if (!$statement instanceof SqlStatement) {
             return null;
         }
@@ -94,15 +118,20 @@ final class DirectQueryAuditor
     public function run(DirectWrite $write, \Closure $execute, array $parameters = [], array $types = []): mixed
     {
         $entities = array_values(array_filter($write->entityNames(), $this->provider->isAudited(...)));
-        if ([] === $entities || Configuration::DIRECT_QUERIES_WARN !== $this->configuration()->getDirectQueries()) {
+        $mode = $this->configuration()->getDirectQueries();
+        if ([] === $entities || Configuration::DIRECT_QUERIES_IGNORE === $mode) {
             return $execute();
+        }
+
+        if (Configuration::DIRECT_QUERIES_AUDIT === $mode) {
+            return $this->audit($write, $entities, $execute, $parameters, $types);
         }
 
         $this->provider->getLogger()->warning('A direct {type} statement on "{table}" changes {entities} outside of a flush: its changes are not audited.', [
             'type' => mb_strtoupper($write->statement->kind),
             'table' => $write->table,
             'entities' => implode(', ', $entities),
-            'sql' => SqlStatement::redact($write->sql, $write->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform),
+            'sql' => $this->redact($write),
         ]);
 
         return $execute();
@@ -114,6 +143,265 @@ final class DirectQueryAuditor
     public function reset(): void
     {
         $this->tables = new \WeakMap();
+        $this->statements = [];
+        $this->redacted = [];
+    }
+
+    /**
+     * Runs the statement and records its changes.
+     *
+     * @template T
+     *
+     * @param list<class-string>               $entities   the audited entities of the table
+     * @param \Closure(): T                    $execute
+     * @param array<int|string, mixed>         $parameters
+     * @param array<int|string, ParameterType> $types
+     *
+     * @return T
+     */
+    private function audit(DirectWrite $write, array $entities, \Closure $execute, array $parameters, array $types): mixed
+    {
+        $unsupported = $write->unsupported ?? $this->unsupported($write);
+        if (null !== $unsupported) {
+            $this->refuse($write, $entities, $unsupported);
+
+            return $execute();
+        }
+
+        $connection = $write->connection;
+        $isOwnTransaction = !$connection->isTransactionActive();
+        if ($isOwnTransaction) {
+            $connection->beginTransaction();
+        }
+
+        try {
+            $result = $this->recordChanges($write, $entities, $execute, $parameters, $types);
+            if ($isOwnTransaction) {
+                $connection->commit();
+            }
+        } catch (\Throwable $throwable) {
+            if ($isOwnTransaction && $connection->isTransactionActive()) {
+                try {
+                    $connection->rollBack();
+                } catch (\Throwable) {
+                    // the failure of the statement or of its audit is the one to report
+                }
+            }
+
+            throw $throwable;
+        }
+
+        return $result;
+    }
+
+    /**
+     * @template T
+     *
+     * @param list<class-string>               $entities
+     * @param \Closure(): T                    $execute
+     * @param array<int|string, mixed>         $parameters
+     * @param array<int|string, ParameterType> $types
+     *
+     * @return T
+     */
+    private function recordChanges(DirectWrite $write, array $entities, \Closure $execute, array $parameters, array $types): mixed
+    {
+        $statement = $write->statement;
+        $rows = new RowHydrator($write->entityManager, $write->classes[0]);
+        $maxRows = $this->configuration()->getDirectQueriesMaxRows();
+
+        $before = $this->selectRows($write, $rows, $parameters, $types, $maxRows + 1);
+        if (\count($before) > $maxRows) {
+            $this->refuse($write, $entities, \sprintf('it changes more than %d rows ("direct_queries_max_rows" option)', $maxRows));
+
+            return $execute();
+        }
+
+        $result = $execute();
+        if ([] === $before) {
+            return $result;
+        }
+
+        $after = SqlStatement::UPDATE === $statement->kind ? $this->reselectRows($write, $rows, array_keys($before)) : [];
+
+        $updates = [];
+        $removals = [];
+        foreach ($before as $key => $row) {
+            $meta = $rows->classOf($row);
+            if (!$meta instanceof ClassMetadata || !\in_array($meta->getName(), $entities, true)) {
+                continue;
+            }
+
+            if (SqlStatement::DELETE === $statement->kind) {
+                $removals[] = [$rows->hydrate($meta, $row), $rows->identifier($meta, $row)];
+
+                continue;
+            }
+
+            // a row deleted meanwhile (by a trigger) has no new state to tell
+            if (isset($after[$key])) {
+                $changeset = $rows->changeset($meta, $row, $after[$key]);
+                if ([] !== $changeset) {
+                    $updates[] = [$rows->hydrate($meta, $after[$key]), $changeset];
+                }
+            }
+        }
+
+        if ([] !== $updates || [] !== $removals) {
+            $this->provider->getDoctrineSubscriber()->addDirectChanges($write->entityManager, $updates, $removals);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Rows the statement is about to change, by identifier, locked until the end of the transaction where the
+     * platform supports it: at most $limit.
+     *
+     * @param array<int|string, mixed>         $parameters
+     * @param array<int|string, ParameterType> $types
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function selectRows(DirectWrite $write, RowHydrator $rows, array $parameters, array $types, int $limit): array
+    {
+        $statement = $write->statement;
+        $connection = $write->connection;
+        $platform = $connection->getDatabasePlatform();
+        $sql = 'SELECT '.($statement->alias ?? $statement->tableSql).'.* FROM '.$statement->tableSql.(null === $statement->alias ? '' : ' '.$statement->alias);
+        if (null !== $statement->where) {
+            $sql .= ' WHERE '.$statement->where;
+        }
+
+        // its own ORDER BY and LIMIT (MySQL, MariaDB, SQLite) select the same rows
+        $sql = null !== $statement->tail ? $sql.' '.$statement->tail : $platform->modifyLimitQuery($sql, $limit);
+
+        // SQLite locks the whole database for writing, SQL Server takes a table hint instead (not supported)
+        if (!$platform instanceof SQLitePlatform && !$platform instanceof SQLServerPlatform) {
+            $sql .= ' FOR UPDATE';
+        }
+
+        [$values, $valueTypes] = $this->whereParameters($statement, $parameters, $types);
+        $result = $connection->executeQuery($sql, $values, $valueTypes);
+
+        $selected = [];
+        while (false !== ($row = $result->fetchAssociative())) {
+            $row = array_change_key_case($row, CASE_LOWER);
+            $selected[$rows->key($row)] = $row;
+            if (\count($selected) >= $limit) {
+                break;
+            }
+        }
+
+        $result->free();
+
+        return $selected;
+    }
+
+    /**
+     * Rows changed by an UPDATE, read again by identifier.
+     *
+     * @param list<string> $keys
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function reselectRows(DirectWrite $write, RowHydrator $rows, array $keys): array
+    {
+        $connection = $write->connection;
+        $table = $write->statement->tableSql;
+        $identifier = $connection->quoteSingleIdentifier($rows->identifierColumn());
+        $selected = [];
+        foreach (array_chunk($keys, self::CHUNK_SIZE) as $chunk) {
+            $result = $connection->executeQuery(
+                'SELECT * FROM '.$table.' WHERE '.$identifier.' IN (?)',
+                [$chunk],
+                [ArrayParameterType::STRING],
+            );
+            while (false !== ($row = $result->fetchAssociative())) {
+                $row = array_change_key_case($row, CASE_LOWER);
+                $selected[$rows->key($row)] = $row;
+            }
+
+            $result->free();
+        }
+
+        return $selected;
+    }
+
+    /**
+     * Values and types of the parameters of the WHERE clause (and of ORDER BY and LIMIT), as the SELECT binds them.
+     *
+     * @param array<int|string, mixed>         $parameters
+     * @param array<int|string, ParameterType> $types
+     *
+     * @return array{array<int|string, mixed>, array<int|string, ParameterType>}
+     */
+    private function whereParameters(SqlStatement $statement, array $parameters, array $types): array
+    {
+        $values = [];
+        $valueTypes = [];
+        foreach ($statement->whereParameters as $parameter) {
+            if (\is_int($parameter)) {
+                $values[] = $parameters[$parameter] ?? null;
+                $valueTypes[] = $types[$parameter] ?? ParameterType::STRING;
+            } else {
+                $values[$parameter] = $parameters[$parameter] ?? null;
+                $valueTypes[$parameter] = $types[$parameter] ?? ParameterType::STRING;
+            }
+        }
+
+        return [$values, $valueTypes];
+    }
+
+    /**
+     * Why the changes of a statement that could be read cannot be audited, null when they can.
+     */
+    private function unsupported(DirectWrite $write): ?string
+    {
+        $meta = $write->classes[0];
+        if ($meta->isInheritanceTypeJoined()) {
+            return 'the entity uses class table inheritance (JOINED): its rows span several tables';
+        }
+
+        if ($meta->isIdentifierComposite) {
+            return 'the entity has a composite identifier';
+        }
+
+        $identifier = mb_strtolower($meta->getSingleIdentifierColumnName());
+        $discriminator = null === $meta->discriminatorColumn ? null : mb_strtolower($meta->discriminatorColumn->name);
+        foreach ($write->statement->assignedColumns as $column) {
+            if ($column === $identifier) {
+                return 'it changes the identifier of the rows';
+            }
+
+            if ($column === $discriminator) {
+                return 'it changes the discriminator of the rows';
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Refuses a statement that cannot be audited, or reports it when the `direct_queries_unsupported` option is "log".
+     *
+     * @param list<class-string> $entities
+     *
+     * @throws UnauditableQueryException
+     */
+    private function refuse(DirectWrite $write, array $entities, string $reason): void
+    {
+        if (Configuration::DIRECT_QUERIES_UNSUPPORTED_THROW === $this->configuration()->getDirectQueriesUnsupported()) {
+            throw new UnauditableQueryException($write->table, $entities, $reason);
+        }
+
+        $this->provider->getLogger()->warning('A direct {type} statement on "{table}" changes {entities} outside of a flush and cannot be audited ({reason}): it runs without audit.', [
+            'type' => mb_strtoupper($write->statement->kind),
+            'table' => $write->table,
+            'entities' => implode(', ', $entities),
+            'reason' => $reason,
+            'sql' => $this->redact($write),
+        ]);
     }
 
     /**
@@ -200,6 +488,30 @@ final class DirectQueryAuditor
                 $tables[$name][1][] = $meta;
             }
         }
+    }
+
+    private function parse(string $sql, bool $backslashEscapes): ?SqlStatement
+    {
+        $key = ($backslashEscapes ? '1' : '0').$sql;
+        if (\array_key_exists($key, $this->statements)) {
+            return $this->statements[$key];
+        }
+
+        if (\count($this->statements) >= self::CACHE_SIZE) {
+            // the oldest statement read goes first
+            unset($this->statements[array_key_first($this->statements)]);
+        }
+
+        return $this->statements[$key] = SqlStatement::parse($sql, $backslashEscapes);
+    }
+
+    private function redact(DirectWrite $write): string
+    {
+        if (!isset($this->redacted[$write->sql]) && \count($this->redacted) >= self::CACHE_SIZE) {
+            unset($this->redacted[array_key_first($this->redacted)]);
+        }
+
+        return $this->redacted[$write->sql] ??= SqlStatement::redact($write->sql, $write->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform);
     }
 
     private function configuration(): Configuration

@@ -1,10 +1,10 @@
 ---
-description: "UPDATE and DELETE statements run outside of a flush (DQL, DBAL, raw SQL) on the tables of the audited entities: how the provider tells them apart, the direct_queries option, its limits and its cost."
+description: "UPDATE and DELETE statements run outside of a flush (DQL, DBAL, raw SQL) on the tables of the audited entities: how the provider reports or audits them, the direct_queries options, their limits and their measured cost."
 ---
 
 # Direct queries
 
-> **Know when an `UPDATE` or a `DELETE` changes audited entities behind the back of the unit of work**
+> **Report or audit the `UPDATE` and `DELETE` statements that change audited entities behind the back of the unit of work**
 
 The provider audits what the unit of work of Doctrine sees: the entities changed, persisted and removed before a
 `flush()`. A statement that changes their rows without the unit of work is not audited:
@@ -20,7 +20,7 @@ $connection->executeStatement('DELETE FROM post WHERE created_at < ?', [$date]);
 ```
 
 These are **direct queries**. With the `direct_queries` option, the DBAL middleware of the provider, which already
-sees every statement of the connection, looks for them and reports each one.
+sees every statement of the connection, looks for them, and reports each one or audits the rows it changes.
 
 ## ⚙️ The `direct_queries` option
 
@@ -28,14 +28,22 @@ sees every statement of the connection, looks for them and reports each one.
 |----------------------|--------------------------------------------------------------------|
 | `'ignore'` (default) | nothing: the statements are not looked at                          |
 | `'warn'`             | a `warning` is logged before the statement runs                    |
+| `'audit'`            | each row it changes gets an entry, as if a flush had changed it    |
 
 ```php
 use DH\Auditor\Provider\Doctrine\Configuration;
 
 $configuration = new Configuration([
-    'direct_queries' => 'warn',
+    'direct_queries' => 'audit',
+    'direct_queries_max_rows' => 1000,          // default
+    'direct_queries_unsupported' => 'throw',    // default; 'log' runs such a statement without audit
 ]);
 ```
+
+| Option                       | Default   | Used with `'audit'`                                                                                          |
+|------------------------------|-----------|--------------------------------------------------------------------------------------------------------------|
+| `direct_queries_max_rows`    | `1000`    | rows a statement may change; above, the statement [cannot be audited](#-statements-that-cannot-be-audited)    |
+| `direct_queries_unsupported` | `'throw'` | `'throw'`: a statement that cannot be audited is refused before it runs; `'log'`: it runs without audit and a `warning` is logged |
 
 The `AuditorMiddleware` must be configured on the connection (it already must be for anything to be audited), and the
 connection must be the one of an auditing entity manager.
@@ -57,7 +65,62 @@ A direct {type} statement on "{table}" changes {entities} outside of a flush: it
 | `sql`       | the statement, with `?` for its literals (strings, numbers) and without its comments; the values bound to it are not logged |
 
 Use it to find the code that changes audited data without the unit of work, before deciding whether to rewrite it
-with `persist()` and `flush()`, or to accept that it is not audited.
+with `persist()` and `flush()`, to audit it (`'audit'`), or to accept that it is not audited.
+
+## 📝 Auditing the changes
+
+With `'audit'`, a direct query on the table of an audited entity runs in four steps:
+
+1. the rows it is about to change are read, with its own condition (`SELECT … WHERE <its WHERE> FOR UPDATE`, with its
+   `ORDER BY` and `LIMIT` on MySQL, MariaDB and SQLite), and locked until the end of the transaction (no `FOR UPDATE` on
+   SQLite, which locks the whole database for writing);
+2. the statement runs;
+3. for an `UPDATE`, the rows are read again by identifier (500 per statement);
+4. each row changed gives an `update` (the columns whose value changed) or a `remove` entry, written with the entries
+   of the flushes when the database transaction is committed.
+
+The entries are those a flush would write: same diff format, labels (`entity_label_resolver`, `__toString()`,
+`#[DiffLabel]`), masks, ignored and allowlisted properties, roots, `full_snapshot_on_remove`, blame and blame context,
+`extra_data`, integrity chain and `batch_size`. They are marked in their diffs:
+
+```json
+{"source": {"id": 1, "class": "App\\Entity\\Post", "label": "New title", "table": "post"},
+ "changes": {"title": {"old": "Old title", "new": "New title"}},
+ "direct": true}
+```
+
+`Entry::isDirect()` (auditor 5.4) tells them apart, as `Entry::isSnapshot()` tells the snapshots.
+
+**Transactions.** A statement run outside of a transaction runs in one, opened and committed around it, so that its
+changes are never committed without their entries. Inside a transaction, its entries share the transaction id of the
+flushes of that transaction, and are dropped if the transaction, or a savepoint created before the statement, is
+rolled back.
+
+**The objects described.** The code of the flush describes objects: each row is turned into a new object of its
+entity (the class its discriminator names in a single table inheritance), never managed by the entity manager, filled
+with the columns of the row converted by the types of the mapping. Its owning to-one associations are references of
+the entity manager (a label read through them loads the target), its to-many associations are empty collections, and
+its properties without mapping keep their default. A label resolver, a `__toString()` or a root resolver that reads a
+collection or an unmapped property sees that.
+
+## 🚫 Statements that cannot be audited
+
+These statements are refused before they run (`UnauditableQueryException`, nothing is written) with
+`direct_queries_unsupported: 'throw'`, or run without audit, with a `warning` on the logger, with `'log'`:
+
+- a statement that changes more than `direct_queries_max_rows` rows (counted by the first read, limited to that
+  number plus one);
+- a statement on the tables of a class table inheritance (`JOINED`), whose rows span several tables (a DQL `UPDATE` or
+  `DELETE` of such an entity is one of them: the ORM runs it through a temporary table);
+- a statement on an entity with a composite identifier;
+- an `UPDATE` that changes the identifier or the discriminator of the rows;
+- the statements that are not read further: several tables (MySQL multi-table `UPDATE` and `DELETE`), `UPDATE … FROM`,
+  `DELETE … USING`, a CTE (`WITH …`), several statements in one string, `TRUNCATE`, a row assignment
+  (`SET (a, b) = …`), a table name that cannot be read.
+
+To run such a statement on purpose, disable auditing for its entities first
+(`$provider->getConfiguration()->disableAuditFor(Post::class)`, or `Auditor::disableAuditing()`), and enable it back
+afterwards.
 
 ## 🔎 What is reported
 
@@ -82,7 +145,7 @@ One statement of a flush is reported: the `DELETE … WHERE <foreign key> = ?` t
 `orphanRemoval` is replaced by another one (`$bundle->setItems(new ArrayCollection())`). It deletes the elements of the
 former collection without removing them from the unit of work, so they get no `remove` entry: it is a direct query.
 
-## ⚠️ Limits
+## ⚠️ Limits of the detection
 
 - **Statements not run through the connection are not seen**: SQL run on another connection (one without the
   middleware, or of an entity manager that does not audit), by a database client, a stored procedure (`CALL`), a
@@ -101,8 +164,32 @@ former collection without removing them from the unit of work, so they get no `r
 - **The warning comes before the statement runs**: it is logged even when the statement fails or changes no row, and
   it does not say how many rows changed.
 - **Doctrine Migrations and the purgers of Doctrine Fixtures** run their statements on the same connection: a
-  migration that updates an audited table, or a purge of the database (`DELETE FROM` each table), is reported.
+  migration that updates an audited table, or a purge of the database (`DELETE FROM` each table), is reported; with
+  `'audit'`, it is audited, or refused when it changes more than `direct_queries_max_rows` rows (a purge of a large
+  table, a `TRUNCATE`). Disable auditing around them, or use `'log'`.
 - **Several entity managers on one connection**: the table is told under the entity manager registered first.
+
+## ⚠️ Limits of the audit
+
+- **Rows changed by another transaction between the read and the statement.** The rows read first are locked
+  (`FOR UPDATE`), but a row that starts matching the condition in between (inserted, or changed, by a transaction
+  committed meanwhile) can be changed by the statement without entry: under `READ COMMITTED` (the default of
+  PostgreSQL), the statement sees it, the read did not. MySQL and MariaDB under `REPEATABLE READ` lock the ranges read
+  (next-key locks) when the condition uses an index. SQLite allows one writer at a time, but the first read does not
+  take the write lock. SQL Server is not locked at all (no `FOR UPDATE`).
+- **An `ORDER BY … LIMIT` without a total order** (MySQL, MariaDB, SQLite) may select other rows in the read than in
+  the statement: order by a unique column.
+- **Changes made by the database itself** are not seen: triggers, `ON UPDATE CURRENT_TIMESTAMP` columns (they are
+  read again for an `UPDATE`, so a changed value does show, but as a change of the statement), foreign keys
+  `ON DELETE CASCADE` / `ON UPDATE CASCADE` on the rows of other tables.
+- **A replaced collection with `orphanRemoval`** whose elements are also removed explicitly in the same flush gets
+  two `remove` entries for those elements: one from the unit of work, one from the `DELETE` of the collection.
+- **Values compared as read**: a column whose value is written again unchanged gives no entry, a column whose stored
+  form changes without its PHP value changing (trailing spaces of a `CHAR`, a float rounded by the database) gives one.
+- **One `SELECT` per to-one target to label**, as for a flush: a target not loaded in the entity manager is read when
+  its label is needed (`entity_label_resolver`, `__toString()`).
+- **Memory**: the rows read (two copies for an `UPDATE`) and their objects are kept until the statement is described,
+  which is what `direct_queries_max_rows` bounds.
 
 ## ⏱️ Cost
 
@@ -111,5 +198,34 @@ With `'ignore'` (the default), nothing is looked at. Otherwise:
 - every statement prepared or run on the connection costs a test of its first letter (after its comments);
 - an `UPDATE` or a `DELETE` costs a look at the call stack (30 frames at most), which tells the statements of a
   flush; nothing more is done for them;
-- a direct query is cut into tokens, then its table is looked up among the tables of the audited entities, computed
-  once per connection and set of audited entities.
+- a direct query is cut into tokens (once per SQL string, the last 100 are kept), then its table is looked up among
+  the tables of the audited entities, computed once per connection and set of audited entities;
+- with `'audit'`, a direct query on an audited table costs one `SELECT` (two for an `UPDATE`), plus the entries, as
+  for a flush.
+
+Measured with `benchmarks/DirectQueryBench.php` (`composer bench:direct-queries`), 500 posts, `batch_size: 'auto'`,
+PHP 8.4, median of 5 iterations, in a cloud container (MySQL 8.4 and PostgreSQL 17 in Docker on the same host, a noisy
+machine: ±10 to 20 %):
+
+| Scenario (500 rows)                              | Mode     | SQLite (memory) | MySQL 8.4 | PostgreSQL 17 |
+|--------------------------------------------------|----------|----------------:|----------:|--------------:|
+| one DQL `UPDATE` of the 500 posts                | `ignore` |          10.9 ms |   14.0 ms |       11.6 ms |
+|                                                  | `warn`   |          10.8 ms |   13.4 ms |       11.3 ms |
+|                                                  | `audit`  |          26.9 ms |   59.8 ms |       55.5 ms |
+| one DQL `DELETE` of the 500 posts                | `ignore` |           7.6 ms |   12.3 ms |       34.9 ms |
+|                                                  | `warn`   |           7.7 ms |   12.2 ms |       33.8 ms |
+|                                                  | `audit`  |          20.9 ms |   43.1 ms |       76.0 ms |
+| 500 single-row `UPDATE` statements, one transaction | `ignore` |        2.2 ms |   90.4 ms |       93.8 ms |
+|                                                  | `warn`   |           5.7 ms |  106.4 ms |      137.9 ms |
+|                                                  | `audit`  |          74.7 ms |  359.9 ms |      489.7 ms |
+| a flush of the 500 posts changed                 | `ignore` |          21.5 ms |  119.1 ms |      143.3 ms |
+|                                                  | `warn`   |          23.6 ms |  137.2 ms |      142.2 ms |
+|                                                  | `audit`  |          22.6 ms |  133.4 ms |      168.5 ms |
+
+- **Auditing a bulk statement** costs about 0.03 ms per row on SQLite and 0.1 ms per row on MySQL and PostgreSQL:
+  the two reads and the multi-row `INSERT` of the entries. With `batch_size: 0` (one `INSERT` per entry), the same
+  `UPDATE` took 154 ms on MySQL and 206 ms on PostgreSQL.
+- **A single-row statement** costs 0.15 ms more on SQLite, 0.5 to 0.8 ms more on MySQL and PostgreSQL: three round
+  trips to the database (two reads, one `INSERT`) instead of one.
+- **`'warn'`** costs about 6 µs per statement on SQLite; on the servers, the differences are within the noise.
+- **The flushes** are not slower within the noise of these runs: their statements cost a look at the call stack each.
