@@ -109,7 +109,7 @@ They add to the [limits that do not depend on the provider](https://damienharper
   (`Referenced`). Such a plan is checked, then written by two flushes: the `prePersist` and `preRemove` listeners run for
   the check and for the writing, `onFlush` once for each flush, `postFlush` at the end.
 - When entities that refer to each other are deleted, a reference is emptied first (an `update` in the plan too), by a
-  query: neither the listeners nor the audit are told, the entry of the deletion follows.
+  query that neither the listeners nor the audit are told about: the entry of the deletion follows.
 - Doctrine inserts before it deletes: an action that replaced an entity by another one with the same unique value (in
   two flushes) is refused by the database, as is one that exchanged unique values.
 - Call `revert()` outside of a transaction that already read something, on MySQL and MariaDB: with their default

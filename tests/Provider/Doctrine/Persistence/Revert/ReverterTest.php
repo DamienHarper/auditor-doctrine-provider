@@ -357,6 +357,32 @@ final class ReverterTest extends TestCase
     }
 
     /**
+     * The post stays in the trash, its row does not prevent the deletion of the author.
+     */
+    public function testAPostCreatedWithItsAuthorThenPutInTheTrash(): void
+    {
+        [$author, $post, $transaction] = $this->postWithItsAuthor();
+        $this->flush(function () use ($post): void {
+            $post->setTitle('Changed since');
+            $this->entityManager()->flush();
+            $this->entityManager()->remove($post);
+        });
+        $ids = [$author->getId(), $post->getId()];
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame([], $plan->obstacles);
+        $this->assertSame(['update', 'delete'], array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
+        $this->entityManager()->clear();
+        $this->assertNotInstanceOf(Author::class, $this->entityManager()->find(Author::class, $ids[0]));
+        $row = $this->entityManager()->getConnection()->fetchAssociative('SELECT * FROM post WHERE id = ?', [$ids[1]]);
+        $this->assertIsArray($row);
+        $this->assertNull($row['author_id']);
+        $this->assertNotNull($row['deleted_at']);
+        $this->assertSame('Changed since', $row['title']);
+    }
+
+    /**
      * The plan is checked, then written by two flushes.
      */
     public function testTheListenersOfAPostCreatedWithItsAuthor(): void

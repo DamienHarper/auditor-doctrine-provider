@@ -202,7 +202,7 @@ final readonly class Reverter implements ReverterInterface
 
     /**
      * Empties the references of the entities really deleted, which refer to each other. Nothing is left of them once the
-     * plan is applied, so no listener is told.
+     * plan is applied, so no listener is told: Doctrine writes an extra update before the deletions.
      *
      * @return list<array{ClassMetadata<object>, object, string, mixed}> the former values, by entity and field
      */
@@ -216,18 +216,12 @@ final readonly class Reverter implements ReverterInterface
             }
 
             $meta = $entityManager->getClassMetadata($operation->object->class);
-            $query = $entityManager->createQueryBuilder()->update($meta->getName(), 'e');
             foreach (array_keys($operation->values) as $name) {
-                $query->set('e.'.$name, 'NULL');
-                $references[] = [$meta, $entity, $name, $meta->getFieldValue($entity, $name)];
+                $value = $meta->getFieldValue($entity, $name);
+                $references[] = [$meta, $entity, $name, $value];
+                $entityManager->getUnitOfWork()->scheduleExtraUpdate($entity, [$name => [$value, null]]);
                 $meta->setFieldValue($entity, $name, null);
             }
-
-            foreach ($meta->getIdentifierFieldNames() as $i => $id) {
-                $query->andWhere(\sprintf('e.%s = :id%d', $id, $i))->setParameter('id'.$i, $meta->getFieldValue($entity, $id), $meta->getTypeOfField($id));
-            }
-
-            $query->getQuery()->execute();
         }
 
         return $references;

@@ -33,7 +33,9 @@ final class RevertEventManager extends EventManager
         }
 
         if (Events::onFlush === $eventName && $this->afterOnFlush instanceof \Closure) {
-            ($this->afterOnFlush)();
+            // once: a listener may flush again
+            [$afterOnFlush, $this->afterOnFlush] = [$this->afterOnFlush, null];
+            $afterOnFlush();
         }
     }
 

@@ -42,6 +42,7 @@ use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Event\LoadClassMetadataEventArgs;
+use Doctrine\ORM\Event\PostFlushEventArgs;
 use Doctrine\ORM\Event\PrePersistEventArgs;
 use Doctrine\ORM\Event\PreUpdateEventArgs;
 use Doctrine\ORM\Events;
@@ -475,6 +476,18 @@ final class ReverterMappingTest extends TestCase
             $this->entityManager()->persist($first);
             $this->entityManager()->persist($second);
         }, Member::class);
+        $this->entityManager()->getEventManager()->addEventListener([Events::postFlush], new class {
+            private bool $isFlushing = false;
+
+            public function postFlush(PostFlushEventArgs $args): void
+            {
+                if (!$this->isFlushing) {
+                    $this->isFlushing = true;
+                    $args->getObjectManager()->flush();
+                    $this->isFlushing = false;
+                }
+            }
+        });
 
         $plan = new Reverter($this->provider)->plan($transaction);
         $this->assertSame(['update', 'delete', 'delete'], array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
