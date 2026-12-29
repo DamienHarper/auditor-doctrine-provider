@@ -13,6 +13,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception\CommitFailedRollbackOnly;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityNotFoundException;
 use PHPUnit\Framework\Attributes\Small;
@@ -144,6 +145,38 @@ final class DirectQueryAuditTest extends TestCase
 
         $this->assertSame([], $this->newEntries('post_audit'));
         $this->assertSame('First post', $connection->fetchOne('SELECT title FROM post WHERE id = 1'));
+    }
+
+    public function testATransactionWhoseChangesCouldNotBeRecordedCannotBeCommitted(): void
+    {
+        $fail = false;
+        $this->rebuild(['root_resolver' => static function (object $entity) use (&$fail): array {
+            if ($fail) {
+                throw new \RuntimeException('No root.');
+            }
+
+            return [];
+        }]);
+        $connection = $this->connection();
+        $connection->beginTransaction();
+        $fail = true;
+
+        try {
+            $connection->executeStatement("UPDATE post SET title = 'unaudited' WHERE id = 1");
+            $this->fail('The failure of the audit is reported.');
+        } catch (\RuntimeException $runtimeException) {
+            $this->assertSame('No root.', $runtimeException->getMessage());
+        }
+
+        try {
+            $connection->commit();
+            $this->fail('The transaction cannot be committed.');
+        } catch (CommitFailedRollbackOnly) {
+            $connection->rollBack();
+        }
+
+        $this->assertNotSame('unaudited', $connection->fetchOne('SELECT title FROM post WHERE id = 1'));
+        $this->assertSame([], $this->newEntries('post_audit'));
     }
 
     public function testTheEntriesOfASavepointRolledBackAreNotWritten(): void

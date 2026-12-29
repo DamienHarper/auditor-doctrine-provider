@@ -174,8 +174,17 @@ final class DirectQueryAuditor
             $connection->beginTransaction();
         }
 
+        $executed = false;
+        $run = static function () use ($execute, &$executed): mixed {
+            $result = $execute();
+            $executed = true;
+
+            return $result;
+        };
+
         try {
-            $result = $this->recordChanges($write, $entities, $execute, $parameters, $types);
+            /** @var T $result */
+            $result = $this->recordChanges($write, $entities, $run, $parameters, $types);
             if ($isOwnTransaction) {
                 $connection->commit();
             }
@@ -186,6 +195,10 @@ final class DirectQueryAuditor
                 } catch (\Throwable) {
                     // the failure of the statement or of its audit is the one to report
                 }
+            } elseif ($executed && $connection->isTransactionActive()) {
+                // the statement ran in the transaction of the application but its changes could not be recorded
+                // (a root resolver that throws…): the transaction can only be rolled back, never committed without them
+                $connection->setRollbackOnly();
             }
 
             throw $throwable;

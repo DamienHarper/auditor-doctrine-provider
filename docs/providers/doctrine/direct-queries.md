@@ -94,7 +94,10 @@ The entries are those a flush would write: same diff format, labels (`entity_lab
 **Transactions.** A statement run outside of a transaction runs in one, opened and committed around it, so that its
 changes are never committed without their entries. Inside a transaction, its entries share the transaction id of the
 flushes of that transaction, and are dropped if the transaction, or a savepoint created before the statement, is
-rolled back.
+rolled back. If the statement ran but its changes could not be recorded (a `root_resolver` that throws, a read that
+fails), the exception is thrown and the transaction is marked rollback-only: its `commit()` fails
+(`CommitFailedRollbackOnly`), so the statement is never committed without its entries. As in DBAL, rolling back a
+savepoint does not clear that mark: only the rollback of the whole transaction does.
 
 **The objects described.** The code of the flush describes objects: each row is turned into a new object of its
 entity (the class its discriminator names in a single table inheritance), never managed by the entity manager, filled
