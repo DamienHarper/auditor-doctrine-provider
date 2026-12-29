@@ -19,6 +19,7 @@ use DH\Auditor\Revert\Field;
 use DH\Auditor\Revert\Obstacle;
 use DH\Auditor\Revert\ObstacleKind;
 use DH\Auditor\Revert\OperationKind;
+use DH\Auditor\Revert\OperationSorter;
 use DH\Auditor\Revert\Reference;
 use DH\Auditor\Revert\ReverterInterface;
 use DH\Auditor\Revert\RevertOperation;
@@ -88,12 +89,7 @@ final readonly class Reverter implements ReverterInterface
             return $entityManager->getConnection()->transactional(function () use ($entityManager, $identifiers, $read, $entries, $transactionIds, $strategy, $fingerprint, $stack): RevertPlan {
                 $store = new RevertStore($this->provider, $entityManager, true);
                 self::lock($store, $entries);
-                $plan = $this->prepare($entityManager, $store, $identifiers, $read, $transactionIds, $strategy);
-                if ([] !== $plan->obstacles || (null !== $fingerprint && !hash_equals($plan->fingerprint(), $fingerprint))) {
-                    throw new RevertException($plan);
-                }
-
-                if (!$plan->isEmpty()) {
+                $flush = static function () use ($entityManager, $transactionIds, $stack): void {
                     try {
                         $stack->run(BlameContext::revert($transactionIds, $stack->current()), $entityManager->flush(...));
                     } catch (DBALException|ORMException|ORMInvalidArgumentException $exception) {
@@ -101,6 +97,14 @@ final readonly class Reverter implements ReverterInterface
                     } catch (\Exception $exception) {
                         throw self::rejected($transactionIds, self::REFUSED, $exception);
                     }
+                };
+                $plan = $this->prepare($entityManager, $store, $identifiers, $read, $transactionIds, $strategy, $flush);
+                if ([] !== $plan->obstacles || (null !== $fingerprint && !hash_equals($plan->fingerprint(), $fingerprint))) {
+                    throw new RevertException($plan);
+                }
+
+                if (!$plan->isEmpty()) {
+                    $flush();
                 }
 
                 return $plan;
@@ -265,12 +269,13 @@ final readonly class Reverter implements ReverterInterface
     }
 
     /**
-     * Applies the plan to the unit of work, which tells its last obstacles. Nothing is written before the flush.
+     * Applies the plan to the unit of work, which tells its last obstacles. Nothing is written without $flush.
      *
      * @param array<string, list<Entry>> $read           by a class of their audit table
      * @param non-empty-list<string>     $transactionIds
+     * @param null|\Closure(): void      $flush          writes a first part of the plan, when the deletions need it
      */
-    private function prepare(EntityManagerInterface $entityManager, RevertStore $store, AssignedIdentifiers $identifiers, array $read, array $transactionIds, ConflictStrategy $strategy): RevertPlan
+    private function prepare(EntityManagerInterface $entityManager, RevertStore $store, AssignedIdentifiers $identifiers, array $read, array $transactionIds, ConflictStrategy $strategy, ?\Closure $flush = null): RevertPlan
     {
         $altered = $store->altered($read);
         if ([] !== $altered) {
@@ -290,6 +295,11 @@ final readonly class Reverter implements ReverterInterface
         if ([] !== $plan->obstacles) {
             return $plan;
         }
+
+        $deletions = array_values(array_filter($plan->operations, static fn (RevertOperation $operation): bool => OperationKind::Delete === $operation->kind));
+        // the flush finds the order of the deletions, unless entities refer to each other
+        $emptied = new OperationSorter($store)->deletions($deletions)[1];
+        $plan = new RevertPlan($plan->transactionIds, [...$emptied, ...$plan->operations], [], $plan->notices);
 
         $notices = [];
         $created = [];
@@ -351,6 +361,11 @@ final readonly class Reverter implements ReverterInterface
 
                 $this->checkCreated($store, $meta, $entity, $operation, $obstacles, $notices);
             }
+        }
+
+        if ([] !== $emptied && [] === $obstacles && $flush instanceof \Closure) {
+            // Doctrine does not update an entity that it deletes
+            $flush();
         }
 
         $this->remove($entityManager, $store, $plan, $obstacles);
@@ -551,7 +566,7 @@ final readonly class Reverter implements ReverterInterface
                 continue;
             }
 
-            foreach ($this->referrers($entityManager, $object->class, $entity, \count($plan->operations)) as [$referrer, $field]) {
+            foreach ($this->referrers($entityManager, $store, $object->class, $entity, \count($plan->operations)) as [$referrer, $field]) {
                 $reference = $store->reference($referrer);
                 $obstacles[] = new Obstacle(ObstacleKind::Referenced, $reference, \sprintf('%s (%s): it refers to %s, which would be deleted.', $reference, $field, $object), $field);
             }
@@ -585,7 +600,7 @@ final readonly class Reverter implements ReverterInterface
      *
      * @return iterable<array{object, string}>
      */
-    private function referrers(EntityManagerInterface $entityManager, string $class, object $entity, int $changed): iterable
+    private function referrers(EntityManagerInterface $entityManager, RevertStore $store, string $class, object $entity, int $changed): iterable
     {
         $uow = $entityManager->getUnitOfWork();
 
@@ -612,7 +627,9 @@ final readonly class Reverter implements ReverterInterface
                     $refers = $isManyToMany
                         ? self::collection($meta, $referrer, $name)->contains($entity)
                         : $entity === DoctrineHelper::getReflectionPropertyValue($meta, $name, $referrer);
-                    if ($refers && !$uow->isScheduledForDelete($referrer)) {
+                    // the row of a soft deleted entity stays, with its reference
+                    $isDeleted = $uow->isScheduledForDelete($referrer) && ($isManyToMany || null === $store->softDeleteField(DoctrineHelper::getRealClassName($referrer)));
+                    if ($refers && !$isDeleted) {
                         yield [$referrer, $name];
                     }
                 }

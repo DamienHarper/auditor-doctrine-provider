@@ -31,6 +31,9 @@ class Member
     #[ORM\JoinTable(name: 'revert_member_friend')]
     public Collection $friends;
 
+    #[ORM\ManyToOne(targetEntity: self::class)]
+    public ?self $sponsor = null;
+
     public function __construct(
         #[ORM\Id]
         #[ORM\Column(type: UuidBinaryType::NAME)]

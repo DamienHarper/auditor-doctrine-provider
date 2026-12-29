@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Revert;
 
+use DH\Auditor\Blame\BlameContext;
 use DH\Auditor\Exception\RevertException;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\TransactionHydrator;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
@@ -456,6 +457,48 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame([Member::class, Card::class], array_map(static fn (RevertOperation $operation): string => $operation->object->class, $plan->operations));
         $this->entityManager()->clear();
         $this->assertSame('A', $this->entityManager()->find(Member::class, $member->id)?->card?->number);
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testEntitiesThatReferToEachOther(bool $snapshot): void
+    {
+        [$first, $second] = [new Member(Uuid::v7()), new Member(Uuid::v7())];
+        [$first->sponsor, $second->sponsor] = [$second, $first];
+        $transaction = $this->flush(function () use ($first, $second): void {
+            $this->entityManager()->persist($first);
+            $this->entityManager()->persist($second);
+        }, Member::class);
+
+        $plan = new Reverter($this->provider)->plan($transaction);
+        $this->assertSame(['update', 'delete', 'delete'], array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
+        $this->assertSame(2, $this->entityManager()->getRepository(Member::class)->count(), 'A plan writes nothing.');
+        $this->assertSame($plan->fingerprint(), new Reverter($this->provider)->revert($transaction, fingerprint: $plan->fingerprint())->fingerprint());
+
+        $this->entityManager()->clear();
+        $this->assertSame(0, $this->entityManager()->getRepository(Member::class)->count());
+
+        $revert = new Reader($this->provider)->createQuery(Member::class, ['page' => 1, 'page_size' => 1])->resetOrderBy()->addOrderBy('id')->execute()[0];
+        $this->assertSame(BlameContext::REVERT, $revert->via['type'] ?? null);
+        new Reverter($this->provider)->revert((string) $revert->transactionId);
+        $member = $this->entityManager()->find(Member::class, $first->id);
+        $this->assertTrue($second->id->equals($member?->sponsor?->id));
+        $this->assertTrue($first->id->equals($member?->sponsor?->sponsor?->id));
+    }
+
+    /**
+     * The member that leaves its card deletes it, before the deletions.
+     */
+    public function testAnEntityThatRefersToItsOwner(): void
+    {
+        $member = new Member(Uuid::v7(), new Card('A'));
+        $member->card->holder = $member;
+        $transaction = $this->flush(fn () => $this->entityManager()->persist($member), Member::class);
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame(['card'], array_keys($plan->operations[0]->values));
+        $this->assertSame([0, 0], [$this->entityManager()->getRepository(Member::class)->count(), $this->entityManager()->getRepository(Card::class)->count()]);
     }
 
     /**

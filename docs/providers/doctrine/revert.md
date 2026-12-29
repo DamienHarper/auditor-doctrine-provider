@@ -104,6 +104,9 @@ They add to the [limits that do not depend on the provider](https://damienharper
   2.3 or before wrote for these changes: the revert does not know them.
 - An entity cannot be deleted while another one, which the action did not create, refers to it or is linked to it, nor
   when that takes another one along (`cascade: ['remove']`, `orphanRemoval`).
+- A soft deleted entity keeps its row: when the action created it with an entity that is really deleted, its reference to
+  that one is emptied first (an `update` in the plan). When the reference cannot be empty, or is not audited, the action is not reverted
+  (`Referenced`). The references of entities that refer to each other are emptied the same way before their deletion.
 - Doctrine inserts before it deletes: an action that replaced an entity by another one with the same unique value (in
   two flushes) is refused by the database, as is one that exchanged unique values.
 - Call `revert()` outside of a transaction that already read something, on MySQL and MariaDB: with their default

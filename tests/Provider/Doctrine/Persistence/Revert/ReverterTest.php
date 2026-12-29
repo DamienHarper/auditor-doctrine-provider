@@ -172,14 +172,7 @@ final class ReverterTest extends TestCase
     {
         $entityManager = $this->entityManager();
         $this->deletePostsForGood();
-        $author = new Author();
-        $author->setFullname('Ann')->setEmail('ann@example.com');
-        $post = new Post();
-        $post->setTitle('Hello')->setBody('World')->setCreatedAt(new \DateTimeImmutable())->setAuthor($author);
-        $transaction = $this->flush(static function () use ($entityManager, $author, $post): void {
-            $entityManager->persist($author);
-            $entityManager->persist($post);
-        });
+        [$author, $post, $transaction] = $this->postWithItsAuthor();
         $ids = [$author->getId(), $post->getId()];
 
         $plan = new Reverter($this->provider)->revert($transaction);
@@ -344,6 +337,36 @@ final class ReverterTest extends TestCase
 
         $this->assertSame([['restore', 'Post', []]], $this->summary($plan));
         $this->assertNull($this->fresh(Post::class, $post->getId())->getDeletedAt());
+    }
+
+    /**
+     * The row of the soft deleted one stays, the author is deleted for good.
+     */
+    public function testAPostCreatedWithItsAuthor(): void
+    {
+        [$author, $post, $transaction] = $this->postWithItsAuthor();
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame([['update', 'Post', ['author' => null]], ['delete', 'Post', []], ['delete', 'Author', []]], $this->summary($plan));
+        $row = $this->entityManager()->getConnection()->fetchAssociative('SELECT author_id, deleted_at FROM post WHERE id = ?', [$post->getId()]);
+        $this->assertIsArray($row);
+        $this->assertNull($row['author_id']);
+        $this->assertNotNull($row['deleted_at']);
+        $this->assertSame(0, (int) $this->entityManager()->getConnection()->fetchOne('SELECT COUNT(*) FROM author WHERE id = ?', [$author->getId()]));
+    }
+
+    /**
+     * Emptying it would leave no trace.
+     */
+    public function testAPostWhoseAuthorIsNotAudited(): void
+    {
+        $transaction = $this->postWithItsAuthor()[2];
+        $this->provider->getConfiguration()->setEntities([Author::class => ['enabled' => true], Post::class => ['enabled' => true, 'ignored_columns' => ['author']]]);
+
+        $plan = new Reverter($this->provider)->plan($transaction);
+
+        $this->assertSame([[ObstacleKind::Referenced, 'author']], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
     }
 
     public function testTheContextOfTheRevertKeepsItsUser(): void
@@ -549,6 +572,23 @@ final class ReverterTest extends TestCase
     private function entityManager(): EntityManagerInterface
     {
         return $this->provider->getAuditingServiceForEntity(Author::class)->getEntityManager();
+    }
+
+    /**
+     * @return array{Author, Post, string}
+     */
+    private function postWithItsAuthor(): array
+    {
+        $author = new Author();
+        $author->setFullname('Ann')->setEmail('ann@example.com');
+        $post = new Post();
+        $post->setTitle('Hello')->setBody('World')->setCreatedAt(new \DateTimeImmutable())->setAuthor($author);
+        $transaction = $this->flush(function () use ($author, $post): void {
+            $this->entityManager()->persist($author);
+            $this->entityManager()->persist($post);
+        });
+
+        return [$author, $post, $transaction];
     }
 
     private function author(string $name): Author

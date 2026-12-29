@@ -18,6 +18,9 @@ class Card
     #[ORM\Column]
     public ?int $id = null;
 
+    #[ORM\ManyToOne]
+    public ?Member $holder = null;
+
     public function __construct(
         #[ORM\Column]
         public string $number,
