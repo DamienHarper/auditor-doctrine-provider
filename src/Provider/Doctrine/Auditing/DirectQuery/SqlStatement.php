@@ -86,13 +86,13 @@ final readonly class SqlStatement
     ) {}
 
     /**
-     * Whether $sql may be an UPDATE, DELETE or TRUNCATE statement, looking at its first letter only (after spaces and
+     * Whether $sql may be an UPDATE, DELETE or TRUNCATE statement, looking at its first word only (after spaces and
      * comments): the cheap test run before parse() on every statement.
      */
     public static function mayWrite(string $sql): bool
     {
-        // UPDATE, DELETE, TRUNCATE, or a CTE (WITH … UPDATE / DELETE)
-        return 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+[UDTW]~is', $sql);
+        // UPDATE, DELETE, TRUNCATE, or a CTE (WITH … UPDATE / DELETE); not DROP, RELEASE…
+        return 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:UPDATE|DELETE|TRUNCATE|WITH)\b~is', $sql);
     }
 
     /**

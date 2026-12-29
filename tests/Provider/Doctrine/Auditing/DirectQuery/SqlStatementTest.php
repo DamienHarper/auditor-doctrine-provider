@@ -44,6 +44,14 @@ final class SqlStatementTest extends TestCase
         yield 'savepoint' => ['SAVEPOINT DOCTRINE_2', false];
 
         yield 'comment only' => ['-- UPDATE', false];
+
+        yield 'drop' => ['DROP TABLE post', false];
+
+        yield 'release savepoint' => ['RELEASE SAVEPOINT DOCTRINE_2', false];
+
+        yield 'a word that starts like one' => ['DELETED', false];
+
+        yield 'multiline comment' => ["/* a\ncomment */\nDELETE FROM post", true];
     }
 
     public function testUpdateOfDql(): void

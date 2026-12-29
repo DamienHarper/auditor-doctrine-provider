@@ -315,7 +315,7 @@ With `'ignore'` (the default) for the provider and every entity, only the first 
 at (the options of the entities are read then), and nothing afterwards. Otherwise, even when a single entity sets
 another mode, every statement of the connection pays the first two steps below, and every direct query the third:
 
-- every statement prepared or run on the connection costs a test of its first letter (after its comments);
+- every statement prepared or run on the connection costs a test of its first word (after its comments);
 - an `UPDATE` or a `DELETE` costs a look at the call stack (30 frames at most), which tells the statements of a
   flush; nothing more is done for them;
 - a direct query is cut into tokens (once per SQL string, the last 100 are kept), then its table is looked up among
