@@ -198,7 +198,8 @@ final readonly class SqlStatement
             }
 
             $word = self::word($tokens[$i]);
-            if ('FROM' === $word) {
+            // IS [NOT] DISTINCT FROM compares, it reads no table
+            if ('FROM' === $word && 'DISTINCT' !== self::word($tokens[$i - 1] ?? null)) {
                 return self::unsupported($tokens, self::UPDATE, 'it reads other tables (UPDATE … FROM)', $table, true);
             }
 

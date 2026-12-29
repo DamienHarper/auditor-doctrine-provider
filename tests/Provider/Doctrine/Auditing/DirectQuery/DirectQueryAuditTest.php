@@ -15,8 +15,10 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\CommitFailedRollbackOnly;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
@@ -119,6 +121,36 @@ final class DirectQueryAuditTest extends TestCase
 
         $this->assertSame(['update'], array_column($this->newEntries('post_audit'), 'type'));
         $this->assertSame(['remove'], array_column($this->newEntries('comment_audit'), 'type'));
+    }
+
+    /**
+     * Under REPEATABLE READ (MySQL, MariaDB), a plain read gives the snapshot of the transaction: a row the statement
+     * left unchanged would be read older than the first read, which locks it and reads it as last committed.
+     */
+    public function testTheRowsAreNotReadFromAnOldSnapshot(): void
+    {
+        $connection = $this->connection();
+        if ($connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('Two connections to one database.');
+        }
+
+        if ($connection->getDatabasePlatform() instanceof MariaDBPlatform) {
+            $this->markTestSkipped('MariaDB 11.6+ refuses to change a row changed since the snapshot (innodb_snapshot_isolation).');
+        }
+
+        $other = DriverManager::getConnection($connection->getParams());
+        $connection->beginTransaction();
+
+        try {
+            $this->assertSame('First post', $connection->fetchOne('SELECT title FROM post WHERE id = 1'), 'The snapshot of the transaction.');
+            $other->executeStatement("UPDATE post SET title = 'Changed meanwhile' WHERE id = 1");
+            $connection->executeStatement("UPDATE post SET title = 'Changed meanwhile' WHERE id = 1");
+            $connection->commit();
+        } finally {
+            $other->close();
+        }
+
+        $this->assertSame([], $this->newEntries('post_audit'), 'The statement changed nothing.');
     }
 
     /**

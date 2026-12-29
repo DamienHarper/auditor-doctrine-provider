@@ -191,6 +191,16 @@ final class SqlStatementTest extends TestCase
         $this->assertSame('ORDER BY id LIMIT :max', $statement->tail);
     }
 
+    public function testIsDistinctFromIsNoUpdateFrom(): void
+    {
+        $statement = SqlStatement::parse('UPDATE post SET title = ? WHERE body IS NOT DISTINCT FROM ? AND title is distinct from ?', false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertNull($statement->unsupported);
+        $this->assertSame('body IS NOT DISTINCT FROM ? AND title is distinct from ?', $statement->where);
+        $this->assertSame([2, 3], $statement->whereParameters);
+    }
+
     public function testBackslashEscapes(): void
     {
         // MySQL: the quote after the backslash does not end the literal, so the "?" is inside it

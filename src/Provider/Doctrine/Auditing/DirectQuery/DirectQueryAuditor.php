@@ -14,6 +14,7 @@ use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
@@ -372,10 +373,7 @@ final class DirectQueryAuditor
         // its own ORDER BY and LIMIT (MySQL, MariaDB, SQLite) select the same rows
         $sql = null !== $statement->tail ? $sql.' '.$statement->tail : $platform->modifyLimitQuery($sql, $limit);
 
-        // SQLite locks the whole database for writing, SQL Server takes a table hint instead (not supported)
-        if (!$platform instanceof SQLitePlatform && !$platform instanceof SQLServerPlatform) {
-            $sql .= ' FOR UPDATE';
-        }
+        $sql .= self::lockingClause($platform);
 
         [$values, $valueTypes] = $this->whereParameters($statement, $parameters, $types);
         $result = $connection->executeQuery($sql, $values, $valueTypes);
@@ -409,8 +407,10 @@ final class DirectQueryAuditor
         $identifier = $rows->identifierColumn();
         $selected = [];
         foreach (array_chunk($keys, self::CHUNK_SIZE) as $chunk) {
+            // a locking read: under REPEATABLE READ (MySQL, MariaDB), a plain read would see the snapshot of the
+            // transaction, older than the rows read first for a row the statement left unchanged
             $result = $connection->executeQuery(
-                'SELECT * FROM '.$table.' WHERE '.$identifier.' IN (?)',
+                'SELECT * FROM '.$table.' WHERE '.$identifier.' IN (?)'.self::lockingClause($connection->getDatabasePlatform()),
                 [$chunk],
                 [ArrayParameterType::STRING],
             );
@@ -423,6 +423,15 @@ final class DirectQueryAuditor
         }
 
         return $selected;
+    }
+
+    /**
+     * The clause that makes a SELECT read the last committed rows and lock them; none on SQLite, which locks the whole
+     * database for writing, and SQL Server, which takes a table hint instead (not supported).
+     */
+    private static function lockingClause(AbstractPlatform $platform): string
+    {
+        return $platform instanceof SQLitePlatform || $platform instanceof SQLServerPlatform ? '' : ' FOR UPDATE';
     }
 
     /**

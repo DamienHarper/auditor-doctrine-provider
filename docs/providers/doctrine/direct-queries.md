@@ -114,7 +114,8 @@ With `'audit'`, a direct query on the table of an audited entity runs in four st
    `ORDER BY` and `LIMIT` on MySQL, MariaDB and SQLite), and locked until the end of the transaction (no `FOR UPDATE` on
    SQLite, which locks the whole database for writing);
 2. the statement runs;
-3. for an `UPDATE`, the rows are read again by identifier (500 per statement); for a `DELETE` that removed fewer rows
+3. for an `UPDATE`, the rows are read again by identifier (500 per statement, `FOR UPDATE` too: under
+   `REPEATABLE READ`, a plain read would give the snapshot of the transaction, older than the first read); for a `DELETE` that removed fewer rows
    than were read (`DELETE IGNORE`, a trigger that keeps a row) or whose count is not told (`RETURNING` on SQLite),
    too: the rows still there get no entry;
 4. each row changed gives an `update` (the columns whose value changed) or a `remove` entry, written with the entries
@@ -287,7 +288,8 @@ former collection without removing them from the unit of work, so they get no `r
   MySQL and MariaDB under `REPEATABLE READ` lock the ranges read (next-key locks) when the condition uses an index.
   SQLite allows one writer at a time, but the first read does not take the write lock. SQL Server is not locked at all
   (no `FOR UPDATE`). The count is the database's: MySQL and MariaDB count the rows an `UPDATE` changed, which can only
-  be fewer than those it matched.
+  be fewer than those it matched. MariaDB 11.6+ (`innodb_snapshot_isolation=ON`) refuses the read of a row changed
+  since the snapshot of a `REPEATABLE READ` transaction (error 1020, the statement would be refused as well).
 - **An `ORDER BY … LIMIT` without a total order** (MySQL, MariaDB, SQLite) may select other rows in the read than in
   the statement: order by a unique column.
 - **Changes made by the database itself** are not seen: triggers (a row a trigger keeps from a `DELETE` is read again,
