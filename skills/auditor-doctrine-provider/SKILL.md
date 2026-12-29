@@ -75,8 +75,8 @@ $auditor->registerProvider($provider);
 - Same entity manager for both services = single database. A different `StorageService` entity manager = audits in
   another database (see "Several databases").
 - `registerAuditingService()` attaches the listeners immediately; a DI container can call
-  `$provider->disableListenerAttachment()` first and declare `$provider->getDoctrineSubscriber()` (onFlush, postFlush,
-  and Gedmo's postSoftDelete when soft-deleteable is used)
+  `$provider->disableListenerAttachment()` first and declare `$provider->getDoctrineSubscriber()` (preFlush, onFlush,
+  postFlush, and Gedmo's postSoftDelete when soft-deleteable is used)
   and `new CreateSchemaListener($provider)` (postGenerateSchemaTable) itself.
 - Long-running workers (Messenger): call `$provider->reset()` between messages (it implements `ResetInterface`).
 

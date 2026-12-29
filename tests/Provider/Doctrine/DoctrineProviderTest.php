@@ -862,6 +862,7 @@ final class DoctrineProviderTest extends TestCase
         $provider->registerAuditingService(new AuditingService('EM2', $this->createEntityManagerWith($eventManager)));
 
         // entity managers sharing an event manager (as on one DoctrineBundle connection) get the subscriber once
+        $this->assertSame([$provider->getDoctrineSubscriber()], array_values($eventManager->getListeners(Events::preFlush)));
         $this->assertSame([$provider->getDoctrineSubscriber()], array_values($eventManager->getListeners(Events::onFlush)));
         $this->assertSame([$provider->getDoctrineSubscriber()], array_values($eventManager->getListeners(Events::postFlush)));
     }
