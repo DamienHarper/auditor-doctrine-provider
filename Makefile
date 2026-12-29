@@ -7,10 +7,13 @@ args ?=
 # Allowed PHP and Symfony version combinations
 # (PHP_VERSION;SYMFONY_VERSION)
 valid_combinations = \
+    8.4;7.4 \
     8.4;8.1 \
     8.4;8.2 \
+    8.5;7.4 \
     8.5;8.1 \
     8.5;8.2 \
+    8.6;7.4 \
     8.6;8.1 \
     8.6;8.2
 
@@ -55,7 +58,7 @@ help:
 	@echo ""
 	@echo "Options:"
 	@echo "  php      - PHP version to use (default: $(php)). Supported: 8.4, 8.5, 8.6"
-	@echo "  sf       - Symfony version to use (default: $(sf)). Supported: 8.1, 8.2"
+	@echo "  sf       - Symfony version to use (default: $(sf)). Supported: 7.4, 8.1, 8.2"
 	@echo "  db       - Database type (default: $(db)). Supported: sqlite, mysql, pgsql, mariadb"
 	@echo "  args     - Additional arguments:"
 	$(eval $(call set_args,tests))
@@ -173,12 +176,12 @@ bench: validate_matrix
 	sh -c "docker compose $(compose_files) run --rm --remove-orphans -e BENCH_N=$(or $(BENCH_N),50) php-cli vendor/bin/phpbench run $(args)"
 
 # End-to-end test of the migration from provider 1.x (tests/MigrationE2E): provider 1.x, installed in
-# tools/migration-e2e/v1, writes audit entries that audit:schema:migrate then converts.
+# tools/migration-e2e/v1, writes audit entries that audit:schema:migrate then converts. It needs Symfony 8, whatever sf.
 .PHONY: migration-e2e
 migration-e2e: validate_matrix
 	$(call common_setup)
 	PHP_VERSION=$(php) SYMFONY_VERSION=$(sf) DATABASE_URL=$(DATABASE_URL) \
-	sh -c "docker compose $(compose_files) run --rm --remove-orphans php-cli composer update --working-dir=tools/migration-e2e/v1 --no-progress --quiet"
+	sh -c "docker compose $(compose_files) run --rm --remove-orphans -e SYMFONY_REQUIRE= php-cli composer update --working-dir=tools/migration-e2e/v1 --no-progress --quiet"
 	PHP_VERSION=$(php) SYMFONY_VERSION=$(sf) DATABASE_URL=$(DATABASE_URL) \
 	sh -c "docker compose $(compose_files) run --rm --remove-orphans -e E2E_DATABASE_URL=$(DATABASE_URL) php-cli vendor/bin/phpunit --no-coverage --group migration-e2e $(args)"
 

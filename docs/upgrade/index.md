@@ -15,6 +15,7 @@ This section contains the upgrade guides between versions.
 - ⬆️ Upgrading to 2.2 - From 2.1 to 2.2, below
 - ⬆️ Upgrading to 2.3 - From 2.2 to 2.3, below
 - ⬆️ Upgrading to 2.4 - From 2.3 to 2.4, below
+- ⬆️ [From auditor 3.x on Symfony 7.4](v2.md) - From 3.x directly to 2.4 or later, see its prerequisites
 
 ## ⬆️ Upgrading to 2.1
 
@@ -112,6 +113,12 @@ tables and creates the tables of the chain heads, the checkpoints and the verifi
 
 2.4 needs `damienharper/auditor` 5.4 and no schema change.
 
+- **Symfony 7.4 (LTS)** is supported.
+- **Migration from auditor 3.x**: `audit:schema:migrate` converts its tables directly, which have no `extra_data` column.
+- **Attributes of a previous version**: `audit:schema:migrate` refuses to start while an entity still has the ones of
+  auditor 3.x or of 1.x, which PHP ignores, and `audit:schema:update` warns about them. If the warning appears after this
+  update, the entities it names are not audited as you expect: see
+  [`audit:schema:migrate`](../commands.md#before-it-migrates).
 - `blame_origin` and `BlameOriginFilter` take `BlameOrigin::Agent`: the changes made by the tools of AI agents, written
   in a `BlameContext::agent()` context.
 - `Reverter` and the `audit:revert` command revert whole actions (see

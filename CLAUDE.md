@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-`auditor-doctrine-provider` (namespace `DH\Auditor\Provider\Doctrine`) is the Doctrine ORM provider of the [`damienharper/auditor`](https://github.com/DamienHarper/auditor) audit-log library: it detects entity changes on flush, writes them to audit tables in the same database transaction, and reads them back. Active development targets **2.x** on `main` (PHP ≥ 8.4, Doctrine ORM ^3.7, DBAL ^4.6, Symfony ^8.1 components, PHPUnit 13).
+`auditor-doctrine-provider` (namespace `DH\Auditor\Provider\Doctrine`) is the Doctrine ORM provider of the [`damienharper/auditor`](https://github.com/DamienHarper/auditor) audit-log library: it detects entity changes on flush, writes them to audit tables in the same database transaction, and reads them back. Active development targets **2.x** on `main` (PHP ≥ 8.4, Doctrine ORM ^3.7, DBAL ^4.6, Symfony ^7.4 || ^8.1 components, PHPUnit 13).
 
 ## auditor family
 
@@ -57,7 +57,7 @@ make qa                                 # rector + cs-fix + phpstan in Docker
 make migration-e2e db=mysql             # end-to-end test of the 1.x → 2.x migration (see below)
 make help                               # all targets and options
 ```
-CI runs PHP 8.4/8.5/8.6 (Symfony 8.2, plus 8.1 on PHP 8.4/SQLite) on SQLite, MySQL, MariaDB and PostgreSQL. With MariaDB, `serverVersion`
+CI runs PHP 8.4/8.5/8.6 (Symfony 8.2 and 7.4, plus 8.1 on PHP 8.4/SQLite) on SQLite, MySQL, MariaDB and PostgreSQL. With MariaDB, `serverVersion`
 must name it (`11.8.2-MariaDB`): with a bare `11`, DBAL takes the server for MySQL.
 
 ### Migration end-to-end test (`tests/MigrationE2E`)
@@ -72,7 +72,8 @@ E2E_DATABASE_URL=… vendor/bin/phpunit --group migration-e2e   # SQLite files w
 The generator drops every table of the `E2E_DATABASE_URL` database (never `DATABASE_URL`). `E2E_VOLUME` sets the size of
 the volume table, to time the migration.
 CI: `.github/workflows/migration-e2e.yml`, on changes to the migration, schema or reader code, nightly and on demand
-(input `v1_version` to start from a given 1.x release). The console lock needs semaphores: in a sandbox where they
+(input `v1_version` to start from a given 1.x release), from provider 1.x and from auditor 3.x (provider built in, no
+`extra_data` column: the version an application on Symfony 7.4 upgrades from). The console lock needs semaphores: in a sandbox where they
 are denied, the commands print "already running in another process" and fail.
 
 ### Git worktrees (Makefile)
@@ -130,6 +131,7 @@ The DBAL `AuditorMiddleware` must be configured on the connection, otherwise not
 | `TransactionHydrator` / `TransactionProcessor` | `Auditing/Transaction/` | Changesets → entries → audit rows |
 | `AuditorMiddleware` / `AuditorDriver` / `AuditorConnection` | `Auditing/DBAL/Middleware/` | Write the audits at commit |
 | `AttributeLoader` | `Auditing/Attribute/AttributeLoader.php` | Reads `#[Auditable]`, `#[Ignore]`, `#[Security]`, `#[DiffLabel]`, `#[Mask]` (not on identifiers nor collections; applied by `AuditTrait` through the core `Masker`, keyed with `mask_secret`) |
+| `ObsoleteAttributeFinder` | `Auditing/Attribute/ObsoleteAttributeFinder.php` | Entities still marked with the attributes of auditor 3.x or provider 1.x, which PHP ignores (classes gone): `audit:schema:migrate` refuses to start, `audit:schema:update` warns |
 | `SchemaManager` | `Persistence/Schema/SchemaManager.php` | Creates and updates the audit tables |
 | `Reader` / `Query` / `Filter\*` | `Persistence/Reader/` | Read model: queries, filters, pagination (of entries, or of transactions with `transactions()` / `TransactionSummary`); implements the core `AuditReaderInterface` (`getReadableEntities()`, `find(EntryCriteria)`, on `RootQuery` sources; `FieldValueFilter` for `fieldValues`) and `AuditStatisticsInterface` (`count()`, `countActionsByDay()`, through `RootQuery::countByEntity()` / `countTransactionsByDay()`) |
 | `RootResolver` / `ObjectIdentifier` / `RootIndexRebuilder` | `Auditing/Root/` | Audit roots (`#[AuditRoot]`, `roots`, `root_resolver`) resolved at onFlush, root ids written like `object_id`; `audit:roots:rebuild` |
