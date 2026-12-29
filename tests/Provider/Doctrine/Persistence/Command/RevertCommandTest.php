@@ -12,6 +12,8 @@ use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Tester\CommandTester;
 
 /**
@@ -86,6 +88,38 @@ final class RevertCommandTest extends TestCase
 
         $this->execute(['transactions' => [$transaction], '--no-confirm' => true, '--conflict' => 'overwrite'])->assertCommandIsSuccessful();
         $this->assertSame('John Doe', $this->fullname());
+    }
+
+    public function testWhatIsWrittenIsThePlanThatWasShown(): void
+    {
+        $transaction = $this->rename('Bob');
+        $command = new RevertCommand();
+        $command->setAuditor($this->provider->getAuditor());
+        $output = new class(fn (): string => $this->rename('Meanwhile')) extends BufferedOutput {
+            public function __construct(private readonly \Closure $change)
+            {
+                parent::__construct();
+            }
+
+            protected function doWrite(string $message, bool $newline): void
+            {
+                parent::doWrite($message, $newline);
+                if (str_contains($message, 'Do you want to proceed')) {
+                    // someone else, while the user reads the plan
+                    ($this->change)();
+                }
+            }
+        };
+        $input = new ArrayInput(['transactions' => [$transaction], '--conflict' => 'overwrite']);
+        $stream = fopen('php://memory', 'r+');
+        $this->assertIsResource($stream);
+        fwrite($stream, "yes\n");
+        rewind($stream);
+        $input->setStream($stream);
+
+        $this->assertSame(Command::FAILURE, $command->run($input, $output));
+        $this->assertStringContainsString('What the revert would do has changed since', $output->fetch());
+        $this->assertSame('Meanwhile', $this->fullname());
     }
 
     public function testTheRunOfAnAgent(): void

@@ -138,11 +138,13 @@ final class RevertCommand extends Command
                 }
             }
 
-            $plan = $reverter->revert($transactionIds, $strategy);
+            $plan = $reverter->revert($transactionIds, $strategy, $plan->fingerprint());
         } catch (RevertException $revertException) {
             // changed between the plan and the revert
             $this->show($io, $revertException->plan);
-            $io->error('The action cannot be reverted any more: nothing was written.');
+            $io->error([] === $revertException->plan->obstacles
+                ? 'What the revert would do has changed since: nothing was written. Run the command again.'
+                : 'The action cannot be reverted any more: nothing was written.');
 
             return Command::FAILURE;
         } catch (InvalidArgumentException $invalidArgumentException) {
