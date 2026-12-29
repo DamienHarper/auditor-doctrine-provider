@@ -49,6 +49,11 @@ final class AuditorConnection extends AbstractConnectionMiddleware
         parent::__construct($connection);
     }
 
+    public function getAuditorDriver(): AuditorDriver
+    {
+        return $this->auditorDriver;
+    }
+
     /**
      * An UPDATE, DELETE or TRUNCATE statement on the table of audited entities run outside of a flush goes through the
      * auditor of the direct queries (`direct_queries` option), here and in query() and exec().

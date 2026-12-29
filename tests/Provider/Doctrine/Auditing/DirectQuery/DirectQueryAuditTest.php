@@ -19,6 +19,7 @@ use Doctrine\DBAL\Exception\CommitFailedRollbackOnly;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityNotFoundException;
+use Doctrine\ORM\Events;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
@@ -213,6 +214,32 @@ final class DirectQueryAuditTest extends TestCase
         $this->assertCount(2, $entries);
         $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
         $this->assertSame([false, true], $this->sorted(array_map(static fn (array $entry): bool => $entry['diffs']['direct'] ?? false, $entries)));
+    }
+
+    /**
+     * Run by an onFlush listener without a transaction: the flush has not begun its own, which the changes join.
+     */
+    public function testADirectQueryOfAnOnFlushListenerJoinsTheFlush(): void
+    {
+        $entityManager = $this->entityManager();
+        $listener = new readonly class($entityManager->getConnection()) {
+            public function __construct(private Connection $connection) {}
+
+            public function onFlush(): void
+            {
+                $this->connection->executeStatement("UPDATE post SET title = 'By the listener' WHERE id = 1");
+            }
+        };
+        $entityManager->getEventManager()->addEventListener(Events::onFlush, $listener);
+        $post = new Post()->setTitle('By the unit of work')->setBody('body')->setCreatedAt(new \DateTimeImmutable());
+        $entityManager->persist($post);
+        $entityManager->flush();
+        $entityManager->getEventManager()->removeEventListener(Events::onFlush, $listener);
+
+        $entries = $this->newEntries('post_audit');
+        $this->assertSame(['insert', 'update'], $this->sorted(array_column($entries, 'type')), 'The entry of the flush is written after its INSERT.');
+        $this->assertSame([(string) $post->getId(), '1'], array_map(strval(...), array_column($entries, 'object_id')));
+        $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
     }
 
     public function testAStatementOverTheLimitIsRefused(): void

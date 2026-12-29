@@ -92,7 +92,7 @@ The entries are those a flush would write: same diff format, labels (`entity_lab
 `Entry::isDirect()` (auditor 5.4) tells them apart, as `Entry::isSnapshot()` tells the snapshots.
 
 **Transactions.** A statement run outside of a transaction runs in one, opened and committed around it, so that its
-changes are never committed without their entries. Inside a transaction, its entries share the transaction id of the
+changes are never committed without their entries (except one run by an `onFlush` listener, see the limits below). Inside a transaction, its entries share the transaction id of the
 flushes of that transaction, and are dropped if the transaction, or a savepoint created before the statement, is
 rolled back. If the statement ran but its changes could not be recorded (a `root_resolver` that throws, a read that
 fails), the exception is thrown and the transaction is marked rollback-only: its `commit()` fails
@@ -223,6 +223,11 @@ former collection without removing them from the unit of work, so they get no `r
   `ON DELETE CASCADE` / `ON UPDATE CASCADE` on the rows of other tables.
 - **A replaced collection with `orphanRemoval`** whose elements are also removed explicitly in the same flush gets
   two `remove` entries for those elements: one from the unit of work, one from the `DELETE` of the collection.
+- **A statement run by an `onFlush` listener outside of a transaction** runs before the flush opens its own: its
+  changes join the entries of that flush (same transaction id), written when the flush's transaction is committed. The
+  statement itself is committed at once (autocommit), so its entries are lost if the flush then fails, and its rows are
+  not locked between the read and the statement. Run it inside a transaction (`wrapInTransaction()` around the flush)
+  to keep them together.
 - **Values compared as read**: a column whose value is written again unchanged gives no entry, a column whose stored
   form changes without its PHP value changing (trailing spaces of a `CHAR`, a float rounded by the database) gives one.
 - **One `SELECT` per to-one target to label**, as for a flush: a target not loaded in the entity manager is read when

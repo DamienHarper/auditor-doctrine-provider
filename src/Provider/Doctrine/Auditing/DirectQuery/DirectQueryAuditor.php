@@ -98,7 +98,7 @@ final class DirectQueryAuditor
 
             [$entityManager, $classes] = $tables[$table];
 
-            return new DirectWrite($statement, $sql, $connection, $table, $entityManager, $classes, $statement->unsupported);
+            return new DirectWrite($statement, $sql, $connection, $table, $entityManager, $classes, $statement->unsupported, $driverConnection->getAuditorDriver());
         }
 
         return null;
@@ -174,7 +174,10 @@ final class DirectQueryAuditor
         }
 
         $connection = $write->connection;
-        $isOwnTransaction = !$connection->isTransactionActive();
+        // without a transaction, a flusher is that of a flush whose transaction has not begun yet (the statement is run
+        // by an onFlush listener): the changes of the statement join that transaction, a transaction of their own would
+        // run the flusher before the flush has written anything
+        $isOwnTransaction = !$connection->isTransactionActive() && [] === ($write->driver?->getFlusherList() ?? []);
         if ($isOwnTransaction) {
             $connection->beginTransaction();
         }
