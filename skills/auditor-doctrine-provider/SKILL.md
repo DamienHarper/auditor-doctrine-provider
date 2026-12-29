@@ -185,6 +185,7 @@ not drop its audit table.
 | `audit:clean` | `CleanAuditLogsCommand` | Delete entries older than `keep` (default `P12M`), `--date`, `-x`/`-i`, `--dry-run`, `--no-confirm` |
 | `audit:export` | `ExportAuditLogsCommand` | NDJSON/JSON/CSV export, `--id`, `--from`, `--to`, `--blame-id`, `--anonymize`, `--output` |
 | `audit:snapshot` | `SnapshotCommand` | Record the current state of existing entities (`--all`, `--batch-size`, `--force`, `--dry-run`) |
+| `audit:revert` | `RevertCommand` | Revert whole actions: `transactions...` or `--agent-run`, `--conflict=refuse\|skip\|overwrite`, `--dry-run`, `--no-confirm` |
 | `audit:roots:rebuild` | `RebuildRootsCommand` | Rebuild the `audit_root` index (`--entity`, `--dry-run`) |
 | `audit:verify` | `VerifyAuditLogsCommand` | Verify the chained tables (`entities...`, `--from-last-seal`, `--format=json`); exit 1 on a finding |
 | `audit:checkpoint` | `CreateCheckpointCommand` | Seal each chained table with a signed checkpoint (needs `integrity_signing_key`); schedule it |
@@ -195,6 +196,15 @@ They hold a host-local lock (Symfony Lock). A concurrent run prints "already run
 and roots commands exit with a failure, `audit:clean`, `audit:export` and `audit:snapshot` with 0 (watch the output
 in cron jobs). `audit:export` takes an optional `entity` argument and `--format` (`ndjson` default, `json`, `csv`);
 `audit:snapshot` takes entities as arguments or `--all`; `audit:clean` also has `--dump-sql`.
+
+## Reverting an action
+
+`(new Reverter($provider))->plan($transactionId)` / `->revert($transactionId, ConflictStrategy::Refuse)`
+(`Persistence\Revert`) puts back everything a transaction wrote, on an entity manager of its own (same connection, event
+manager): clear the application's one afterwards. Deleted entities come back with their identifier; `prePersist` /
+`preRemove` listeners also run for `plan()`. Turn `full_snapshot_on_remove` on to revert deletions of entities older than
+their audit. Rows deleted by the database (`ON DELETE CASCADE`) and the many-to-many links of a deleted entity are not
+audited, so they do not come back.
 
 ## Integrity (hash chain)
 

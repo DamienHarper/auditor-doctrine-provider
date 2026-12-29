@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter;
 
+use DH\Auditor\Blame\BlameContext;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\History\BlameOrigin;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\JsonPlatformHelper;
@@ -72,13 +73,16 @@ final readonly class BlameOriginFilter implements PlatformAwareFilterInterface
         }
 
         $platform = $connection->getDatabasePlatform();
-        [$viaType, $firewall] = match (true) {
-            $platform instanceof PostgreSQLPlatform => ["(CAST(at.blame AS jsonb) -> 'via' ->> 'type')", "(CAST(at.blame AS jsonb) ->> 'user_firewall')"],
+        [$viaType, $revertOrigin, $firewall] = match (true) {
+            $platform instanceof PostgreSQLPlatform => ["(CAST(at.blame AS jsonb) -> 'via' ->> 'type')", "(CAST(at.blame AS jsonb) -> 'via' -> 'data' ->> 'origin')", "(CAST(at.blame AS jsonb) ->> 'user_firewall')"],
             // JSON_UNQUOTE() turns a JSON null into the string "null" (JSON_VALUE() needs MySQL 8.0.21)
-            $platform instanceof AbstractMySQLPlatform => ["NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.via.type')), 'null')", "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.user_firewall')), 'null')"],
-            $platform instanceof SQLitePlatform => ["json_extract(at.blame, '$.via.type')", "json_extract(at.blame, '$.user_firewall')"],
+            $platform instanceof AbstractMySQLPlatform => ["NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.via.type')), 'null')", "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.via.data.origin')), 'null')", "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.user_firewall')), 'null')"],
+            $platform instanceof SQLitePlatform => ["json_extract(at.blame, '$.via.type')", "json_extract(at.blame, '$.via.data.origin')", "json_extract(at.blame, '$.user_firewall')"],
             default => throw new InvalidArgumentException(\sprintf('Filtering on the blame origin is not supported on %s.', JsonPlatformHelper::getPlatformName($connection))),
         };
+
+        // a revert has the origin of the context it ran in
+        $viaType = \sprintf("(CASE WHEN %1\$s = '%2\$s' THEN %3\$s ELSE %1\$s END)", $viaType, BlameContext::REVERT, $revertOrigin);
 
         $console = BlameOrigin::CONSOLE_CONTEXT;
         $messenger = BlameOrigin::MESSENGER_CONTEXT;

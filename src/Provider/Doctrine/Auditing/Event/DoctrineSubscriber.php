@@ -189,7 +189,8 @@ final class DoctrineSubscriber implements ResetInterface
         unset($this->pendingTransactions[$entityManagerId]);
 
         $driver = $this->auditorDriver($entityManager);
-        $transaction = new Transaction($entityManager, $this->transaction($entityManager, $driver)->getTransactionId());
+        $outer = $this->transaction($entityManager, $driver);
+        $transaction = new Transaction($entityManager, $outer->getTransactionId(), $outer);
         $transaction->setBlameContext($pending->getBlameContext());
         $this->confirmedTransactions[$entityManagerId][] = [$transaction, $driver?->getCurrentSavepoint()];
 
@@ -217,7 +218,8 @@ final class DoctrineSubscriber implements ResetInterface
             $transaction->dissociate($dto->source, $dto->getTarget(), $dto->getMapping());
         }
 
-        // Identifiers of the entities deleted by this flush, captured before Doctrine reset them.
+        // Identifiers of the entities deleted by this flush, captured before Doctrine reset them. The entries of the
+        // previous flushes are not written yet: they name these entities too.
         $transaction->rememberRemovedIdsOf($pending);
     }
 
@@ -232,6 +234,18 @@ final class DoctrineSubscriber implements ResetInterface
                 $args->getObject(),
                 $this->id($entityManager, $args->getObject()),
             );
+        }
+    }
+
+    /**
+     * Forgets an entity manager that is not used any more, once its entries are written.
+     */
+    public function forget(EntityManagerInterface $entityManager): void
+    {
+        $id = spl_object_id($entityManager);
+        // inside an outer database transaction, the entries are written later: when it is committed
+        if (!$entityManager->getConnection()->isTransactionActive()) {
+            unset($this->transactions[$id], $this->flushers[$id], $this->pendingTransactions[$id], $this->confirmedTransactions[$id], $this->runningFlushers[$id], $this->remoteAuditTables[$id]);
         }
     }
 

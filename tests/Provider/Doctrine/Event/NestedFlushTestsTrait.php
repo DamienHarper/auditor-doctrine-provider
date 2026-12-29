@@ -77,6 +77,85 @@ trait NestedFlushTestsTrait
         $this->assertSame($audits[0]->transactionId, $audits[1]->transactionId);
     }
 
+    /**
+     * The entries are written at the commit, once Doctrine has reset the identifiers of the deleted entities.
+     */
+    public function testAnEntityDeletedByALaterFlushKeepsItsIdentifier(): void
+    {
+        $em = $this->provider->getAuditingServiceForEntity(Author::class)->getEntityManager();
+        $post = new Post()->setTitle('First post')->setBody('Body')->setCreatedAt(new \DateTimeImmutable());
+        $em->persist($post);
+        $em->flush();
+
+        $author = new Author()->setFullname('John Doe')->setEmail('john@example.com');
+        $tag = new Tag()->setTitle('tag');
+        $other = new Tag()->setTitle('other');
+        $ids = [];
+        $em->wrapInTransaction(static function () use ($em, $post, $author, $tag, $other, &$ids): void {
+            $em->persist($author);
+            $em->persist($tag);
+            $em->persist($other);
+            $post->setAuthor($author)->addTag($tag)->addTag($other);
+            $em->flush();
+            $ids = [Author::class => (string) $author->getId(), 'other' => (string) $other->getId(), Tag::class => (string) $tag->getId(), Post::class => (string) $post->getId()];
+
+            $author->setFullname('John Changed');
+            $post->setAuthor(null)->removeTag($tag)->removeTag($other);
+            $em->flush();
+
+            $em->remove($author);
+            $em->remove($tag);
+            $em->remove($other);
+            $em->flush();
+
+            // another entity for Doctrine: it has a new identifier, twice
+            foreach (['second', 'third'] as $life) {
+                $em->persist($tag);
+                $em->flush();
+                $ids[$life] = (string) $tag->getId();
+                if ('second' === $life) {
+                    $em->remove($tag);
+                    $em->flush();
+                }
+            }
+
+            $em->clear();
+        });
+
+        $reader = new Reader($this->provider);
+        $transactionId = $reader->createQuery(Tag::class)->execute()[0]->transactionId;
+        $types = [];
+        foreach ([Author::class, Post::class] as $class) {
+            foreach ($reader->createQuery($class, ['transaction_id' => $transactionId])->execute() as $entry) {
+                $types[$class][] = $entry->type;
+                $this->assertSame($ids[$class], $entry->objectId, $class.' '.$entry->type);
+                $this->assertSame($ids[$class], (string) $entry->getDiffSource()['id']);
+                foreach ([$entry->getDiffs()['author']['old'] ?? null, $entry->getDiffs()['author']['new'] ?? null, $entry->getDiffTarget()] as $summary) {
+                    if (Author::class === ($summary['class'] ?? null)) {
+                        $this->assertSame($ids[Author::class], (string) $summary['id'], $class.' '.$entry->type);
+                    }
+
+                    if ('other' === ($summary['label'] ?? null)) {
+                        $types['other'][] = $entry->type;
+                        $this->assertSame($ids['other'], (string) $summary['id'], $class.' '.$entry->type);
+                    }
+                }
+            }
+        }
+
+        $this->assertSame(['dissociate', 'associate'], $types['other']);
+        $this->assertSame(['remove', 'dissociate', 'update', 'associate', 'insert'], $types[Author::class]);
+        $lives = [];
+        foreach ($reader->createQuery(Tag::class, ['transaction_id' => $transactionId])->execute() as $entry) {
+            $this->assertSame($entry->objectId, (string) $entry->getDiffSource()['id']);
+            $lives[$entry->objectId][] = $entry->type;
+        }
+
+        $this->assertSame(['remove', 'dissociate', 'associate', 'insert'], $lives[$ids[Tag::class]]);
+        $this->assertSame(['remove', 'insert'], $lives[$ids['second']]);
+        $this->assertSame(['insert'], $lives[$ids['third']]);
+    }
+
     public function testEveryKindOfChangeOfAnOuterTransactionIsAudited(): void
     {
         $em = $this->provider->getAuditingServiceForEntity(Author::class)->getEntityManager();

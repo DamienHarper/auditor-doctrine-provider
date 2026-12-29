@@ -58,6 +58,11 @@
       },
       {
         "type": "doc",
+        "id": "providers/doctrine/revert",
+        "label": "Reverting an action"
+      },
+      {
+        "type": "doc",
         "id": "providers/doctrine/performance",
         "label": "Performance"
       }
