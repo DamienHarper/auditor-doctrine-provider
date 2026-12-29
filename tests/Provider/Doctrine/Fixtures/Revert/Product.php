@@ -70,6 +70,9 @@ class Product
     #[ORM\Column(length: 20, unique: true, nullable: true)]
     public ?string $sku = null;
 
+    #[ORM\Column(length: 2, nullable: true)]
+    public ?string $origin = 'FR';
+
     /** Written by the Gedmo listener in the tests that register it, by the tests themselves otherwise. */
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     #[Gedmo\Timestampable(on: 'update')]

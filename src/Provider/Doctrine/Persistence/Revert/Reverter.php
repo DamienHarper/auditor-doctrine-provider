@@ -15,6 +15,8 @@ use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\JsonFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\TransactionIdFilter;
 use DH\Auditor\Revert\ConflictStrategy;
+use DH\Auditor\Revert\Field;
+use DH\Auditor\Revert\FieldKind;
 use DH\Auditor\Revert\Obstacle;
 use DH\Auditor\Revert\ObstacleKind;
 use DH\Auditor\Revert\OperationKind;
@@ -295,7 +297,7 @@ final readonly class Reverter implements ReverterInterface
             $entity = $find($operation->object);
             $meta = $entityManager->getClassMetadata($operation->object->class);
             match ($operation->kind) {
-                OperationKind::Create, OperationKind::Update, OperationKind::Restore => $this->write($store, $meta, $entity, $operation, $find, $obstacles),
+                OperationKind::Create, OperationKind::Update, OperationKind::Restore => $this->write($store, $meta, $entity, $operation, $find, $obstacles, $notices),
                 OperationKind::Link => self::collection($meta, $entity, (string) $operation->field)->add($find($operation->target ?? $operation->object)),
                 OperationKind::Unlink => self::collection($meta, $entity, (string) $operation->field)->removeElement($find($operation->target ?? $operation->object)),
                 OperationKind::Delete => null,
@@ -344,9 +346,14 @@ final readonly class Reverter implements ReverterInterface
      * @param ClassMetadata<object>       $meta
      * @param \Closure(Reference): object $find
      * @param list<Obstacle>              $obstacles
+     * @param list<Obstacle>              $notices
      */
-    private function write(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, \Closure $find, array &$obstacles): void
+    private function write(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, \Closure $find, array &$obstacles, array &$notices): void
     {
+        if (OperationKind::Create === $operation->kind) {
+            $this->clearDefaults($store, $meta, $entity, $operation, $notices);
+        }
+
         $values = $operation->values;
         $softDeleteField = $store->softDeleteField($operation->object->class);
         if (OperationKind::Restore === $operation->kind && null !== $softDeleteField) {
@@ -364,6 +371,35 @@ final readonly class Reverter implements ReverterInterface
                 // a type or an enum changed since, a property that refuses null or cannot be written twice…
                 $obstacles[] = new Obstacle(ObstacleKind::Unsupported, $operation->object, \sprintf('%s (%s): its value cannot be written: %s', $operation->object, $name, $throwable->getMessage()), $name);
             }
+        }
+    }
+
+    /**
+     * The entry of a creation leaves out the empty fields: without entry, a field was null, whatever the default value of
+     * its class.
+     *
+     * @param ClassMetadata<object> $meta
+     * @param list<Obstacle>        $notices
+     */
+    private function clearDefaults(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, array &$notices): void
+    {
+        foreach (array_keys($meta->fieldMappings) as $name) {
+            if (\array_key_exists($name, $operation->values) || $meta->isIdentifier($name) || $store->isIgnored($entity, $name) || null === DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity)) {
+                continue;
+            }
+
+            $field = $store->field($operation->object->class, $name);
+            if (!$field instanceof Field || !$field->nullable || \in_array($field->kind, [FieldKind::Masked, FieldKind::Unreadable, FieldKind::Automatic], true)) {
+                continue;
+            }
+
+            // a property that refuses null: the field was never empty
+            if (false === $meta->getPropertyAccessor($name)?->getUnderlyingReflector()->getType()?->allowsNull()) {
+                continue;
+            }
+
+            $meta->setFieldValue($entity, $name, null);
+            $notices[] = new Obstacle(ObstacleKind::UnknownState, $operation->object, \sprintf('%s (%s): no audit entry mentions it, it comes back empty instead of with its default value.', $operation->object, $name), $name);
         }
     }
 

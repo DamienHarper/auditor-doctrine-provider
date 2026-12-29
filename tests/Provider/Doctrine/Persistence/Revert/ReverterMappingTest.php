@@ -73,6 +73,30 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame(30, $product->size->width);
     }
 
+    /**
+     * The entry of a creation leaves out the fields that are null.
+     */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testAnEmptyFieldDoesNotTakeTheDefaultValueOfItsClass(bool $snapshot): void
+    {
+        $product = $this->product(static function (Product $product): void {
+            $product->origin = null;
+            $product->codes = [];
+        });
+        $id = $product->id;
+        $before = $this->row($id);
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($product), Product::class);
+
+        $plan = new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
+
+        $this->assertNull($before['origin']);
+        $this->assertSame(array_replace($before, ['secret' => null, 'note' => null, 'version' => 1]), $this->row($id));
+        $notices = array_map(static fn (Obstacle $notice): array => [$notice->kind, $notice->field], $plan->notices);
+        $this->assertSame(!$snapshot, \in_array([ObstacleKind::UnknownState, 'origin'], $notices, true));
+        $this->assertNotContains('codes', array_column($plan->notices, 'field'));
+    }
+
     public function testAnUpdateOfEveryField(): void
     {
         $product = $this->product();
@@ -461,7 +485,10 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame($before, [$meta->idGenerator, $meta->generatorType]);
     }
 
-    private function product(): Product
+    /**
+     * @param null|\Closure(Product): void $change
+     */
+    private function product(?\Closure $change = null): Product
     {
         $product = new Product();
         $product->status = ProductStatus::Published;
@@ -475,6 +502,7 @@ final class ReverterMappingTest extends TestCase
         $product->size->width = 30;
         $product->secret = 'secret';
         $product->note = 'note';
+        $change?->__invoke($product);
         $this->entityManager()->persist($product);
         $this->entityManager()->flush();
 

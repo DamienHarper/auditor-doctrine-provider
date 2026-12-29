@@ -20,6 +20,19 @@ final class Transaction extends BaseTransaction
     private \WeakMap $removedIds;
 
     /**
+     * Identifiers of the entities deleted by the flushes of a database transaction whose models have this one as $outer,
+     * by position of the flush: an entity may be deleted, persisted again with another identifier, then deleted again.
+     *
+     * @var \WeakMap<object, array<int, mixed>>
+     */
+    private \WeakMap $deletions;
+
+    /** Position of the flush in its database transaction. */
+    private readonly int $position;
+
+    private int $flushes = 0;
+
+    /**
      * Blame context current when the entries were collected: the audits are written at commit time, when the
      * context may already have been popped.
      */
@@ -35,8 +48,8 @@ final class Transaction extends BaseTransaction
     /**
      * @param ?string $transactionId identifier shared with another transaction model written in the same database
      *                               transaction, generated when null
-     * @param ?self   $outer         transaction model that keeps the identifiers of the entities deleted by all the
-     *                               flushes of that database transaction
+     * @param ?self   $outer         model that keeps the identifiers of the entities deleted by all the flushes of that
+     *                               database transaction
      */
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
@@ -44,7 +57,9 @@ final class Transaction extends BaseTransaction
         private readonly ?self $outer = null,
     ) {
         $this->removedIds = new \WeakMap();
+        $this->deletions = new \WeakMap();
         $this->roots = new \WeakMap();
+        $this->position = $outer instanceof self ? ++$outer->flushes : 0;
     }
 
     #[\Override]
@@ -62,6 +77,8 @@ final class Transaction extends BaseTransaction
     {
         parent::reset();
         $this->removedIds = new \WeakMap();
+        $this->deletions = new \WeakMap();
+        $this->flushes = 0;
         $this->roots = new \WeakMap();
         $this->blameContext = null;
     }
@@ -88,23 +105,30 @@ final class Transaction extends BaseTransaction
     {
         foreach ($transaction->removedIds as $entity => $id) {
             $this->removedIds[$entity] = $id;
+            if ($this->outer instanceof self) {
+                $this->outer->deletions[$entity] = ($this->outer->deletions[$entity] ?? []) + [$this->position => $id];
+            }
         }
     }
 
     /**
-     * Returns the identifier captured for an entity deleted in the current flush, or null.
+     * Returns the identifier that an entity had when this flush, or the next one that deleted it in the same database
+     * transaction, deleted it; null when none did. The entries are written at the commit: Doctrine has reset a generated
+     * identifier by then, and forgotten a composite one.
      */
     public function getRemovedId(object $entity): mixed
     {
-        return $this->removedIds[$entity] ?? null;
-    }
+        if (isset($this->removedIds[$entity])) {
+            return $this->removedIds[$entity];
+        }
 
-    /**
-     * Returns the identifier captured for an entity deleted by any flush of the same database transaction, or null.
-     */
-    public function getFormerId(object $entity): mixed
-    {
-        return $this->getRemovedId($entity) ?? $this->outer?->getRemovedId($entity);
+        foreach (($this->outer ?? $this)->deletions[$entity] ?? [] as $position => $id) {
+            if ($position > $this->position) {
+                return $id;
+            }
+        }
+
+        return null;
     }
 
     /**

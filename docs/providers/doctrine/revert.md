@@ -80,6 +80,8 @@ They add to the [limits that do not depend on the provider](https://damienharper
   it).
 - [Masked](attributes.md) and binary fields are not put back. Ignored fields come back empty; a mandatory one prevents
   the entity from being created again, unless a `prePersist` listener fills it.
+- A nullable field that no audit entry mentions was empty when the entity was created: it comes back `null`, not with the
+  default value of its class. The plan tells it (`UnknownState`), as the field may also have been added to the class since.
 - A field whose type never writes a value twice in the same way (an encryption with a nonce) is not put back: nothing
   tells whether it changed since. The type must be deterministic to be compared.
 - The `ignored_columns_resolver` is not asked about a deleted entity: a field that it ignores today comes back with the

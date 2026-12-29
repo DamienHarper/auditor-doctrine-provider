@@ -205,7 +205,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
             'diff' => $this->diff($entityManager, $entity, $ch, $meta, $this->currentTransaction),
             'table' => $meta->getTableName(),
             'schema' => $meta->getSchemaName(),
-            'id' => $this->removedId($entityManager, $entity, $this->currentTransaction) ?? $this->id($entityManager, $entity, $meta),
+            'id' => $this->currentTransaction?->getRemovedId($entity) ?? $this->id($entityManager, $entity, $meta),
             'transaction_id' => $transactionId,
             'discriminator' => $this->getDiscriminator($entity, $meta->inheritanceType),
             'entity' => $meta->getName(),
@@ -230,7 +230,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
             'diff' => $diff,
             'table' => $meta->getTableName(),
             'schema' => $meta->getSchemaName(),
-            'id' => $this->removedId($entityManager, $entity, $this->currentTransaction) ?? $this->id($entityManager, $entity, $meta),
+            'id' => $this->currentTransaction?->getRemovedId($entity) ?? $this->id($entityManager, $entity, $meta),
             'transaction_id' => $transactionId,
             'discriminator' => $this->getDiscriminator($entity, $meta->inheritanceType),
             'entity' => $meta->getName(),
@@ -314,7 +314,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
     private function processAssociations(Transaction $transaction, EntityManagerInterface $entityManager): void
     {
         foreach ($transaction->getAssociated() as $dto) {
-            $this->associate($entityManager, $dto->source, $dto->getTarget(), $dto->getMapping(), $transaction->getTransactionId(), $this->removedId($entityManager, $dto->getTarget(), $transaction));
+            $this->associate($entityManager, $dto->source, $dto->getTarget(), $dto->getMapping(), $transaction->getTransactionId(), $transaction->getRemovedId($dto->getTarget()));
         }
     }
 
@@ -322,7 +322,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
     {
         foreach ($transaction->getDissociated() as $dto) {
             $target = $dto->getTarget();
-            $this->dissociate($entityManager, $dto->source, $target, $dto->getMapping(), $transaction->getTransactionId(), $this->removedId($entityManager, $target, $transaction));
+            $this->dissociate($entityManager, $dto->source, $target, $dto->getMapping(), $transaction->getTransactionId(), $transaction->getRemovedId($target));
         }
     }
 
@@ -357,7 +357,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
         }
 
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($source));
-        $sourceId = $this->removedId($entityManager, $source, $this->currentTransaction);
+        $sourceId = $this->currentTransaction?->getRemovedId($source);
         $data = [
             'action' => $type,
             'diff' => [
@@ -473,7 +473,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
     {
         $this->rootResolver ??= new RootResolver($this->provider);
 
-        $id = $this->rootResolver->identify($entityManager, $reference->root) ?? $this->removedId($entityManager, $reference->root, $this->currentTransaction);
+        $id = $this->currentTransaction?->getRemovedId($reference->root) ?? $this->rootResolver->identify($entityManager, $reference->root);
 
         return \is_scalar($id) || $id instanceof \Stringable ? (string) $id : null;
     }

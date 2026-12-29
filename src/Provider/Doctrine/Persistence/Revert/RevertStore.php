@@ -180,7 +180,7 @@ final class RevertStore implements RevertStoreInterface
         return $value instanceof \DateTimeInterface ? $value : null;
     }
 
-    public function isLinked(Reference $object, string $field, Reference $target): ?bool
+    public function countLinks(Reference $object, string $field, Reference $target): ?int
     {
         $meta = $this->metadata($object->class);
         if (!$meta instanceof ClassMetadata || !$meta->hasAssociation($field) || !$meta->getAssociationMapping($field) instanceof ManyToManyOwningSideMapping) {
@@ -190,12 +190,12 @@ final class RevertStore implements RevertStoreInterface
         $entity = $this->find($object);
         $targetEntity = $this->find($target);
         if (null === $entity || null === $targetEntity) {
-            return false;
+            return 0;
         }
 
         $collection = DoctrineHelper::getReflectionPropertyValue($meta, $field, $entity);
 
-        return $collection instanceof Collection && $collection->contains($targetEntity);
+        return $collection instanceof Collection && $collection->contains($targetEntity) ? 1 : 0;
     }
 
     public function isAudited(string $class): bool

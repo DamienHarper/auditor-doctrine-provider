@@ -193,7 +193,6 @@ final class DoctrineSubscriber implements ResetInterface
         // Identifiers of the entities deleted by this flush, captured before Doctrine reset them. The entries of the
         // previous flushes are not written yet: they name these entities too.
         $transaction->rememberRemovedIdsOf($pending);
-        $outer->rememberRemovedIdsOf($pending);
     }
 
     public function postSoftDelete(LifecycleEventArgs $args): void

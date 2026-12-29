@@ -108,9 +108,18 @@ trait NestedFlushTestsTrait
             $em->remove($other);
             $em->flush();
 
-            // another entity for Doctrine: it has a new identifier
-            $em->persist($tag);
-            $em->flush();
+            // another entity for Doctrine: it has a new identifier, twice
+            foreach (['second', 'third'] as $life) {
+                $em->persist($tag);
+                $em->flush();
+                $ids[$life] = (string) $tag->getId();
+                if ('second' === $life) {
+                    $em->remove($tag);
+                    $em->flush();
+                }
+            }
+
+            $em->clear();
         });
 
         $reader = new Reader($this->provider);
@@ -136,8 +145,15 @@ trait NestedFlushTestsTrait
 
         $this->assertSame(['dissociate', 'associate'], $types['other']);
         $this->assertSame(['remove', 'dissociate', 'update', 'associate', 'insert'], $types[Author::class]);
-        $this->assertNotSame($ids[Tag::class], (string) $tag->getId());
-        $this->assertSame((string) $tag->getId(), $reader->createQuery(Tag::class)->execute()[0]->objectId);
+        $lives = [];
+        foreach ($reader->createQuery(Tag::class, ['transaction_id' => $transactionId])->execute() as $entry) {
+            $this->assertSame($entry->objectId, (string) $entry->getDiffSource()['id']);
+            $lives[$entry->objectId][] = $entry->type;
+        }
+
+        $this->assertSame(['remove', 'dissociate', 'associate', 'insert'], $lives[$ids[Tag::class]]);
+        $this->assertSame(['remove', 'insert'], $lives[$ids['second']]);
+        $this->assertSame(['insert'], $lives[$ids['third']]);
     }
 
     public function testEveryKindOfChangeOfAnOuterTransactionIsAudited(): void
