@@ -39,9 +39,11 @@ trait BenchSetupTrait
     private DoctrineProvider $provider;
 
     /**
-     * @param bool $audited false builds the entity manager alone, without auditor (no provider, no DBAL middleware)
+     * @param bool                 $audited false builds the entity manager alone, without auditor (no provider, no DBAL
+     *                                      middleware)
+     * @param array<string, mixed> $options other options of the provider
      */
-    private function buildProvider(bool $audited = true): void
+    private function buildProvider(bool $audited = true, array $options = []): void
     {
         if (!$audited) {
             unset($this->provider);
@@ -53,7 +55,7 @@ trait BenchSetupTrait
         $auditorConfig = new AuditorConfiguration(['timezone' => 'UTC', 'enabled' => true]);
         $auditor       = new Auditor($auditorConfig, new EventDispatcher());
 
-        $options = [
+        $options += [
             'table_prefix'    => '',
             'table_suffix'    => '_audit',
             'ignored_columns' => [],

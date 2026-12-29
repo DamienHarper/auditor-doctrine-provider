@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
 
+use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorConnection;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorMiddleware;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditor;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryEvent;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryOutcome;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectWrite;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
@@ -28,6 +31,7 @@ use Doctrine\DBAL\DriverManager;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\ORMSetup;
+use Doctrine\ORM\Tools\SchemaTool;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 
@@ -129,6 +133,19 @@ final class DirectQueryTablesTest extends TestCase
         $this->assertInstanceOf(DirectWrite::class, $this->inspect('UPDATE post SET title = ?'));
     }
 
+    public function testATableNamedWithTheSchemaOfTheConnection(): void
+    {
+        $this->assertInstanceOf(DirectWrite::class, $this->inspect('UPDATE main.post SET title = ?'));
+        $this->assertInstanceOf(DirectWrite::class, $this->inspect('UPDATE "main"."Post" SET title = ?'));
+        $this->assertNull($this->inspect('UPDATE other.post SET title = ?'));
+        $this->assertNull($this->inspect('UPDATE main.author SET fullname = ?'), 'Author is not audited.');
+
+        // an entity mapped with a schema is in another table
+        $this->entityManager->getClassMetadata(Post::class)->setPrimaryTable(['schema' => 'blog']);
+        $this->assertNull($this->inspect('UPDATE main.post SET title = ?'));
+        $this->assertInstanceOf(DirectWrite::class, $this->inspect('UPDATE blog.post SET title = ?'));
+    }
+
     public function testTheTablesAreKeptUntilReset(): void
     {
         $auditor = new DirectQueryAuditor($this->provider);
@@ -150,6 +167,52 @@ final class DirectQueryTablesTest extends TestCase
         $provider->registerAuditingService(new AuditingService('default', $this->entityManager));
 
         $this->assertNull((new DirectQueryAuditor($provider))->inspect($this->driverConnection(), 'UPDATE post SET title = ?'));
+    }
+
+    /**
+     * The entities of a single table inheritance share their statements: the strongest of their modes applies.
+     */
+    public function testTheStrongestModeOfTheEntitiesOfATable(): void
+    {
+        $this->provider->getConfiguration()->setEntities([
+            Vehicle::class => ['enabled' => true],
+            Car::class => ['enabled' => true, 'direct_queries' => Configuration::DIRECT_QUERIES_AUDIT],
+            Bike::class => ['enabled' => true, 'direct_queries' => Configuration::DIRECT_QUERIES_IGNORE],
+        ]);
+        new SchemaTool($this->entityManager)->createSchema([$this->entityManager->getClassMetadata(Vehicle::class)]);
+        $outcomes = [];
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(DirectQueryEvent::class, static function (DirectQueryEvent $event) use (&$outcomes): void {
+            $outcomes[] = $event->outcome;
+        });
+
+        $write = $this->inspect("UPDATE vehicle SET label = 'x'");
+        $this->assertInstanceOf(DirectWrite::class, $write);
+        new DirectQueryAuditor($this->provider)->run($write, static fn (): int => 0);
+
+        $this->assertSame([DirectQueryOutcome::Audited], $outcomes);
+    }
+
+    public function testWhetherTheDirectQueriesAreWatched(): void
+    {
+        $configuration = $this->createProviderConfiguration(['entities' => [Post::class => ['enabled' => true]]]);
+        $this->assertFalse($configuration->watchesDirectQueries());
+
+        $configuration->setEntities([Post::class => ['enabled' => true, 'direct_queries' => Configuration::DIRECT_QUERIES_WARN]]);
+        $this->assertTrue($configuration->watchesDirectQueries(), 'Read again once the entities change.');
+
+        $configuration->setEntities([Post::class => ['enabled' => true, 'direct_queries' => Configuration::DIRECT_QUERIES_IGNORE]]);
+        $this->assertFalse($configuration->watchesDirectQueries());
+        $this->assertTrue($this->createProviderConfiguration(['direct_queries' => Configuration::DIRECT_QUERIES_AUDIT])->watchesDirectQueries());
+    }
+
+    public function testAnInvalidModeOfAnEntity(): void
+    {
+        $this->provider->getConfiguration()->setEntities([Post::class => ['enabled' => true, 'direct_queries' => 'log']]);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Entity "'.Post::class.'": "direct_queries" must be "ignore", "warn", "audit" or null, string given.');
+
+        $this->provider->getConfiguration()->getDirectQueriesFor(Post::class);
     }
 
     private function inspect(string $sql): ?DirectWrite

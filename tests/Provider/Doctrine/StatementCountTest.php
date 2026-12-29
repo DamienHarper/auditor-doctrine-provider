@@ -38,6 +38,8 @@ final class StatementCountTest extends TestCase
 
     private bool $integrity = false;
 
+    private string $directQueries = Configuration::DIRECT_QUERIES_IGNORE;
+
     /**
      * @var array<class-string, array<string, mixed>>
      */
@@ -522,6 +524,73 @@ final class StatementCountTest extends TestCase
     }
 
     /**
+     * Watching the direct queries adds no statement to a flush. The INSERT statement of the audit table, prepared
+     * by the seeding flush, is reused.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideAFlushWithDirectQueriesAuditedCases')]
+    public function testAFlushWithDirectQueriesAudited(int|string $batchSize, array $expected): void
+    {
+        $this->useBatchSize($batchSize, directQueries: Configuration::DIRECT_QUERIES_AUDIT);
+        $authors = $this->flushAuthors(self::CHANGES);
+        $this->record();
+
+        foreach ($authors as $author) {
+            $author->setFullname('Changed');
+        }
+
+        $this->entityManager()->remove($authors[0]);
+        $this->entityManager()->flush();
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideAFlushWithDirectQueriesAuditedCases(): iterable
+    {
+        yield 'batch_size 0' => [0, ['INSERT author_audit' => self::statements(0, self::CHANGES)]];
+
+        yield 'batch_size auto' => [Configuration::BATCH_SIZE_AUTO, ['INSERT author_audit' => self::statements(1, 1)]];
+    }
+
+    /**
+     * A direct UPDATE reads its rows before it runs, then again by identifier; a DELETE reads them before only.
+     *
+     * @param array<string, array{prepared: int, executed: int}> $expected
+     */
+    #[DataProvider('provideDirectQueriesCases')]
+    public function testDirectQueries(int|string $batchSize, string $sql, array $expected): void
+    {
+        $this->useBatchSize($batchSize, directQueries: Configuration::DIRECT_QUERIES_AUDIT);
+        $this->flushAuthors(self::CHANGES);
+        $this->record();
+
+        $this->entityManager()->getConnection()->executeStatement($sql, [0]);
+
+        $this->assertStatements($expected);
+    }
+
+    /**
+     * @return iterable<string, array{int|string, string, array<string, array{prepared: int, executed: int}>}>
+     */
+    public static function provideDirectQueriesCases(): iterable
+    {
+        $update = "UPDATE author SET fullname = 'Changed' WHERE id > ?";
+        $delete = 'DELETE FROM author WHERE id > ?';
+
+        yield 'update, batch_size 0' => [0, $update, ['INSERT author_audit' => self::statements(0, self::CHANGES), 'SELECT author' => self::statements(2, 2)]];
+
+        yield 'update, batch_size auto' => [Configuration::BATCH_SIZE_AUTO, $update, ['INSERT author_audit' => self::statements(1, 1), 'SELECT author' => self::statements(2, 2)]];
+
+        yield 'delete, batch_size 0' => [0, $delete, ['INSERT author_audit' => self::statements(0, self::CHANGES), 'SELECT author' => self::statements(1, 1)]];
+
+        yield 'delete, batch_size auto' => [Configuration::BATCH_SIZE_AUTO, $delete, ['INSERT author_audit' => self::statements(1, 1), 'SELECT author' => self::statements(1, 1)]];
+    }
+
+    /**
      * @return array{prepared: int, executed: int}
      */
     private static function statements(int $prepared, int $executed): array
@@ -548,13 +617,14 @@ final class StatementCountTest extends TestCase
         ));
     }
 
-    private function useBatchSize(int|string $batchSize, bool $integrity = false): void
+    private function useBatchSize(int|string $batchSize, bool $integrity = false, string $directQueries = Configuration::DIRECT_QUERIES_IGNORE): void
     {
         $this->tearDownEntitySchemas();
         $this->tearDownAuditSchemas();
 
         $this->batchSize = $batchSize;
         $this->integrity = $integrity;
+        $this->directQueries = $directQueries;
         $this->createAndInitDoctrineProvider();
         // the connection outlives the provider: its insert buffer keeps the statements of the previous tests
         $this->provider->reset();
@@ -616,7 +686,7 @@ final class StatementCountTest extends TestCase
 
     private function createAndInitDoctrineProvider(): void
     {
-        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration(['batch_size' => $this->batchSize, 'integrity' => $this->integrity]));
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration(['batch_size' => $this->batchSize, 'integrity' => $this->integrity, 'direct_queries' => $this->directQueries]));
     }
 
     private function entityManager(): EntityManagerInterface

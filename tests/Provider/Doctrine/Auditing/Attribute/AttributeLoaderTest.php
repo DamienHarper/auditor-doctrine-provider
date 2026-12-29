@@ -146,6 +146,22 @@ final class AttributeLoaderTest extends TestCase
         $this->assertSame(1_000, $loaded[RetentionEntity::class]['max_entries']);
     }
 
+    public function testTheDirectQueriesOfAnEntityAreLoaded(): void
+    {
+        $entityManager = $this->createEntityManager(
+            [
+                __DIR__.'/../../../../../src/Provider/Doctrine/Auditing/Attribute',
+                __DIR__.'/../../Fixtures/Entity/Attribute',
+            ],
+            'default'
+        );
+        $loaded = new AttributeLoader($entityManager)->load();
+
+        foreach ($loaded as $entityClass => $config) {
+            $this->assertSame(RetentionEntity::class === $entityClass ? 'audit' : null, $config['direct_queries'], $entityClass);
+        }
+    }
+
     public function testEntitiesWithoutRetentionHaveNullValues(): void
     {
         $entityManager = $this->createEntityManager(

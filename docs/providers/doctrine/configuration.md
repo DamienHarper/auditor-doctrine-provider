@@ -63,7 +63,9 @@ $configuration = new Configuration([
 | `batch_size` | `int\|string` | `'auto'` | Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert)) |
 | `skip_disabled_entities` | `bool` | `false` | No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities)) |
 | `compression` | `bool` | `false` | Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression)) |
-| `direct_queries` | `mixed` | `'ignore'` | What is done with the `UPDATE` and `DELETE` statements run outside of a flush on the tables of the audited entities: `'ignore'` or `'warn'` (a warning is logged) (see [Direct Queries](direct-queries.md)) |
+| `direct_queries` | `mixed` | `'ignore'` | What is done with the `UPDATE` and `DELETE` statements run outside of a flush on the tables of the audited entities: `'ignore'`, `'warn'` (a warning is logged) or `'audit'` (their changes are audited) (see [Direct Queries](direct-queries.md)) |
+| `direct_queries_max_rows` | `int` | `1000` | Rows a direct `UPDATE` or `DELETE` statement may change with `direct_queries: 'audit'` (1 or more) (see [Direct Queries](direct-queries.md#-limits-of-the-audit)) |
+| `direct_queries_unsupported` | `mixed` | `'throw'` | What is done with a direct statement that cannot be audited, with `direct_queries: 'audit'`: `'throw'` (refused before it runs) or `'log'` (run without audit, a warning is logged when it changed rows) (see [Direct Queries](direct-queries.md#-statements-that-cannot-be-audited)) |
 | `ignored_columns_resolver` | `null\|callable` | `null` | Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object)) |
 | `root_resolver` | `null\|callable` | `null` | Callable returning extra audit roots of an entity object (see [Histories](../../querying/history.md#-declaring-roots)) |
 | `entity_label_resolver` | `null\|callable` | `null` | Callable building the label of an entity written in the diffs (see [Entity labels](../../querying/history.md#-entity-labels)) |
@@ -263,6 +265,7 @@ $configuration = new Configuration([
 | `max_entries`     | `?int`     | `null`  | Retention: number of most recent entries kept by `audit:clean` |
 | `roots`           | `list<string>` | `[]` | Audit root paths, merged with `#[AuditRoot]` (see [Histories](../../querying/history.md)) |
 | `integrity`       | `?bool`    | `null`  | Chains the entries of this entity, or not, whatever the `integrity` option of the provider (see [Integrity](integrity.md)) |
+| `direct_queries`  | `?string`  | `null`  | `'ignore'`, `'warn'` or `'audit'` for the direct queries on the table of this entity, whatever the `direct_queries` option of the provider (see [Direct Queries](direct-queries.md#-per-entity)) |
 
 `max_age` and `max_entries` take precedence over the `#[Auditable(maxAge: ..., maxEntries: ...)]` values, key by key:
 setting only `max_age` keeps the attribute `maxEntries`, and an explicit `null` disables the attribute value.
@@ -278,6 +281,7 @@ For an entity marked `#[Auditable]`, the configured options combine with the att
   in the configuration.
 - `integrity: true` or `false` takes precedence over `#[Auditable(integrity: ...)]`; `null` keeps the attribute value,
   then the `integrity` option of the provider.
+- `direct_queries` takes precedence over `#[Auditable(directQueries: ...)]` the same way.
 
 ## 👁️ Viewer Configuration
 

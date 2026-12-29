@@ -225,6 +225,10 @@ final class TransactionProcessor implements TransactionProcessorInterface
             return; // if there is no entity diff, do not log it
         }
 
+        if (true === $this->currentTransaction?->isDirect()) {
+            $diff['direct'] = true;
+        }
+
         $this->audit([
             'action' => TransactionType::Update,
             'diff' => $diff,
@@ -257,6 +261,10 @@ final class TransactionProcessor implements TransactionProcessorInterface
                 'source' => $this->summarize($entityManager, $entity, [], $meta, $id),
                 'changes' => [],
             ];
+        }
+
+        if (true === $this->currentTransaction?->isDirect()) {
+            $diff['direct'] = true;
         }
 
         $this->audit([

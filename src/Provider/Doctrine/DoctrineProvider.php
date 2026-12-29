@@ -682,6 +682,11 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
                 $merged[$entity]['integrity'] = $entities[$entity]['integrity'];
             }
 
+            // And a configured "direct_queries", unless null.
+            if (null !== ($entities[$entity]['direct_queries'] ?? null)) {
+                $merged[$entity]['direct_queries'] = $entities[$entity]['direct_queries'];
+            }
+
             // An entity disabled in the configuration is loaded disabled despite #[Auditable]. A configured `true`
             // cannot re-enable an #[Auditable(enabled: false)] entity: auditor-bundle sets it by default on every entity.
             if (false === ($entities[$entity]['enabled'] ?? null)) {
@@ -786,7 +791,9 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
 
     /**
      * Has the DBAL middleware of the connection of $entityManager report the UPDATE and DELETE statements run outside
-     * of a flush, unless the `direct_queries` option is "ignore" (the default).
+     * of a flush, unless the `direct_queries` option is "ignore" (the default). With "ignore", an entity may still set
+     * its own: the first statement that may write tells (the entities are known by then), and the middleware stops
+     * looking when none does.
      */
     private function watchDirectQueries(EntityManagerInterface $entityManager): void
     {
@@ -794,7 +801,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         $driver = $this->getDoctrineSubscriber()->getWrappedDriver($entityManager->getConnection()->getDriver());
         if ($driver instanceof AuditorDriver) {
             // a provider built again for the same connection (tests, workers) replaces the previous one
-            $driver->watchDirectQueries(Configuration::DIRECT_QUERIES_IGNORE === $this->configuration->getDirectQueries() ? null : $this->getDirectQueryAuditor());
+            $driver->watchDirectQueries($this->getDirectQueryAuditor());
         }
     }
 

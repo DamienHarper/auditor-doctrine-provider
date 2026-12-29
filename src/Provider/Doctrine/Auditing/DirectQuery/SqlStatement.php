@@ -51,6 +51,8 @@ final readonly class SqlStatement
 
     private const int PUNCTUATION = 6;
 
+    private const int NUMBER = 7;
+
     /**
      * @param self::DELETE|self::UPDATE $kind
      * @param null|string               $table           table written to, lowercase, without quotes, with its schema;
@@ -67,6 +69,7 @@ final readonly class SqlStatement
      * @param list<string>              $assignedColumns columns set by an UPDATE, lowercase, without quotes
      * @param null|string               $unsupported     why the rows of the statement cannot be read again, null
      *                                                   when they can
+     * @param bool                      $returning       whether the statement ends with a RETURNING clause
      */
     private function __construct(
         public string $kind,
@@ -79,16 +82,17 @@ final readonly class SqlStatement
         public ?string $tail = null,
         public array $assignedColumns = [],
         public ?string $unsupported = null,
+        public bool $returning = false,
     ) {}
 
     /**
-     * Whether $sql may be an UPDATE, DELETE or TRUNCATE statement, looking at its first letter only (after spaces and
+     * Whether $sql may be an UPDATE, DELETE or TRUNCATE statement, looking at its first word only (after spaces and
      * comments): the cheap test run before parse() on every statement.
      */
     public static function mayWrite(string $sql): bool
     {
-        // UPDATE, DELETE, TRUNCATE, or a CTE (WITH … UPDATE / DELETE)
-        return 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+[UDTW]~is', $sql);
+        // UPDATE, DELETE, TRUNCATE, or a CTE (WITH … UPDATE / DELETE); not DROP, RELEASE…
+        return 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:UPDATE|DELETE|TRUNCATE|WITH)\b~is', $sql);
     }
 
     /**
@@ -125,7 +129,9 @@ final readonly class SqlStatement
         foreach (self::tokenize($sql, $backslashEscapes) as [$type, $text, $start]) {
             $gap = mb_substr($sql, $end, $start - $end, '8bit');
             $redacted .= '' === mb_trim($gap) ? $gap : ' ';
-            $redacted .= self::STRING === $type || 1 === preg_match('~^\d[\d.]*$|^\.\d~', $text) ? '?' : $text;
+            // MySQL and MariaDB read "…" as a string, unless their SQL mode has ANSI_QUOTES
+            $isLiteral = self::STRING === $type || self::NUMBER === $type || ($backslashEscapes && self::NAME === $type && '"' === $text[0]);
+            $redacted .= $isLiteral ? '?' : $text;
             $end = $start + mb_strlen($text, '8bit');
         }
 
@@ -156,9 +162,14 @@ final readonly class SqlStatement
     private static function parseUpdate(string $sql, array $tokens): self
     {
         $index = self::skipModifiers($tokens, 1);
+        $refused = self::refusedModifier($tokens, 1, $index);
         [$table, $tableSql, $index] = self::tableName($tokens, $index);
         if (null === $table) {
             return self::unsupported($tokens, self::UPDATE, 'its table could not be read');
+        }
+
+        if (null !== $refused) {
+            return self::unsupported($tokens, self::UPDATE, $refused, $table);
         }
 
         [$alias, $index] = self::alias($tokens, $index);
@@ -187,7 +198,8 @@ final readonly class SqlStatement
             }
 
             $word = self::word($tokens[$i]);
-            if ('FROM' === $word) {
+            // IS [NOT] DISTINCT FROM compares, it reads no table
+            if ('FROM' === $word && 'DISTINCT' !== self::word($tokens[$i - 1] ?? null)) {
                 return self::unsupported($tokens, self::UPDATE, 'it reads other tables (UPDATE … FROM)', $table, true);
             }
 
@@ -217,10 +229,16 @@ final readonly class SqlStatement
             return self::unsupported($tokens, self::DELETE, 'it deletes from several tables');
         }
 
-        $index = self::skipModifiers($tokens, $index + 1);
+        $from = $index + 1;
+        $index = self::skipModifiers($tokens, $from);
+        $refused = self::refusedModifier($tokens, $from, $index);
         [$table, $tableSql, $index] = self::tableName($tokens, $index);
         if (null === $table) {
             return self::unsupported($tokens, self::DELETE, 'its table could not be read');
+        }
+
+        if (null !== $refused) {
+            return self::unsupported($tokens, self::DELETE, $refused, $table);
         }
 
         [$alias, $index] = self::alias($tokens, $index);
@@ -303,9 +321,9 @@ final readonly class SqlStatement
         }
 
         $tail = null;
+        $tailEnd = $end;
         if (null !== $tailIndex) {
             // RETURNING changes nothing to the rows: only ORDER BY and LIMIT are kept
-            $tailEnd = $end;
             for ($i = $tailIndex; $i < $end; ++$i) {
                 if ('RETURNING' === self::word($tokens[$i]) && 0 === $tokens[$i][3]) {
                     $tailEnd = $i;
@@ -319,7 +337,9 @@ final readonly class SqlStatement
             }
         }
 
-        // parameters of the condition and of the tail, in the order of the statement
+        // parameters of the condition and of the tail, in the order of the statement (not those of RETURNING)
+        $returning = $tailEnd < $end;
+        $end = $tailEnd;
         $parameters = [];
         $position = 0;
         $from = $whereIndex ?? $tailIndex ?? $end;
@@ -334,7 +354,7 @@ final readonly class SqlStatement
             }
         }
 
-        return new self($kind, $table, [$table], $tableSql, $alias, $where, $parameters, $tail, $assignedColumns);
+        return new self($kind, $table, [$table], $tableSql, $alias, $where, $parameters, $tail, $assignedColumns, returning: $returning);
     }
 
     /**
@@ -451,6 +471,33 @@ final readonly class SqlStatement
     }
 
     /**
+     * Why a modifier read between $from and $to makes the changes of the statement differ from the rows read with its
+     * condition, null when none does.
+     *
+     * @param list<array{int, string, int, int}> $tokens
+     */
+    private static function refusedModifier(array $tokens, int $from, int $to): ?string
+    {
+        for ($i = $from; $i < $to; ++$i) {
+            $word = self::word($tokens[$i]);
+            if ('ONLY' === $word) {
+                return 'it names ONLY (PostgreSQL): the rows of the inheriting tables would be read with its condition';
+            }
+
+            $conflict = 'OR' === $word ? self::word($tokens[$i + 1] ?? null) : null;
+            if ('REPLACE' === $conflict) {
+                return 'UPDATE OR REPLACE (SQLite) deletes the rows its changes conflict with';
+            }
+
+            if ('FAIL' === $conflict) {
+                return 'UPDATE OR FAIL (SQLite) keeps the changes made before an error';
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * @param list<array{int, string, int, int}> $tokens
      *
      * @return array{?string, string, int} normalized name, name as written, index of the next token
@@ -519,13 +566,18 @@ final readonly class SqlStatement
      */
     private static function tokenize(string $sql, bool $backslashEscapes): array
     {
-        $string = $backslashEscapes ? "'(?:[^'\\\\]|\\\\.|'')*+'" : "'(?:[^']|'')*+'";
+        // PostgreSQL has other strings: E'it\'s' and $tag$it's$tag$
+        $string = $backslashEscapes
+            ? "'(?:[^'\\\\]|\\\\.|'')*+'"
+            : "[eE]'(?:[^'\\\\]|\\\\.|'')*+'|'(?:[^']|'')*+'|\\$(?<tag>[A-Za-z_]\\w*+|)\\$.*?\\$\\k<tag>\\$";
         $quoted = $backslashEscapes ? '"(?:[^"\\\]|\\\.|"")*+"' : '"(?:[^"]|"")*+"';
         $comment = '--[^\r\n]*+|/\*.*?\*/'.($backslashEscapes ? '|#[^\r\n]*+' : '');
-        // a string or a name left open at the end of the statement is read to the end, as the database would refuse it
+        // a string or a name left open at the end of the statement is read to the end, as the database would refuse it;
+        // read byte by byte: a literal may hold binary data, or text that is not UTF-8
         $pattern = '~\G(?:(?<space>\s++)|(?<comment>'.$comment.')|(?<string>'.$string."|'.*+)"
             .'|(?<name>'.$quoted.'|`(?:[^`]|``)*+`|\[[^\]]*+\]|"[^"]*+$|`[^`]*+$)'
-            .'|(?<positional>\?\?|\?)|(?<named>::|:[A-Za-z_]\w*+)|(?<word>[A-Za-z_][\w$]*+)|(?<other>[\d.]+|.))~su';
+            .'|(?<number>(?:0[xX][0-9A-Fa-f_]++|0[bB][01_]++|(?:\d[\d_]*+(?:\.\d*+)?|\.\d++)(?:[eE][+-]?\d++)?)(?![\w$\x80-\xff]))'
+            .'|(?<positional>\?\?|\?)|(?<named>::|:[A-Za-z_]\w*+)|(?<word>[\w\x80-\xff][\w$\x80-\xff]*+)|(?<other>.))~s';
 
         $tokens = [];
         $offset = 0;
@@ -542,6 +594,7 @@ final readonly class SqlStatement
             $type = match (true) {
                 null !== $matches['string'] => self::STRING,
                 null !== $matches['name'] => self::NAME,
+                null !== $matches['number'] => self::NUMBER,
                 null !== $matches['positional'] => '?' === $text ? self::POSITIONAL : self::PUNCTUATION,
                 null !== $matches['named'] => '::' === $text ? self::PUNCTUATION : self::NAMED,
                 null !== $matches['word'] => self::WORD,

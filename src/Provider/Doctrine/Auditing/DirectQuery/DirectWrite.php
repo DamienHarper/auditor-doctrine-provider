@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Auditing\DirectQuery;
 
+use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorDriver;
 use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
@@ -24,6 +25,7 @@ final readonly class DirectWrite
      *                                                 mapping the table
      * @param null|string                 $unsupported why the changes of the statement cannot be audited, null when
      *                                                 they can
+     * @param null|AuditorDriver          $driver      the driver of the connection running it
      */
     public function __construct(
         public SqlStatement $statement,
@@ -33,6 +35,7 @@ final readonly class DirectWrite
         public EntityManagerInterface $entityManager,
         public array $classes,
         public ?string $unsupported,
+        public ?AuditorDriver $driver = null,
     ) {}
 
     /**

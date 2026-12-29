@@ -31,6 +31,10 @@ of magnitude and to compare configurations, and measure your own workload before
   See [Schema v2 migration](#-schema-v2-migration).
 - **Integrity** (2.3, off by default) adds two statements per database transaction (three on SQLite) and a hash
   per entry: about 0.5 to 0.8 ms per flush on a database server, 10 to 50 µs per entry. See [2.3: integrity](#-23-integrity).
+- **Direct queries** (`direct_queries`, off by default): reporting them (`'warn'`) costs about 6 µs per statement;
+  auditing them (`'audit'`) about 0.1 ms per row changed by a bulk `UPDATE` or `DELETE` on MySQL and PostgreSQL, and
+  0.5 to 0.8 ms per single-row statement (two reads and the entries). Flushes are not slower within the noise. See
+  [Direct queries](direct-queries.md#-cost).
 
 ## 🔗 2.3: integrity
 

@@ -7,6 +7,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\SqlStatement;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -43,6 +44,14 @@ final class SqlStatementTest extends TestCase
         yield 'savepoint' => ['SAVEPOINT DOCTRINE_2', false];
 
         yield 'comment only' => ['-- UPDATE', false];
+
+        yield 'drop' => ['DROP TABLE post', false];
+
+        yield 'release savepoint' => ['RELEASE SAVEPOINT DOCTRINE_2', false];
+
+        yield 'a word that starts like one' => ['DELETED', false];
+
+        yield 'multiline comment' => ["/* a\ncomment */\nDELETE FROM post", true];
     }
 
     public function testUpdateOfDql(): void
@@ -150,11 +159,19 @@ final class SqlStatementTest extends TestCase
         yield 'several deletes' => ['DELETE FROM post WHERE id = ?; DELETE FROM author', 'it holds several statements', ['post', 'author']];
 
         yield 'tables of a list' => ['DELETE p, a FROM post p, author a WHERE a.id = p.author_id', 'it deletes from several tables', ['p', 'a', 'author', 'post']];
+
+        yield 'update only' => ['UPDATE ONLY post SET title = ? WHERE id = ?', 'it names ONLY (PostgreSQL): the rows of the inheriting tables would be read with its condition', ['post']];
+
+        yield 'delete only' => ['DELETE FROM ONLY "Post" WHERE id = ?', 'it names ONLY (PostgreSQL): the rows of the inheriting tables would be read with its condition', ['post']];
+
+        yield 'update or replace' => ['UPDATE OR REPLACE post SET title = ?', 'UPDATE OR REPLACE (SQLite) deletes the rows its changes conflict with', ['post']];
+
+        yield 'update or fail' => ['update or fail post SET title = ?', 'UPDATE OR FAIL (SQLite) keeps the changes made before an error', ['post']];
     }
 
     public function testCommentsQuotedNamesAndReturning(): void
     {
-        $statement = SqlStatement::parse("/* c */ -- x\n UPDATE ONLY \"Post\" SET \"Title\" = $1::text WHERE id = ? RETURNING *", false);
+        $statement = SqlStatement::parse("/* c */ -- x\n UPDATE \"Post\" SET \"Title\" = $1::text WHERE id = ? RETURNING *", false);
 
         $this->assertInstanceOf(SqlStatement::class, $statement);
         $this->assertSame('post', $statement->table);
@@ -163,6 +180,33 @@ final class SqlStatementTest extends TestCase
         $this->assertSame('id = ?', $statement->where);
         $this->assertSame([1], $statement->whereParameters, 'A "::" cast is no named parameter.');
         $this->assertNull($statement->tail, 'RETURNING is left out.');
+        $this->assertTrue($statement->returning);
+
+        $statement = SqlStatement::parse("DELETE FROM post WHERE title = 'returning' LIMIT 1", false);
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertFalse($statement->returning);
+    }
+
+    public function testTheParametersOfReturningAreLeftOut(): void
+    {
+        $statement = SqlStatement::parse('UPDATE post SET title = ? WHERE id = ? RETURNING id, ? AS tag', false);
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame([2], $statement->whereParameters);
+
+        $statement = SqlStatement::parse('UPDATE post SET title = :title WHERE id = :id ORDER BY id LIMIT :max RETURNING :tag', false);
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(['id', 'max'], $statement->whereParameters);
+        $this->assertSame('ORDER BY id LIMIT :max', $statement->tail);
+    }
+
+    public function testIsDistinctFromIsNoUpdateFrom(): void
+    {
+        $statement = SqlStatement::parse('UPDATE post SET title = ? WHERE body IS NOT DISTINCT FROM ? AND title is distinct from ?', false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertNull($statement->unsupported);
+        $this->assertSame('body IS NOT DISTINCT FROM ? AND title is distinct from ?', $statement->where);
+        $this->assertSame([2, 3], $statement->whereParameters);
     }
 
     public function testBackslashEscapes(): void
@@ -244,6 +288,37 @@ final class SqlStatementTest extends TestCase
             SqlStatement::redact("UPDATE post SET title = 'secret', body = 'it''s' /* token */, views = 1.5 WHERE id = ? AND x = :x", false),
         );
         $this->assertSame('UPDATE t1 SET a = ?', SqlStatement::redact("UPDATE t1 SET a = 'it\\'s'", true), 'Names keep their digits.');
+    }
+
+    #[TestWith(['UPDATE t SET a = "hunter2", `b` = 0x1F WHERE id = 1e5', true, 'UPDATE t SET a = ?, `b` = ? WHERE id = ?'], 'MySQL')]
+    #[TestWith(['UPDATE "t" SET a = $$it\'s; secret$$, b = $x$a$$b$x$ WHERE id = $1', false, 'UPDATE "t" SET a = ?, b = ? WHERE id = $?'], 'dollar quotes')]
+    #[TestWith(["UPDATE t SET a = E'it\\'s secret', b = e'x''y' WHERE c = .5", false, 'UPDATE t SET a = ?, b = ? WHERE c = ?'], 'escaped strings of PostgreSQL')]
+    #[TestWith(["UPDATE t SET a = X'1F', b2 = -1.5E-3, c = 0b11 LIMIT 10", false, 'UPDATE t SET a = X?, b2 = -?, c = ? LIMIT ?'], 'numbers')]
+    public function testRedactTheLiteralsOfEachDatabase(string $sql, bool $backslashEscapes, string $expected): void
+    {
+        $this->assertSame($expected, SqlStatement::redact($sql, $backslashEscapes));
+    }
+
+    public function testAStringThatHoldsAKeywordIsNotRead(): void
+    {
+        $statement = SqlStatement::parse("UPDATE t SET a = E'\\' WHERE ', b = $\$ WHERE '$\$ WHERE id = ?", false);
+
+        $this->assertSame('id = ?', $statement?->where);
+        $this->assertSame(['a', 'b'], $statement->assignedColumns);
+    }
+
+    public function testBytesThatAreNotUtf8(): void
+    {
+        $statement = SqlStatement::parse("UPDATE posts SET title = 'caf\xE9' WHERE id = 1", true);
+        $this->assertSame('posts', $statement?->table);
+        $this->assertSame('id = 1', $statement->where);
+
+        $this->assertSame('café', SqlStatement::parse('DELETE FROM Café', true)?->table);
+    }
+
+    public function testANameThatStartsWithADigit(): void
+    {
+        $this->assertSame('2fa_codes', SqlStatement::parse('DELETE FROM 2fa_codes', true)?->table);
     }
 
     public function testNormalize(): void
