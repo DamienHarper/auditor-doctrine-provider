@@ -30,7 +30,7 @@ use DH\Auditor\Revert\ConflictStrategy;
 $reverter = new Reverter($provider);        // the DoctrineProvider
 
 try {
-    $reverter->revert($transactionId, ConflictStrategy::Refuse);
+    $reverter->revert($transactionId, ConflictStrategy::Refuse);    // and the fingerprint() of the plan, if it was shown
 } catch (RevertException $exception) {
     foreach ($exception->plan->obstacles as $obstacle) {
         $logger->warning($obstacle->message);
@@ -49,7 +49,7 @@ offering them the revert, which ignores the roles and the read scope.
 - The reverter works on **an entity manager of its own**, with the connection, the configuration and the event manager
   of yours: your listeners run, and what your entity manager holds is neither flushed nor refreshed. Clear it
   afterwards.
-- The rows are locked (`SELECT … FOR UPDATE`) before they are compared with the audit entries.
+- The rows are all locked (`SELECT … FOR UPDATE`) before anything is read and compared with the audit entries.
 - The values are written in the properties, as Doctrine does when it reads a row: the setters and the constructor are not
   called.
 - `plan()` flushes nothing, but it schedules the changes to see their effects: the `prePersist` and `preRemove`
@@ -76,7 +76,12 @@ soft deletes it.
   it).
 - [Masked](attributes.md) and binary fields are not put back. Ignored fields come back empty; a mandatory one prevents
   the entity from being created again, unless a `prePersist` listener fills it.
-- An entity cannot be deleted while another one, which the action did not create, refers to it.
+- An entity cannot be deleted while another one, which the action did not create, refers to it or is linked to it, nor
+  when that takes another one along (`cascade: ['remove']`, `orphanRemoval`).
+- Doctrine inserts before it deletes: an action that replaced an entity by another one with the same unique value (in
+  two flushes) is refused by the database, as is one that exchanged unique values.
+- Call `revert()` outside of a transaction that already read something, on MySQL and MariaDB: with their default
+  isolation level (`REPEATABLE READ`), it would not see what was committed since that first read.
 - The transactions reverted together must belong to one entity manager.
 - Entries in the format of auditor 4 (schema v1) are refused, even in a migrated table, unless their diffs were
   converted (`audit:schema:migrate --convert-diffs`).

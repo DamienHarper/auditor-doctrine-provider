@@ -20,6 +20,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\StatementLog;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use DH\Auditor\User\User;
 use Doctrine\ORM\EntityManagerInterface;
@@ -187,6 +188,53 @@ final class ReverterTest extends TestCase
 
         $this->assertSame([ObstacleKind::Referenced], $this->kinds($plan->obstacles));
         $this->assertSame('coauthor', $plan->obstacles[0]->field);
+    }
+
+    public function testThePlanWrittenIsTheOneThatWasConfirmed(): void
+    {
+        $author = $this->author('Ann');
+        $transaction = $this->flush(static fn (): Author => $author->setFullname('Bob'));
+        $reverter = new Reverter($this->provider);
+        $confirmed = $reverter->plan($transaction, ConflictStrategy::Overwrite)->fingerprint();
+        $this->flush(static fn (): Author => $author->setFullname('Carl'));
+
+        try {
+            $reverter->revert($transaction, ConflictStrategy::Overwrite, $confirmed);
+            $this->fail('The author was renamed since the confirmation.');
+        } catch (RevertException $exception) {
+            $this->assertSame([], $exception->plan->obstacles);
+            $this->assertSame('Carl', $exception->plan->operations[0]->previous['fullname']);
+        }
+
+        $this->assertSame('Carl', $this->fresh(Author::class, $author->getId())->getFullname());
+        $reverter->revert($transaction, ConflictStrategy::Overwrite, $reverter->plan($transaction, ConflictStrategy::Overwrite)->fingerprint());
+        $this->assertSame('Ann', $this->fresh(Author::class, $author->getId())->getFullname());
+    }
+
+    /**
+     * On MySQL, a plain SELECT before a lock would hide what another transaction commits while the lock is waited for.
+     */
+    public function testEveryObjectIsLockedBeforeAnythingIsRead(): void
+    {
+        $author = $this->author('Ann');
+        $post = $this->post('Hello');
+        $transaction = $this->flush(static function () use ($author, $post): void {
+            $author->setFullname('Bob');
+            $post->setTitle('Bye');
+        });
+        $pdo = $this->entityManager()->getConnection()->getNativeConnection();
+        $this->assertInstanceOf(\PDO::class, $pdo);
+        $log = StatementLog::attach($pdo);
+
+        try {
+            new Reverter($this->provider)->revert($transaction);
+        } finally {
+            StatementLog::detach($pdo);
+        }
+
+        $first = $log->firstExecution('SELECT author');
+        $this->assertNotNull($first);
+        $this->assertSame($first + 1, $log->firstExecution('SELECT post'));
     }
 
     public function testAssociationsAndLinksAreUndone(): void

@@ -315,12 +315,15 @@ trait AuditTrait
      * keys that changed, so a JSON object whose own keys are 'new'/'old' gives a deep diff shaped like
      * a field diff: 'deep_diffs' lists the fields whose change is a deep diff to tell them apart.
      *
+     * $transaction knows the identifiers of the entities deleted with the change: Doctrine resets the generated ones
+     * once the DELETE statement has run.
+     *
      * @throws MappingException
      * @throws Exception
      * @throws ConversionException
      * @throws ORMMappingException
      */
-    private function diff(EntityManagerInterface $entityManager, object $entity, array $changeset, ?ClassMetadata $meta = null): array
+    private function diff(EntityManagerInterface $entityManager, object $entity, array $changeset, ?ClassMetadata $meta = null, ?Transaction $transaction = null): array
     {
         $meta ??= $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
         $connection = $entityManager->getConnection();
@@ -383,8 +386,8 @@ trait AuditTrait
                 && $meta->hasAssociation($fieldName)
                 && $meta->isSingleValuedAssociation($fieldName)
             ) {
-                $o = $this->summarize($entityManager, $old);
-                $n = $this->summarize($entityManager, $new);
+                $o = $this->summarize($entityManager, $old, knownId: \is_object($old) ? $transaction?->getRemovedId($old) : null);
+                $n = $this->summarize($entityManager, $new, knownId: \is_object($new) ? $transaction?->getRemovedId($new) : null);
             }
 
             if ($o !== $n) {

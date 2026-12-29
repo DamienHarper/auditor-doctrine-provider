@@ -39,6 +39,9 @@ final class RevertStore implements RevertStoreInterface
 
     private readonly ObjectIdentifier $identifier;
 
+    /** @var array<string, true> objects whose row is locked */
+    private array $locked = [];
+
     /**
      * @param EntityManagerInterface $entityManager without filter: the soft deleted entities are read too
      * @param bool                   $lock          whether to lock the rows read, in the transaction of the revert
@@ -95,16 +98,17 @@ final class RevertStore implements RevertStoreInterface
             $connection = $this->entityManager->getConnection();
             $type = $this->getType($connection, $meta, $field);
             \assert($type instanceof Type);
+            $typeName = DoctrineHelper::getTypeName($connection, $type);
 
             return new Field(match (true) {
                 $isMasked => FieldKind::Masked,
                 $this->isAutomatic($meta, $field) => FieldKind::Automatic,
                 // nothing converts an auditable value back; a binary value may be written as the name of its resource
                 $type instanceof NeedsConversionToAuditableType,
-                \in_array(DoctrineHelper::getTypeName($connection, $type), [Types::BLOB, Types::BINARY], true) => FieldKind::Unreadable,
+                \in_array($typeName, [Types::BLOB, Types::BINARY], true) => FieldKind::Unreadable,
                 \in_array($type, DoctrineHelper::jsonTypes($connection), true) => FieldKind::Json,
                 default => FieldKind::Value,
-            }, true === $mapping->nullable);
+            }, true === $mapping->nullable, \in_array($typeName, [Types::DECIMAL, Types::NUMBER, Types::FLOAT, Types::SMALLFLOAT], true));
         }
 
         if ($meta->hasAssociation($field) && $meta->getAssociationMapping($field)->isToOneOwningSide()) {
@@ -191,19 +195,36 @@ final class RevertStore implements RevertStoreInterface
 
         $class = $meta->getName();
         $idField = $meta->getSingleIdentifierFieldName();
-        $id = $meta->hasField($idField) ? $this->phpValue($meta, $idField, $object->id) : $object->id;
+        $id = $this->identifierValue($meta, $object);
         $managed = $this->entityManager->getUnitOfWork()->tryGetById([$idField => $id], $meta->rootEntityName);
         if (\is_object($managed) && !$this->entityManager->getUnitOfWork()->isUninitializedObject($managed)) {
             return $managed;
         }
 
-        if ($this->lock) {
-            // locked before it is read, with a statement of its own (some platforms refuse to lock the joins of a
-            // class table inheritance)
-            $this->entityManager->getUnitOfWork()->getEntityPersister($class)->lock([$idField => $id], LockMode::PESSIMISTIC_WRITE);
-        }
+        $this->lock($object);
 
         return $this->entityManager->find($class, [$idField => $id]);
+    }
+
+    /**
+     * Locks the row of an object, in the transaction of a revert, with a statement of its own: some platforms refuse to
+     * lock the joins of a class table inheritance.
+     *
+     * The objects of an action are all locked before anything is read. With the isolation level of MySQL (REPEATABLE
+     * READ), the first plain SELECT of a transaction sets what the next ones see: they would miss what another
+     * transaction commits while a lock is waited for.
+     */
+    public function lock(Reference $object): void
+    {
+        $meta = $this->metadata($object->class);
+        if (!$this->lock || isset($this->locked[(string) $object]) || !$meta instanceof ClassMetadata || $meta->isIdentifierComposite) {
+            return;
+        }
+
+        $this->locked[(string) $object] = true;
+        $this->entityManager->getUnitOfWork()->getEntityPersister($meta->getName())
+            ->lock([$meta->getSingleIdentifierFieldName() => $this->identifierValue($meta, $object)], LockMode::PESSIMISTIC_WRITE)
+        ;
     }
 
     public function reference(object $entity): Reference
@@ -225,6 +246,11 @@ final class RevertStore implements RevertStoreInterface
         $type = $this->getType($connection, $meta, $field);
         if (null === $value || !$type instanceof Type || \in_array($type, DoctrineHelper::jsonTypes($connection), true)) {
             return $value;
+        }
+
+        if (\is_string($value) && \in_array(DoctrineHelper::getTypeName($connection, $type), ['uuid_binary', 'uuid_binary_ordered_time'], true)) {
+            // the entries hold the text, from which these types (ramsey/uuid-doctrine) only build their bytes
+            $value = $type->convertToDatabaseValue($value, $connection->getDatabasePlatform());
         }
 
         // a backed enum is built from its value by the property accessor of Doctrine
@@ -260,6 +286,16 @@ final class RevertStore implements RevertStoreInterface
         $mapping = $meta->getAssociationMapping($field);
 
         return !$mapping->isToOneOwningSide() || array_all($mapping->joinColumns, static fn (object $column): bool => false !== $column->nullable);
+    }
+
+    /**
+     * @param ClassMetadata<object> $meta
+     */
+    private function identifierValue(ClassMetadata $meta, Reference $object): mixed
+    {
+        $idField = $meta->getSingleIdentifierFieldName();
+
+        return $meta->hasField($idField) ? $this->phpValue($meta, $idField, $object->id) : $object->id;
     }
 
     /**

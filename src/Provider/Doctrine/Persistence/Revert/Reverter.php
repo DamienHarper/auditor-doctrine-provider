@@ -29,6 +29,7 @@ use Doctrine\DBAL\Exception\ConstraintViolationException;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
+use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
 
 /**
  * Reverts whole actions: the entities a transaction created are deleted, the ones it deleted are created again with
@@ -63,7 +64,7 @@ final readonly class Reverter implements ReverterInterface
         }
     }
 
-    public function revert(array|string $transactionIds, ConflictStrategy $strategy = ConflictStrategy::Refuse): RevertPlan
+    public function revert(array|string $transactionIds, ConflictStrategy $strategy = ConflictStrategy::Refuse, ?string $fingerprint = null): RevertPlan
     {
         $transactionIds = self::ids($transactionIds);
         $entries = $this->getEntries($transactionIds);
@@ -72,9 +73,11 @@ final readonly class Reverter implements ReverterInterface
         $stack = $this->provider->getAuditor()->getConfiguration()->getBlameContextStack();
 
         try {
-            return $entityManager->getConnection()->transactional(function () use ($entityManager, $identifiers, $entries, $transactionIds, $strategy, $stack): RevertPlan {
-                $plan = $this->prepare($entityManager, new RevertStore($this->provider, $entityManager, true), $identifiers, $entries, $transactionIds, $strategy);
-                if ([] !== $plan->obstacles) {
+            return $entityManager->getConnection()->transactional(function () use ($entityManager, $identifiers, $entries, $transactionIds, $strategy, $fingerprint, $stack): RevertPlan {
+                $store = new RevertStore($this->provider, $entityManager, true);
+                self::lock($store, $entries);
+                $plan = $this->prepare($entityManager, $store, $identifiers, $entries, $transactionIds, $strategy);
+                if ([] !== $plan->obstacles || (null !== $fingerprint && !hash_equals($plan->fingerprint(), $fingerprint))) {
                     throw new RevertException($plan);
                 }
 
@@ -141,6 +144,26 @@ final readonly class Reverter implements ReverterInterface
         $message = \sprintf('The database refused the changes: %s', $exception->getPrevious()?->getMessage() ?? $exception->getMessage());
 
         return new RevertException(new RevertPlan($transactionIds, [], [new Obstacle(ObstacleKind::Rejected, $object, $message)]), $exception);
+    }
+
+    /**
+     * Locks the objects of the entries, always in the same order.
+     *
+     * @param list<Entry> $entries
+     */
+    private static function lock(RevertStore $store, array $entries): void
+    {
+        $objects = [];
+        foreach ($entries as $entry) {
+            $class = $entry->getDiffSource()['class'] ?? null;
+            if (\is_string($class)) {
+                $object = new Reference($class, $entry->objectId);
+                $objects[(string) $object] = $object;
+            }
+        }
+
+        ksort($objects, SORT_STRING);
+        array_walk($objects, $store->lock(...));
     }
 
     /**
@@ -361,7 +384,7 @@ final readonly class Reverter implements ReverterInterface
             $entityManager->remove($entity);
         }
 
-        foreach ($entityManager->getUnitOfWork()->getScheduledEntityDeletions() as $entity) {
+        foreach ([...$entityManager->getUnitOfWork()->getScheduledEntityDeletions(), ...$this->orphans($entityManager, $store, $plan)] as $entity) {
             if (!\in_array($entity, $planned, true)) {
                 $reference = $store->reference($entity);
                 $obstacles[] = new Obstacle(ObstacleKind::Referenced, $reference, \sprintf('%s: it would be deleted too, but the action did not create it.', $reference));
@@ -381,7 +404,29 @@ final readonly class Reverter implements ReverterInterface
     }
 
     /**
-     * The entities that refer to $entity once the plan is applied.
+     * The entities that the flush deletes because the plan takes them away from their owner (orphanRemoval of a to-one
+     * association).
+     *
+     * @return iterable<object>
+     */
+    private function orphans(EntityManagerInterface $entityManager, RevertStore $store, RevertPlan $plan): iterable
+    {
+        foreach ($plan->operations as $operation) {
+            $meta = $entityManager->getClassMetadata($operation->object->class);
+            foreach ($operation->previous as $name => $previous) {
+                $orphan = $previous instanceof Reference && \in_array($operation->kind, [OperationKind::Update, OperationKind::Restore], true) && $meta->getAssociationMapping($name)->orphanRemoval
+                    ? $store->find($previous)
+                    : null;
+                if (null !== $orphan) {
+                    yield $orphan;
+                }
+            }
+        }
+    }
+
+    /**
+     * The entities that refer to $entity once the plan is applied: a to-one association, or a link of a many-to-many
+     * one, whose row would go with it.
      *
      * @return iterable<array{object, string}>
      */
@@ -397,13 +442,21 @@ final readonly class Reverter implements ReverterInterface
 
             foreach ($meta->associationMappings as $name => $mapping) {
                 // an inherited association is read once, with the class that declares it
-                if (!$mapping->isToOneOwningSide() || null !== $mapping->inherited || !is_a($class, $mapping->targetEntity, true)) {
+                $isManyToMany = $mapping instanceof ManyToManyOwningSideMapping;
+                if ((!$mapping->isToOneOwningSide() && !$isManyToMany) || null !== $mapping->inherited || !is_a($class, $mapping->targetEntity, true)) {
                     continue;
                 }
 
                 // the plan changes $changed objects at most: one more tells whether another one is left
-                foreach ($entityManager->getRepository($meta->getName())->findBy([$name => $entity], null, $changed + 1) as $referrer) {
-                    if (!$uow->isScheduledForDelete($referrer) && $entity === DoctrineHelper::getReflectionPropertyValue($meta, $name, $referrer)) {
+                /** @var list<object> $referrers */
+                $referrers = $isManyToMany
+                    ? $entityManager->createQueryBuilder()->select('e')->from($meta->getName(), 'e')->where(':entity MEMBER OF e.'.$name)->setParameter('entity', $entity)->setMaxResults($changed + 1)->getQuery()->getResult()
+                    : $entityManager->getRepository($meta->getName())->findBy([$name => $entity], null, $changed + 1);
+                foreach ($referrers as $referrer) {
+                    $refers = $isManyToMany
+                        ? self::collection($meta, $referrer, $name)->contains($entity)
+                        : $entity === DoctrineHelper::getReflectionPropertyValue($meta, $name, $referrer);
+                    if ($refers && !$uow->isScheduledForDelete($referrer)) {
                         yield [$referrer, $name];
                     }
                 }

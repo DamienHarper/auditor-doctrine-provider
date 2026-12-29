@@ -11,14 +11,18 @@ use DH\Auditor\Provider\Doctrine\Persistence\Revert\Reverter;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Provider\Doctrine\Service\StorageService;
 use DH\Auditor\Revert\ConflictStrategy;
+use DH\Auditor\Revert\Obstacle;
 use DH\Auditor\Revert\ObstacleKind;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Animal;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Cat;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Card;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Member;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Product;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\ProductStatus;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Sheet;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\UuidBinaryType;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Warranty;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\DefaultSchemaSetupTrait;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
@@ -28,6 +32,7 @@ use Gedmo\Timestampable\TimestampableListener;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Uid\Uuid;
 
 /**
  * Every kind of field, of identifier and of inheritance goes back to the database as it was.
@@ -197,10 +202,78 @@ final class ReverterMappingTest extends TestCase
 
         new Reverter($this->provider)->revert([$updated, $deleted]);
 
+        if ($connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $connection->executeStatement('PRAGMA foreign_keys = OFF');
+        }
+
         $this->entityManager()->clear();
         $entity = $this->entityManager()->find($class, $id);
         $this->assertInstanceOf($class, $entity);
         $this->assertSame('Before', $entity->getLabel());
+    }
+
+    /**
+     * The card that a member leaves is deleted by the flush: one that the action did not create is not lost for it.
+     */
+    public function testAnOrphanThatTheActionDidNotCreateIsNotDeleted(): void
+    {
+        $entityManager = $this->entityManager();
+        $member = new Member(Uuid::v7(), new Card('old'));
+        $other = new Card('other');
+        $this->flush(static function () use ($entityManager, $member, $other): void {
+            $entityManager->persist($member);
+            $entityManager->persist($other);
+        }, Member::class);
+        $transaction = $this->flush(static fn (): Card => $member->card = $other, Member::class);
+
+        $plan = new Reverter($this->provider)->plan($transaction, ConflictStrategy::Overwrite);
+        $this->assertSame([[ObstacleKind::Referenced, Card::class.'#'.$other->id]], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, (string) $obstacle->object], $plan->obstacles));
+
+        // the card that the action itself created goes with it
+        $transaction = $this->flush(static fn (): Card => $member->card = new Card('new'), Member::class);
+        new Reverter($this->provider)->revert($transaction);
+        $entityManager->clear();
+        $this->assertSame('other', $entityManager->find(Member::class, $member->id)?->card?->number);
+        $this->assertCount(1, $entityManager->getRepository(Card::class)->findAll());
+    }
+
+    /**
+     * The link is in the entries of the member: those of the card do not tell it.
+     */
+    public function testAnEntityLinkedSinceIsNotDeleted(): void
+    {
+        $entityManager = $this->entityManager();
+        $member = new Member(Uuid::v7());
+        $this->flush(static fn () => $entityManager->persist($member), Member::class);
+        $card = new Card('spare');
+        $created = $this->flush(static fn () => $entityManager->persist($card), Card::class);
+        $linked = $this->flush(static fn () => $member->spares->add($card), Member::class);
+
+        $plan = new Reverter($this->provider)->plan($created, ConflictStrategy::Overwrite);
+        $this->assertSame([ObstacleKind::Referenced], array_column($plan->obstacles, 'kind'));
+        $this->assertSame([Member::class.'#'.$member->id, 'spares'], [(string) $plan->obstacles[0]->object, $plan->obstacles[0]->field]);
+
+        $this->assertTrue(new Reverter($this->provider)->revert([$created, $linked])->isExecutable(), 'Unless the link is reverted too.');
+    }
+
+    /**
+     * The entries hold the text of these identifiers, not their bytes.
+     */
+    public function testABinaryUuid(): void
+    {
+        $entityManager = $this->entityManager();
+        $member = new Member(Uuid::v7());
+        $member->badge = $badge = Uuid::v4();
+        $created = $this->flush(static fn () => $entityManager->persist($member), Member::class);
+        $updated = $this->flush(static fn (): Uuid => $member->badge = Uuid::v4(), Member::class);
+
+        new Reverter($this->provider)->revert($updated);
+        $entityManager->clear();
+        $this->assertSame((string) $badge, (string) $entityManager->find(Member::class, $member->id)?->badge);
+
+        new Reverter($this->provider)->revert($created);
+        $entityManager->clear();
+        $this->assertNull($entityManager->find(Member::class, $member->id));
     }
 
     public function testTheMetadataOfTheApplicationIsLeftAsItWas(): void
@@ -262,6 +335,7 @@ final class ReverterMappingTest extends TestCase
 
     private function createAndInitDoctrineProvider(): void
     {
+        UuidBinaryType::register();
         $this->provider = new DoctrineProvider($this->createProviderConfiguration(['full_snapshot_on_remove' => true === ($this->providedData()[0] ?? false)]));
         $this->createAuditor()->registerProvider($this->provider);
         $entityManager = $this->createEntityManager([
@@ -278,6 +352,8 @@ final class ReverterMappingTest extends TestCase
             Product::class => ['enabled' => true],
             Sheet::class => ['enabled' => true],
             Warranty::class => ['enabled' => true],
+            Member::class => ['enabled' => true],
+            Card::class => ['enabled' => true],
             Cat::class => ['enabled' => true],
             Vehicle::class => ['enabled' => true],
             Car::class => ['enabled' => true],

@@ -202,7 +202,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
         $this->audit([
             'action' => TransactionType::Insert,
-            'diff' => $this->diff($entityManager, $entity, $ch, $meta),
+            'diff' => $this->diff($entityManager, $entity, $ch, $meta, $this->currentTransaction),
             'table' => $meta->getTableName(),
             'schema' => $meta->getSchemaName(),
             'id' => $this->id($entityManager, $entity, $meta),
@@ -219,7 +219,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
     private function update(EntityManagerInterface $entityManager, object $entity, array $ch, string $transactionId): void
     {
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
-        $diff = $this->diff($entityManager, $entity, $ch, $meta);
+        $diff = $this->diff($entityManager, $entity, $ch, $meta, $this->currentTransaction);
 
         if ([] === $diff['changes']) {
             return; // if there is no entity diff, do not log it
