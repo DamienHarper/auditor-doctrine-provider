@@ -76,15 +76,23 @@ final readonly class SchemaManager
                 continue;
             }
 
-            // any legacy column: a table that lost transaction_hash (to a Doctrine migration, say) may still hold
-            // the legacy blame columns, which audit:schema:update would drop without migrating them
-            $table = $schema->getTable($auditTableName);
-            if ([] !== array_filter(['transaction_hash', 'blame_user', 'blame_user_fqdn', 'blame_user_firewall', 'ip'], $table->hasColumn(...))) {
+            if ($this->isLegacyAuditTable($schema->getTable($auditTableName))) {
                 $legacy[] = $auditTableName;
             }
         }
 
         return array_values(array_unique($legacy));
+    }
+
+    /**
+     * Whether an audit table has any legacy column: a table that lost transaction_hash (to a Doctrine migration, say)
+     * may still hold the legacy blame columns, which audit:schema:update would drop without migrating them.
+     *
+     * @internal
+     */
+    public function isLegacyAuditTable(Table $table): bool
+    {
+        return array_any(['transaction_hash', 'blame_user', 'blame_user_fqdn', 'blame_user_firewall', 'ip'], $table->hasColumn(...));
     }
 
     public function updateAuditSchema(?array $sqls = null, ?callable $callback = null): void

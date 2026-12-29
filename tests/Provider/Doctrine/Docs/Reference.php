@@ -8,6 +8,7 @@ use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\AdoptAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CleanAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\CreateCheckpointCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\DoctorCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\ExportAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\GenerateIntegrityKeyCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\MigrateSchemaCommand;
@@ -27,6 +28,7 @@ final class Reference
      * @var list<class-string<Command>>
      */
     private const array COMMANDS = [
+        DoctorCommand::class,
         UpdateSchemaCommand::class,
         MigrateSchemaCommand::class,
         CleanAuditLogsCommand::class,
