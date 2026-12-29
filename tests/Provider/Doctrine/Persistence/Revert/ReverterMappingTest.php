@@ -187,6 +187,7 @@ final class ReverterMappingTest extends TestCase
             $this->fail('The SKU is taken.');
         } catch (RevertException $exception) {
             $this->assertSame([ObstacleKind::Rejected], array_column($exception->plan->obstacles, 'kind'));
+            $this->assertNull($exception->plan->obstacles[0]->object, 'Doctrine does not tell which entity was refused.');
             $this->assertInstanceOf(UniqueConstraintViolationException::class, $exception->getPrevious());
         }
 
@@ -370,6 +371,42 @@ final class ReverterMappingTest extends TestCase
         $plan = new Reverter($this->provider)->plan($transaction, ConflictStrategy::Skip);
 
         $this->assertSame([[ObstacleKind::Unsupported, Car::class.'#'.$id]], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, (string) $obstacle->object], $plan->obstacles));
+    }
+
+    /**
+     * The revert would leave no entry.
+     */
+    #[TestWith(['entity'])]
+    #[TestWith(['auditor'])]
+    public function testAnEntityWhoseAuditIsDisabledIsAnObstacle(string $disabled): void
+    {
+        $product = $this->product();
+        $transaction = $this->flush(static fn (): string => $product->sku = 'A', Product::class);
+        match ($disabled) {
+            'entity' => $this->provider->getConfiguration()->disableAuditFor(Product::class),
+            'auditor' => $this->provider->getAuditor()->getConfiguration()->disable(),
+        };
+
+        $plan = new Reverter($this->provider)->plan($transaction, ConflictStrategy::Skip);
+
+        $this->assertSame([ObstacleKind::Unsupported], array_column($plan->obstacles, 'kind'));
+    }
+
+    /**
+     * Every database but SQLite rounds it: the entry holds the value that the application gave.
+     */
+    public function testADecimalThatTheDatabaseRounds(): void
+    {
+        $product = $this->product();
+        $price = $product->price;
+        $transaction = $this->flush(static function () use ($product): void {
+            $product->price = '33.336';
+            $product->weight = 100 / 3;
+        }, Product::class);
+
+        new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame((float) $price, (float) $this->row($product->id)['price']);
     }
 
     public function testTheKeyOfAnEntityThatIsNotAuditedIsNoError(): void

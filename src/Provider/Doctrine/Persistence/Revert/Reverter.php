@@ -96,7 +96,7 @@ final readonly class Reverter implements ReverterInterface
                     } catch (DBALException|ORMException|ORMInvalidArgumentException $exception) {
                         throw $exception;
                     } catch (\Exception $exception) {
-                        throw self::rejected($entries, $transactionIds, self::REFUSED, $exception);
+                        throw self::rejected($transactionIds, self::REFUSED, $exception);
                     }
                 }
 
@@ -104,7 +104,7 @@ final readonly class Reverter implements ReverterInterface
             });
         } catch (ConstraintViolationException $constraintViolationException) {
             // an unique value taken since, a row of a table that no entity maps…
-            throw self::rejected($entries, $transactionIds, 'The database refused the changes', $constraintViolationException);
+            throw self::rejected($transactionIds, 'The database refused the changes', $constraintViolationException);
         } finally {
             $identifiers->restore();
             $this->provider->getDoctrineSubscriber()->forget($entityManager);
@@ -163,15 +163,15 @@ final readonly class Reverter implements ReverterInterface
     }
 
     /**
-     * @param non-empty-list<Entry>  $entries
+     * The flush does not tell which object was refused.
+     *
      * @param non-empty-list<string> $transactionIds
      */
-    private static function rejected(array $entries, array $transactionIds, string $reason, \Exception $exception): RevertException
+    private static function rejected(array $transactionIds, string $reason, \Exception $exception): RevertException
     {
-        $object = new Reference((string) ($entries[0]->getDiffSource()['class'] ?? $entries[0]->entity), $entries[0]->objectId);
         $message = \sprintf('%s: %s', $reason, ($exception instanceof DBALException ? $exception->getPrevious() : null)?->getMessage() ?? $exception->getMessage());
 
-        return new RevertException(new RevertPlan($transactionIds, [], [new Obstacle(ObstacleKind::Rejected, $object, $message)]), $exception);
+        return new RevertException(new RevertPlan($transactionIds, [], [new Obstacle(ObstacleKind::Rejected, null, $message)]), $exception);
     }
 
     /**
@@ -332,8 +332,8 @@ final readonly class Reverter implements ReverterInterface
     }
 
     /**
-     * The objects of the entities that are not audited any more, whose entries are read with the ones of another entity of
-     * their table: nothing would tell that they were reverted.
+     * The objects of the entities that are not audited any more (disabled, or whose entries are read with the ones of
+     * another entity of their table): nothing would tell that they were reverted.
      *
      * @param list<Entry> $entries
      *
@@ -344,7 +344,7 @@ final readonly class Reverter implements ReverterInterface
         $obstacles = [];
         foreach ($entries as $entry) {
             $class = $entry->getDiffSource()['class'] ?? null;
-            if (\is_string($class) && !$this->provider->hasAuditTable($class)) {
+            if (\is_string($class) && !$this->provider->isAudited($class)) {
                 $object = new Reference($class, $entry->objectId);
                 $obstacles[(string) $object] = new Obstacle(ObstacleKind::Unsupported, $object, \sprintf('%s: its entity is not audited any more.', $object));
             }

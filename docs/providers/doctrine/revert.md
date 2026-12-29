@@ -54,7 +54,8 @@ offering them the revert, which ignores the roles and the read scope.
   called.
 - `plan()` flushes nothing, but it schedules the changes to see their effects: the `prePersist` and `preRemove`
   listeners run. Keep side effects (an e-mail, a file) in the `post*` events.
-- A listener that throws an exception prevents the whole revert: its message is the reason of a `Rejected` obstacle.
+- A listener that throws an exception prevents the whole revert: its message is the reason of a `Rejected` obstacle. When it
+  is thrown by the flush, or by the database, nothing tells which entity was refused: the obstacle names none.
   Exceptions of Doctrine and errors of PHP are thrown as they are.
 - A generated identifier is written as it was. The sequence or the auto-increment does not move.
 
@@ -85,8 +86,9 @@ They add to the [limits that do not depend on the provider](https://damienharper
   default value of its class. The plan tells it (`UnknownState`), as the field may also have been added to the class since.
 - The `prePersist` listeners run on an entity created again, and may fill what the plan does not hold, but they do not
   replace the values of the plan. On the update of an existing entity, the `preUpdate` listeners have the last word.
-- An entity that is not audited any more is an obstacle (`Unsupported`) when its entries are read with the ones of
-  another entity of the same table (single table inheritance). When its audit table is not read any more, nothing tells
+- An entity whose audit is disabled is an obstacle (`Unsupported`): the revert would leave no trace. So is one that is
+  not audited any more, when its entries are read with the ones of another entity of the same table (single table
+  inheritance). When its audit table is not read any more, nothing tells
   that it was part of the action.
 - A field whose type never writes a value twice in the same way (an encryption with a nonce) is not put back: nothing
   tells whether it changed since. The type must be deterministic to be compared.

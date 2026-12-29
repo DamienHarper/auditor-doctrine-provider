@@ -134,6 +134,7 @@ final class RevertStore implements RevertStoreInterface
             $type = $this->getType($connection, $meta, $field);
             \assert($type instanceof Type);
             $typeName = DoctrineHelper::getTypeName($connection, $type);
+            $isDecimal = \in_array($typeName, [Types::DECIMAL, Types::NUMBER], true) && null === $mapping->columnDefinition;
 
             return new Field(match (true) {
                 $isMasked => FieldKind::Masked,
@@ -144,7 +145,7 @@ final class RevertStore implements RevertStoreInterface
                 \in_array($typeName, [Types::BLOB, Types::BINARY], true) => FieldKind::Unreadable,
                 \in_array($type, DoctrineHelper::jsonTypes($connection), true) => FieldKind::Json,
                 default => FieldKind::Value,
-            }, true === $mapping->nullable, \in_array($typeName, [Types::DECIMAL, Types::NUMBER, Types::FLOAT, Types::SMALLFLOAT], true));
+            }, true === $mapping->nullable, \in_array($typeName, [Types::DECIMAL, Types::NUMBER, Types::FLOAT, Types::SMALLFLOAT], true), $isDecimal ? $mapping->scale ?? 0 : null);
         }
 
         if ($meta->hasAssociation($field) && $meta->getAssociationMapping($field)->isToOneOwningSide()) {
@@ -200,7 +201,7 @@ final class RevertStore implements RevertStoreInterface
 
     public function isAudited(string $class): bool
     {
-        return $this->provider->hasAuditTable($class);
+        return $this->provider->isAudited($class);
     }
 
     public function history(Reference $object): array
