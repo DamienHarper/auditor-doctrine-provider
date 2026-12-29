@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DH\Auditor\Provider\Doctrine\Persistence\Command;
 
 use DH\Auditor\Auditor;
+use DH\Auditor\Provider\Doctrine\Auditing\Attribute\ObsoleteAttributeFinder;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Schema\SchemaManager;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Command\UpdateSchemaCommandTest;
@@ -27,6 +28,7 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 final class UpdateSchemaCommand extends Command
 {
     use LockableTrait;
+    use ObsoleteAttributesReportTrait;
 
     private Auditor $auditor;
 
@@ -62,6 +64,12 @@ final class UpdateSchemaCommand extends Command
         /** @var DoctrineProvider $provider */
         $provider = $this->auditor->getProvider(DoctrineProvider::class);
         $updateManager = new SchemaManager($provider);
+
+        $obsoleteAttributes = new ObsoleteAttributeFinder($provider)->find();
+        if ([] !== $obsoleteAttributes) {
+            $io->warning('Some entities may not be audited as expected.');
+            $this->reportObsoleteAttributes($io, $obsoleteAttributes);
+        }
 
         // Refuse to run if any audit table still has the legacy v1 schema (any legacy column
         // present). Running audit:schema:update on a v1 table would silently drop transaction_hash,

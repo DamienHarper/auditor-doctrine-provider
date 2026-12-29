@@ -10,16 +10,17 @@ description: "Install auditor-doctrine-provider with Composer: PHP, Doctrine DBA
 
 ### Version 2.x (Current)
 
-| Requirement               | Version  |
-|---------------------------|----------|
-| PHP                       | >= 8.4   |
-| doctrine/dbal             | >= 4.6   |
-| doctrine/orm              | >= 3.7   |
-| symfony/cache             | >= 8.1   |
-| symfony/lock              | >= 8.1   |
-| damienharper/auditor      | >= 5.4   |
+| Requirement               | Version             |
+|---------------------------|---------------------|
+| PHP                       | >= 8.4              |
+| doctrine/dbal             | >= 4.6              |
+| doctrine/orm              | >= 3.7              |
+| symfony/cache             | 7.4 (LTS) or >= 8.1 |
+| symfony/lock              | 7.4 (LTS) or >= 8.1 |
+| damienharper/auditor      | >= 5.4              |
 
-Tested with PHP 8.4, 8.5 and 8.6, and Symfony 8.1 and 8.2.
+Tested with PHP 8.4, 8.5 and 8.6, and Symfony 7.4, 8.1 and 8.2. Symfony 7.4 needs version 2.4 of the provider and
+auditor 5.4, or later.
 
 ### Previous Versions
 

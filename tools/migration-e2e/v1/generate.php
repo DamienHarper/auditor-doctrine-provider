@@ -3,9 +3,9 @@
 declare(strict_types=1);
 
 /*
- * Writes audit entries with auditor-doctrine-provider 1.x (the version installed in this directory), then
- * saves every audit row as it is in the database. The 2.x test (tests/MigrationE2E) migrates the same
- * databases and compares the result with this snapshot.
+ * Writes audit entries with auditor-doctrine-provider 1.x, or auditor 3.x which had the provider built in (the
+ * version installed in this directory), then saves every audit row as it is in the database. The 2.x test
+ * (tests/MigrationE2E) migrates the same databases and compares the result with this snapshot.
  *
  * Usage: php tools/migration-e2e/v1/generate.php (settings: see tests/MigrationE2E/Fixtures/Environment.php)
  */
@@ -80,8 +80,13 @@ $auditor = new Auditor(new AuditorConfiguration(['timezone' => 'UTC', 'enabled' 
 $auditor->getConfiguration()
     ->setUserProvider(static fn (): ?User => null === Blame::$user ? null : new User(Blame::$user[0], Blame::$user[1]))
     ->setSecurityProvider(static fn (): array => [Blame::$ip, Blame::$firewall])
-    ->setExtraDataProvider(static fn (): ?array => Blame::$extraData)
 ;
+
+// auditor 3.x has no extra data: neither a provider nor the column
+$hasExtraData = method_exists($auditor->getConfiguration(), 'setExtraDataProvider');
+if ($hasExtraData) {
+    $auditor->getConfiguration()->setExtraDataProvider(static fn (): ?array => Blame::$extraData);
+}
 
 $provider = new DoctrineProvider(new Configuration([
     'table_prefix' => '',
@@ -130,12 +135,13 @@ foreach ([
     $preJsonDeepDiffRow('update', '2', ['settings' => ['old' => [], 'new' => ['first' => 'key']]]),
     $preJsonDeepDiffRow('update', '2', ['settings' => ['old' => [1, 2], 'new' => [1, 2, 3]]]),
 ] as $row) {
-    $primary->getConnection()->insert('e2e_author_audit', $row);
+    $primary->getConnection()->insert('e2e_author_audit', $hasExtraData ? $row : array_diff_key($row, ['extra_data' => null]));
 }
 
-// Every audit row, as stored by 1.x
+// Every audit row, as stored by 1.x (with a null extra_data when the column does not exist)
+$package = InstalledVersions::isInstalled('damienharper/auditor-doctrine-provider') ? 'damienharper/auditor-doctrine-provider' : 'damienharper/auditor';
 $snapshot = [
-    'provider_version' => InstalledVersions::getPrettyVersion('damienharper/auditor-doctrine-provider').' ('.InstalledVersions::getReference('damienharper/auditor-doctrine-provider').')',
+    'provider_version' => $package.' '.InstalledVersions::getPrettyVersion($package).' ('.InstalledVersions::getReference($package).')',
     'storages' => [],
 ];
 foreach ($entityManagers as $storage => $entityManager) {
@@ -146,7 +152,10 @@ foreach ($entityManagers as $storage => $entityManager) {
             continue;
         }
 
-        $snapshot['storages'][$storage][$table] = $connection->fetchAllAssociative(\sprintf('SELECT * FROM %s ORDER BY id', $table));
+        $snapshot['storages'][$storage][$table] = array_map(
+            static fn (array $row): array => $row + ['extra_data' => null],
+            $connection->fetchAllAssociative(\sprintf('SELECT * FROM %s ORDER BY id', $table)),
+        );
     }
 }
 
