@@ -82,6 +82,8 @@ They add to the [limits that do not depend on the provider](https://damienharper
   the entity from being created again, unless a `prePersist` listener fills it.
 - A field whose type never writes a value twice in the same way (an encryption with a nonce) is not put back: nothing
   tells whether it changed since. The type must be deterministic to be compared.
+- The `ignored_columns_resolver` is not asked about a deleted entity: a field that it ignores today comes back with the
+  value of the audit entries, when they hold one.
 - The fields that the `Timestampable`, `Blameable` and `IpTraceable` extensions of Gedmo write at each update are left to
   them. Those written on the change of another field (`on: 'change'`) are put back like the others.
 - A JSON document that provider 2.3 or before recorded as replaced by `null` is rebuilt from the previous entries of the

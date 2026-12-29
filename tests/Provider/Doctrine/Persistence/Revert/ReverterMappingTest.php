@@ -21,12 +21,12 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Cat;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Card;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Claim;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Member;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\NonceType;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Product;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\ProductStatus;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Sheet;
-use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Stock;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\UuidBinaryType;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Warranty;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\DefaultSchemaSetupTrait;
@@ -161,10 +161,11 @@ final class ReverterMappingTest extends TestCase
         $listener->setUserValue('ann');
         $this->entityManager()->getEventManager()->addEventSubscriber($listener);
         $product = $this->product();
-        $transaction = $this->flush(static fn (): string => $product->sku = 'B', Product::class);
         $listener->setUserValue('bob');
+        $transaction = $this->flush(static fn (): string => $product->sku = 'B', Product::class);
+        $listener->setUserValue('carl');
         $this->flush(static fn (): float => $product->weight = 9.0, Product::class);
-        $this->assertSame('bob', $this->row($product->id)['updated_by'] ?? $this->row($product->id)['updatedby'] ?? $this->row($product->id)['updatedBy']);
+        $this->assertSame('carl', $this->row($product->id)['updated_by'] ?? $this->row($product->id)['updatedby'] ?? $this->row($product->id)['updatedBy']);
 
         $this->assertSame([['sku' => null]], array_column(new Reverter($this->provider)->plan($transaction)->operations, 'values'));
     }
@@ -212,6 +213,23 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame(['B', '12.50'], [$this->row($product->id)['sku'], number_format((float) $this->row($product->id)['price'], 2)]);
     }
 
+    /**
+     * @param array<string, mixed> $options
+     */
+    #[TestWith([true, ['ignored_columns' => ['sku']]])]
+    #[TestWith([true, ['audited_columns' => ['price']]])]
+    public function testAFieldOfADeletedEntityThatIsNotAuditedAnyMore(bool $snapshot, array $options): void
+    {
+        $this->assertSame($snapshot, $this->provider->getConfiguration()->isFullSnapshotOnRemoveEnabled());
+        $product = $this->product();
+        $this->flush(static fn (): string => $product->sku = 'B', Product::class);
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($product), Product::class);
+        $this->provider->getConfiguration()->setEntities([Product::class => ['enabled' => true] + $options]);
+
+        $obstacles = new Reverter($this->provider)->plan($transaction)->obstacles;
+        $this->assertContains([ObstacleKind::UnreadableValue, 'sku'], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $obstacles));
+    }
+
     public function testADocumentReplacedByNull(): void
     {
         $product = $this->product();
@@ -248,17 +266,20 @@ final class ReverterMappingTest extends TestCase
     {
         $entityManager = $this->entityManager();
         $product = $this->product();
-        $stock = new Stock($product, ProductStatus::Draft);
-        $entityManager->persist($stock);
+        $warranty = new Warranty($product, 2);
+        $entityManager->persist($warranty);
+        $entityManager->flush();
+        $claim = new Claim($warranty);
+        $entityManager->persist($claim);
         $entityManager->flush();
 
-        $entityManager->remove($stock);
+        $entityManager->remove($claim);
         $transaction = new Transaction($entityManager);
         new TransactionHydrator($this->provider)->hydrate($transaction);
-        $this->assertSame($product->id.'-draft', $transaction->getRemovedId($stock));
+        $this->assertSame((string) $product->id, $transaction->getRemovedId($claim));
 
         $entityManager->flush();
-        $this->assertSame(0, (int) $entityManager->getConnection()->fetchOne('SELECT COUNT(*) FROM revert_stock'));
+        $this->assertSame(0, (int) $entityManager->getConnection()->fetchOne('SELECT COUNT(*) FROM revert_claim'));
     }
 
     public function testAValueThatIsNotAuditedIsAnObstacleWhenItIsNeeded(): void
