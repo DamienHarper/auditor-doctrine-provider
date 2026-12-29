@@ -6,6 +6,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Revert;
 
 use DH\Auditor\Blame\BlameContext;
 use DH\Auditor\Exception\RevertException;
+use DH\Auditor\Model\Entry;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\TransactionHydrator;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Model\Transaction;
@@ -40,6 +41,7 @@ use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Event\LoadClassMetadataEventArgs;
 use Doctrine\ORM\Event\PrePersistEventArgs;
 use Doctrine\ORM\Event\PreUpdateEventArgs;
 use Doctrine\ORM\Events;
@@ -484,6 +486,9 @@ final class ReverterMappingTest extends TestCase
 
         $revert = new Reader($this->provider)->createQuery(Member::class, ['page' => 1, 'page_size' => 1])->resetOrderBy()->addOrderBy('id')->execute()[0];
         $this->assertSame(BlameContext::REVERT, $revert->via['type'] ?? null);
+        $types = array_map(static fn (Entry $entry): string => $entry->type, new Reader($this->provider)->createQuery(Member::class, ['transaction_id' => $revert->transactionId])->execute());
+        sort($types);
+        $this->assertSame(['remove', 'remove', 'update'], $types);
         new Reverter($this->provider)->revert((string) $revert->transactionId);
         $member = $this->entityManager()->find(Member::class, $first->id);
         $this->assertTrue($second->id->equals($member?->sponsor?->id));
@@ -548,6 +553,52 @@ final class ReverterMappingTest extends TestCase
         }
     }
 
+    public function testEntitiesThatTheDatabaseDeletesTogether(): void
+    {
+        $box = new Box();
+        $box->item = new BoxItem($box);
+        $transaction = $this->flush(function () use ($box): void {
+            $this->entityManager()->persist($box->item);
+            $this->entityManager()->persist($box);
+        }, Box::class);
+        // read again by the entity manager of the revert
+        $this->entityManager()->getConfiguration()->getMetadataCache()?->clear();
+        $this->entityManager()->getEventManager()->addEventListener(Events::loadClassMetadata, new class {
+            public function loadClassMetadata(LoadClassMetadataEventArgs $event): void
+            {
+                foreach ($event->getClassMetadata()->associationMappings as $name => $mapping) {
+                    if (\in_array($name, ['item', 'box'], true) && $mapping->isToOneOwningSide()) {
+                        $mapping->joinColumns[0]->onDelete = 'CASCADE';
+                    }
+                }
+            }
+        });
+
+        $this->assertSame([], new Reverter($this->provider)->plan($transaction)->obstacles);
+    }
+
+    /**
+     * The property of the line that refuses null would be left without value.
+     */
+    public function testTheReferenceThatMayBeEmptyIsPreferred(): void
+    {
+        $other = new Cart();
+        foreach ([$other, new CartLine($other), new CartLine($other)] as $entity) {
+            $this->entityManager()->persist($entity);
+        }
+
+        $this->entityManager()->flush();
+        $cart = new Cart();
+        $cart->last = new CartLine();
+        $cart->last->owner = $cart;
+        $transaction = $this->flush(function () use ($cart): void {
+            $this->entityManager()->persist($cart);
+            $this->entityManager()->persist($cart->last);
+        }, Cart::class);
+
+        $this->assertSame(['last' => null], new Reverter($this->provider)->plan($transaction)->operations[0]->values);
+    }
+
     public function testTheListenersOfAPlanWrittenByTwoFlushes(): void
     {
         $cart = new Cart();
@@ -578,11 +629,13 @@ final class ReverterMappingTest extends TestCase
             new Reverter($this->provider)->revert($transaction, fingerprint: 'another one');
             $this->fail('This is not the plan that was confirmed.');
         } catch (RevertException) {
-            $this->assertSame([], $events);
+            $this->assertSame(['remove', 'remove'], $events);
         }
 
+        $events = [];
+
         new Reverter($this->provider)->revert($transaction);
-        $this->assertSame(['flush', 'remove', 'remove', 'flush'], $events);
+        $this->assertSame(['remove', 'remove', 'remove', 'remove', 'flush'], $events);
     }
 
     /**

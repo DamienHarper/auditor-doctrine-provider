@@ -10,21 +10,22 @@ use Doctrine\Common\EventSubscriber;
 use Doctrine\ORM\Events;
 
 /**
- * The event manager of the application, which may be told nothing about the deletions of a plan that is only checked: a
- * listener that remembers them until the next flush would take them for done.
+ * The event manager of the application, whose listeners are not told about the end of a flush that writes a part of a plan
+ * only: they would take for done the deletions that they saw coming. The subscriber of the provider confirms the entries of
+ * both flushes after the last one.
  *
  * @internal
  */
 final class RevertEventManager extends EventManager
 {
-    public bool $isCheck = false;
+    public bool $isPartialFlush = false;
 
     public function __construct(private readonly EventManager $eventManager) {}
 
     #[\Override]
     public function dispatchEvent(string $eventName, ?EventArgs $eventArgs = null): void
     {
-        if (!$this->isCheck || Events::preRemove !== $eventName) {
+        if (!$this->isPartialFlush || Events::postFlush !== $eventName) {
             $this->eventManager->dispatchEvent($eventName, $eventArgs);
         }
     }

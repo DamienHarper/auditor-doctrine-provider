@@ -17,8 +17,12 @@ class CartLine
     #[ORM\Column]
     public ?int $id = null;
 
+    /** Mandatory for PHP, not for the database. */
+    #[ORM\ManyToOne]
+    public Cart $owner;
+
     public function __construct(
         #[ORM\ManyToOne]
-        public readonly Cart $cart,
+        public readonly ?Cart $cart = null,
     ) {}
 }

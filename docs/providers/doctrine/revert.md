@@ -107,8 +107,8 @@ They add to the [limits that do not depend on the provider](https://damienharper
 - A soft deleted entity keeps its row: when the action created it with an entity that is really deleted, its reference to
   that one is emptied first (an `update` in the plan). When the reference cannot be empty, or is not audited, the action is not reverted
   (`Referenced`). The references of entities that refer to each other are emptied the same way before their deletion.
-  Such a plan is written by two flushes, once it was checked: the listeners of `postFlush` are called twice, those of
-  `prePersist` and the lifecycle callbacks of the entities run for the check too.
+  Such a plan is checked, then written by two flushes: the `prePersist` and `preRemove` listeners run for the check and
+  for the writing, `onFlush` once for each flush, `postFlush` at the end.
 - Doctrine inserts before it deletes: an action that replaced an entity by another one with the same unique value (in
   two flushes) is refused by the database, as is one that exchanged unique values.
 - Call `revert()` outside of a transaction that already read something, on MySQL and MariaDB: with their default

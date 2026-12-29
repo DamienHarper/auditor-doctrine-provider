@@ -323,22 +323,25 @@ final readonly class Reverter implements ReverterInterface
 
         $deletions = array_values(array_filter($plan->operations, static fn (RevertOperation $operation): bool => OperationKind::Delete === $operation->kind));
         // the flush finds the order of the deletions, unless entities refer to each other
+        $onDelete = static fn (Reference $object, string $name): string => mb_strtolower((string) self::joinColumn($entityManager->getClassMetadata($object->class), $name)?->onDelete);
         [, $emptied, $locked] = new OperationSorter($store)->deletions(
             $deletions,
-            static fn (Reference $object, string $name): bool => self::isEmptiable($entityManager->getClassMetadata($object->class), $name),
-            static fn (Reference $object, string $name): bool => 'set null' === mb_strtolower((string) self::joinColumn($entityManager->getClassMetadata($object->class), $name)?->onDelete),
+            static fn (Reference $object, string $name): ?int => self::costToEmpty($entityManager->getClassMetadata($object->class), $name),
+            static fn (Reference $object, string $name): bool => 'set null' === $onDelete($object, $name),
         );
-        $plan = new RevertPlan($plan->transactionIds, [...$emptied, ...$plan->operations], array_map(
-            static fn (array $reference): Obstacle => new Obstacle(ObstacleKind::Referenced, $reference[0]->object, \sprintf('%s (%s): it is deleted with an object that refers to it too, and this reference cannot be emptied.', $reference[0]->object, $reference[1]), $reference[1]),
-            $locked,
-        ), $plan->notices);
+        $obstacles = [];
+        foreach ($locked as $cycle) {
+            [$operation, $name] = $cycle[0];
+            // Doctrine deletes the entities linked by "ON DELETE CASCADE" as one
+            if (!array_all($cycle, static fn (array $reference): bool => 'cascade' === $onDelete($reference[0]->object, $reference[1]))) {
+                $obstacles[] = new Obstacle(ObstacleKind::Referenced, $operation->object, \sprintf('%s (%s): it is deleted with an object that refers to it too, and this reference cannot be emptied.', $operation->object, $name), $name);
+            }
+        }
+
+        $plan = new RevertPlan($plan->transactionIds, [...$emptied, ...$plan->operations], $obstacles, $plan->notices);
         if ([] !== $plan->obstacles) {
             return $plan;
         }
-
-        $eventManager = $entityManager->getEventManager();
-        \assert($eventManager instanceof RevertEventManager);
-        $eventManager->isCheck = [] !== $emptied && !$flush instanceof \Closure;
 
         $notices = [];
         $created = [];
@@ -403,7 +406,11 @@ final readonly class Reverter implements ReverterInterface
         }
 
         if ([] === $obstacles && $flush instanceof \Closure) {
+            $eventManager = $entityManager->getEventManager();
+            \assert($eventManager instanceof RevertEventManager);
+            $eventManager->isPartialFlush = true;
             $flush();
+            $eventManager->isPartialFlush = false;
         }
 
         $this->remove($entityManager, $store, $plan, $obstacles);
@@ -422,15 +429,20 @@ final readonly class Reverter implements ReverterInterface
     }
 
     /**
-     * Whether the property of an association can be written again (Doctrine empties the ones that refuse null).
+     * Doctrine empties a property that refuses null by leaving it without value, which the listeners may not expect.
      *
      * @param ClassMetadata<object> $meta
+     *
+     * @return null|int null for a property that cannot be written again
      */
-    private static function isEmptiable(ClassMetadata $meta, string $name): bool
+    private static function costToEmpty(ClassMetadata $meta, string $name): ?int
     {
         $property = $meta->getPropertyAccessor($name)?->getUnderlyingReflector();
 
-        return $property instanceof \ReflectionProperty && !$property->isReadOnly();
+        return match (true) {
+            !$property instanceof \ReflectionProperty, $property->isReadOnly() => null,
+            default => false === $property->getType()?->allowsNull() ? 1 : 0,
+        };
     }
 
     /**
