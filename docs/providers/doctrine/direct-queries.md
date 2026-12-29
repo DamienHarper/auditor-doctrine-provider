@@ -75,12 +75,10 @@ $configuration = new Configuration([
 - **A statement on several tables** (refused, see [below](#-statements-that-cannot-be-audited)) is looked at for the
   first of its tables whose entities do not ignore it.
 - **`direct_queries_max_rows` and `direct_queries_unsupported`** stay options of the provider.
-- **With `'ignore'` for the provider**, the middleware looks at the first statement that may write (an `UPDATE`,
-  `DELETE`, `TRUNCATE` or `WITH` on the connection), which reads the options of the entities; when none sets another
-  mode, it stops looking at anything. An invalid value throws then (`InvalidArgumentException`), and when the
-  attribute is read for `#[Auditable]`. Once the middleware has stopped looking, an option set at runtime
-  (`setEntities()`) is seen only when the provider is built again (registered again, as in the next request of a
-  container).
+- **With `'ignore'` for the provider**, the middleware reads the options of the entities at the first statement that
+  may write (an `UPDATE`, `DELETE`, `TRUNCATE` or `WITH` on the connection), and again after `setEntities()`; when
+  none sets another mode, it looks no further at the statements (one method call each). An invalid value throws then
+  (`InvalidArgumentException`), and when the attribute is read for `#[Auditable]`.
 
 ## 📣 The warning
 
