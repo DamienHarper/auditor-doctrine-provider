@@ -52,13 +52,14 @@ final readonly class Reverter implements ReverterInterface
     public function plan(array|string $transactionIds, ConflictStrategy $strategy = ConflictStrategy::Refuse): RevertPlan
     {
         $transactionIds = self::ids($transactionIds);
-        $entries = $this->getEntries($transactionIds);
+        $read = $this->read($transactionIds);
+        $entries = array_merge(...array_values($read));
         $entityManager = $this->entityManager($entries);
 
         $identifiers = new AssignedIdentifiers();
 
         try {
-            return $this->prepare($entityManager, new RevertStore($this->provider, $entityManager), $identifiers, $entries, $transactionIds, $strategy);
+            return $this->prepare($entityManager, new RevertStore($this->provider, $entityManager), $identifiers, $read, $transactionIds, $strategy);
         } finally {
             $identifiers->restore();
         }
@@ -67,16 +68,17 @@ final readonly class Reverter implements ReverterInterface
     public function revert(array|string $transactionIds, ConflictStrategy $strategy = ConflictStrategy::Refuse, ?string $fingerprint = null): RevertPlan
     {
         $transactionIds = self::ids($transactionIds);
-        $entries = $this->getEntries($transactionIds);
+        $read = $this->read($transactionIds);
+        $entries = array_merge(...array_values($read));
         $entityManager = $this->entityManager($entries);
         $identifiers = new AssignedIdentifiers();
         $stack = $this->provider->getAuditor()->getConfiguration()->getBlameContextStack();
 
         try {
-            return $entityManager->getConnection()->transactional(function () use ($entityManager, $identifiers, $entries, $transactionIds, $strategy, $fingerprint, $stack): RevertPlan {
+            return $entityManager->getConnection()->transactional(function () use ($entityManager, $identifiers, $read, $entries, $transactionIds, $strategy, $fingerprint, $stack): RevertPlan {
                 $store = new RevertStore($this->provider, $entityManager, true);
                 self::lock($store, $entries);
-                $plan = $this->prepare($entityManager, $store, $identifiers, $entries, $transactionIds, $strategy);
+                $plan = $this->prepare($entityManager, $store, $identifiers, $read, $transactionIds, $strategy);
                 if ([] !== $plan->obstacles || (null !== $fingerprint && !hash_equals($plan->fingerprint(), $fingerprint))) {
                     throw new RevertException($plan);
                 }
@@ -123,11 +125,24 @@ final readonly class Reverter implements ReverterInterface
      */
     public function getEntries(array $transactionIds): array
     {
+        return array_merge(...array_values($this->read($transactionIds)));
+    }
+
+    /**
+     * The entries of the transactions, by a class of the audit table they were read from.
+     *
+     * @param list<string> $transactionIds
+     *
+     * @return array<string, list<Entry>>
+     */
+    private function read(array $transactionIds): array
+    {
         $entries = [];
         foreach ($this->auditTables() as $class) {
+            $entries[$class] = [];
             foreach ($transactionIds as $transactionId) {
                 $query = RevertStore::query($this->provider, $class)->addFilter(new TransactionIdFilter($transactionId));
-                array_push($entries, ...$query->execute());
+                array_push($entries[$class], ...$query->execute());
             }
         }
 
@@ -236,13 +251,21 @@ final readonly class Reverter implements ReverterInterface
     /**
      * Applies the plan to the unit of work, which tells its last obstacles. Nothing is written before the flush.
      *
-     * @param list<Entry>            $entries
-     * @param non-empty-list<string> $transactionIds
+     * @param array<string, list<Entry>> $read           by a class of their audit table
+     * @param non-empty-list<string>     $transactionIds
      */
-    private function prepare(EntityManagerInterface $entityManager, RevertStore $store, AssignedIdentifiers $identifiers, array $entries, array $transactionIds, ConflictStrategy $strategy): RevertPlan
+    private function prepare(EntityManagerInterface $entityManager, RevertStore $store, AssignedIdentifiers $identifiers, array $read, array $transactionIds, ConflictStrategy $strategy): RevertPlan
     {
+        $altered = $store->altered($read);
+        if ([] !== $altered) {
+            // nothing they tell can be trusted, not even the object
+            return new RevertPlan($transactionIds, [], $altered);
+        }
+
+        $entries = array_merge(...array_values($read));
         $plan = new RevertPlanner($store)->plan($entries, $transactionIds, $strategy);
-        $plan = $plan->with($store->altered($entries), []);
+        // the planner read the history of the deleted objects
+        $plan = $plan->with($store->altered([]));
         if ([] !== $plan->obstacles) {
             return $plan;
         }

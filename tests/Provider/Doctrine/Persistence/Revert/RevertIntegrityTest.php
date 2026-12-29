@@ -109,6 +109,19 @@ final class RevertIntegrityTest extends TestCase
         $this->assertSame([ObstacleKind::Altered], array_column($plan->obstacles, 'kind'));
     }
 
+    public function testTheObjectThatAnAlteredEntryNamesIsNotTrusted(): void
+    {
+        $author = $this->author();
+        $author->setFullname('Bob');
+        $this->entityManager()->flush();
+        $this->alterLastEntry(Author::class, 'Blog\\\Author"', 'Blog\\\Unknown"');
+
+        $plan = new Reverter($this->provider)->plan($this->lastTransaction(Author::class));
+
+        $this->assertSame([ObstacleKind::Altered], array_column($plan->obstacles, 'kind'));
+        $this->assertSame(Author::class.'#'.$author->getId(), (string) $plan->obstacles[0]->object);
+    }
+
     private function createAndInitDoctrineProvider(): void
     {
         $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration([

@@ -52,7 +52,7 @@ final class RevertStore implements RevertStoreInterface
     /** @var array<string, true> objects whose row is locked */
     private array $locked = [];
 
-    /** @var list<Entry> entries read by history() */
+    /** @var array<string, list<Entry>> entries read by history(), by class */
     private array $history = [];
 
     /**
@@ -181,7 +181,7 @@ final class RevertStore implements RevertStoreInterface
             ->addFilter(new SimpleFilter(Query::OBJECT_ID, $object->id))
             ->execute()
         ;
-        array_push($this->history, ...$entries);
+        $this->history[$object->class] = [...$this->history[$object->class] ?? [], ...$entries];
 
         return $entries;
     }
@@ -190,7 +190,8 @@ final class RevertStore implements RevertStoreInterface
      * The entries that no longer give their hash, in the chained audit tables, among the ones given and those that
      * history() read: what they hold would be written in the data of the application.
      *
-     * @param list<Entry> $entries
+     * @param array<string, list<Entry>> $entries by a class of the audit table they were read from: the one that an
+     *                                            altered entry names proves nothing
      *
      * @return list<Obstacle>
      */
@@ -200,22 +201,24 @@ final class RevertStore implements RevertStoreInterface
         \assert($configuration instanceof Configuration);
         $tables = [];
         $objects = [];
-        foreach ([...$entries, ...$this->history] as $entry) {
-            $class = $entry->getDiffSource()['class'] ?? null;
-            if (null === $entry->id || !\is_string($class) || !$this->provider->hasAuditTable($class)) {
-                continue;
-            }
+        foreach ([$entries, $this->history] as $read) {
+            foreach ($read as $class => $classEntries) {
+                $query = self::query($this->provider, $class);
+                if (!$configuration->isChainedAuditTable($query->getTable())) {
+                    continue;
+                }
 
-            $query = self::query($this->provider, $class);
-            if ($configuration->isChainedAuditTable($query->getTable())) {
-                $tables[$query->getTable()] = $query;
-                $objects[$query->getTable()][$entry->id] = new Reference($class, $entry->objectId);
+                $table = spl_object_id($query->getConnection()).'.'.$query->getTable();
+                $tables[$table] ??= $query;
+                foreach ($classEntries as $entry) {
+                    $objects[$table][(int) $entry->id] ??= new Reference($class, $entry->objectId);
+                }
             }
         }
 
         $obstacles = [];
         foreach ($tables as $table => $query) {
-            foreach (array_chunk(array_keys($objects[$table]), self::CHUNK_SIZE) as $ids) {
+            foreach (array_chunk(array_keys($objects[$table] ?? []), self::CHUNK_SIZE) as $ids) {
                 $rows = $query->getConnection()->createQueryBuilder()
                     ->select('*')
                     ->from($query->getTable())
@@ -230,7 +233,7 @@ final class RevertStore implements RevertStoreInterface
                     if (EntryHasher::isAltered($row)) {
                         $id = is_numeric($row['id'] ?? null) ? (int) $row['id'] : 0;
                         $object = $objects[$table][$id];
-                        $obstacles[] = new Obstacle(ObstacleKind::Altered, $object, \sprintf('%s: its audit entry %d ("%s") was modified, or redacted, since it was written.', $object, $id, $table));
+                        $obstacles[] = new Obstacle(ObstacleKind::Altered, $object, \sprintf('%s: its audit entry %d ("%s") was modified, or redacted, since it was written.', $object, $id, $query->getTable()));
                     }
                 }
             }
