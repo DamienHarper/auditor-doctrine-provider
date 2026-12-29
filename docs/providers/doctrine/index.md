@@ -57,6 +57,21 @@ For each audited entity, a corresponding audit table is created:
 | `associate`   | A many-to-many relationship was added          |
 | `dissociate`  | A many-to-many relationship was removed        |
 
+### Transactions
+
+The entries are written just before the `COMMIT` of the database transaction of the flush, or of the explicit one around
+it (`wrapInTransaction()`, `beginTransaction()`). When writing them fails, the transaction is rolled back: neither the
+changes nor their entries are committed. When the transaction is rolled back, its entries are dropped.
+
+A flush can also fail before its transaction begins (an `onFlush` listener that throws, a lost connection): its entries
+are dropped at the next flush, or by `reset()`.
+
+> [!CAUTION]
+> One case is not covered: when your code catches the exception of such a flush, then begins and commits an explicit
+> transaction **without a flush nor a `reset()` in between**, the entries of the failed flush are written with that
+> transaction, although its changes never were. After a flush that failed, call `$provider->reset()`, or do not reuse the
+> connection (Doctrine closes the entity manager when a flush fails).
+
 ## 🏗️ Architecture
 
 ```mermaid
