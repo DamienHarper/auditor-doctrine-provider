@@ -7,8 +7,8 @@ namespace DH\Auditor\Provider\Doctrine\Auditing\DirectQuery;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery\SqlStatementTest;
 
 /**
- * An UPDATE, DELETE or TRUNCATE statement, read far enough to tell the table it writes to, the condition that selects
- * its rows and the parameters of that condition.
+ * An UPDATE, DELETE, TRUNCATE or INSERT statement, read far enough to tell the table it writes to, the condition that
+ * selects its rows and the parameters of that condition (the columns and rows of an INSERT).
  *
  * This is not a SQL parser: the statement is cut into tokens (words, quoted names, string literals, comments,
  * parameters, punctuation), and only the clauses at the top level of the statement are looked at. The statements
@@ -26,6 +26,8 @@ final readonly class SqlStatement
     public const string UPDATE = 'update';
 
     public const string DELETE = 'delete';
+
+    public const string INSERT = 'insert';
 
     /** Words that end the table reference of an UPDATE or DELETE statement, and are no alias. */
     private const array CLAUSE_WORDS = [
@@ -54,22 +56,29 @@ final readonly class SqlStatement
     private const int NUMBER = 7;
 
     /**
-     * @param self::DELETE|self::UPDATE $kind
-     * @param null|string               $table           table written to, lowercase, without quotes, with its schema;
-     *                                                   null when the statement is not read far enough to know it
-     * @param list<string>              $tables          the tables the statement may write to (same form): $table, or
-     *                                                   every table mentioned by an unsupported statement that may
-     *                                                   write to several
-     * @param string                    $tableSql        the table as written in the statement
-     * @param null|string               $alias           its alias, as written
-     * @param null|string               $where           the condition of the WHERE clause, as written; null without one
-     * @param list<int|string>          $whereParameters the parameters of that condition and of $tail: positions
-     *                                                   (counted from 1 in the whole statement) or names
-     * @param null|string               $tail            ORDER BY and LIMIT clauses (MySQL, MariaDB, SQLite), as written
-     * @param list<string>              $assignedColumns columns set by an UPDATE, lowercase, without quotes
-     * @param null|string               $unsupported     why the rows of the statement cannot be read again, null
-     *                                                   when they can
-     * @param bool                      $returning       whether the statement ends with a RETURNING clause
+     * @param self::DELETE|self::INSERT|self::UPDATE $kind
+     * @param null|string                            $table            table written to, lowercase, without quotes, with its schema;
+     *                                                                 null when the statement is not read far enough to know it
+     * @param list<string>                           $tables           the tables the statement may write to (same form): $table, or
+     *                                                                 every table mentioned by an unsupported statement that may
+     *                                                                 write to several
+     * @param string                                 $tableSql         the table as written in the statement
+     * @param null|string                            $alias            its alias, as written
+     * @param null|string                            $where            the condition of the WHERE clause, as written; null without one
+     * @param list<int|string>                       $whereParameters  the parameters of that condition and of $tail: positions
+     *                                                                 (counted from 1 in the whole statement) or names
+     * @param null|string                            $tail             ORDER BY and LIMIT clauses (MySQL, MariaDB, SQLite), as written
+     * @param list<string>                           $assignedColumns  columns set by an UPDATE, lowercase, without quotes
+     * @param null|string                            $unsupported      why the rows of the statement cannot be read again, null
+     *                                                                 when they can
+     * @param bool                                   $returning        whether the statement ends with a RETURNING clause
+     * @param null|list<string>                      $insertedColumns  columns listed by an INSERT, lowercase, without quotes; null
+     *                                                                 when it lists none (every column, in the order of the table)
+     * @param null|int                               $insertedRows     rows of an INSERT … VALUES; null for an INSERT … SELECT
+     * @param bool                                   $ignoresConflicts whether an INSERT skips the rows that conflict (MySQL and
+     *                                                                 MariaDB IGNORE, SQLite OR IGNORE, ON CONFLICT DO NOTHING)
+     * @param null|int                               $insertEnd        byte offset where an INSERT ends: after its last token, its
+     *                                                                 final `;` and the comments after it left out
      */
     private function __construct(
         public string $kind,
@@ -83,20 +92,24 @@ final readonly class SqlStatement
         public array $assignedColumns = [],
         public ?string $unsupported = null,
         public bool $returning = false,
+        public ?array $insertedColumns = null,
+        public ?int $insertedRows = null,
+        public bool $ignoresConflicts = false,
+        public ?int $insertEnd = null,
     ) {}
 
     /**
-     * Whether $sql may be an UPDATE, DELETE or TRUNCATE statement, looking at its first word only (after spaces and
-     * comments): the cheap test run before parse() on every statement.
+     * Whether $sql may be an UPDATE, DELETE, TRUNCATE, INSERT or REPLACE statement, looking at its first word only
+     * (after spaces and comments): the cheap test run before parse() on every statement.
      */
     public static function mayWrite(string $sql): bool
     {
-        // UPDATE, DELETE, TRUNCATE, or a CTE (WITH … UPDATE / DELETE); not DROP, RELEASE…
-        return 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:UPDATE|DELETE|TRUNCATE|WITH)\b~is', $sql);
+        // UPDATE, DELETE, TRUNCATE, INSERT, REPLACE, or a CTE (WITH … UPDATE / DELETE / INSERT); not DROP, RELEASE…
+        return 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:UPDATE|DELETE|TRUNCATE|WITH|INSERT|REPLACE)\b~is', $sql);
     }
 
     /**
-     * Reads an UPDATE, DELETE or TRUNCATE statement; null for any other statement.
+     * Reads an UPDATE, DELETE, TRUNCATE, INSERT or REPLACE statement; null for any other statement.
      *
      * @param bool $backslashEscapes whether a backslash escapes a character in a string literal (MySQL, MariaDB)
      */
@@ -112,6 +125,8 @@ final readonly class SqlStatement
         return match ($first) {
             'UPDATE' => self::parseUpdate($sql, $tokens),
             'DELETE' => self::parseDelete($sql, $tokens),
+            'INSERT' => self::parseInsert($tokens, false),
+            'REPLACE' => self::parseInsert($tokens, true),
             'TRUNCATE' => self::unsupported($tokens, self::DELETE, 'a TRUNCATE statement deletes every row without a condition'),
             'WITH' => self::parseWith($tokens),
             default => null,
@@ -220,6 +235,189 @@ final readonly class SqlStatement
     }
 
     /**
+     * An INSERT … VALUES, INSERT … SELECT or INSERT … DEFAULT VALUES statement, or a REPLACE (unsupported).
+     *
+     * @param list<array{int, string, int, int}> $tokens
+     */
+    private static function parseInsert(array $tokens, bool $isReplace): self
+    {
+        $index = 1;
+        $conflict = null;
+        $ignoresConflicts = false;
+        while (true) {
+            $word = self::word($tokens[$index] ?? null);
+            if (\in_array($word, ['LOW_PRIORITY', 'DELAYED', 'HIGH_PRIORITY'], true)) {
+                ++$index;
+            } elseif ('IGNORE' === $word) {
+                $ignoresConflicts = true;
+                ++$index;
+            } elseif ('OR' === $word && self::WORD === ($tokens[$index + 1][0] ?? null)) {
+                // SQLite: INSERT OR IGNORE, OR REPLACE, OR ROLLBACK, OR ABORT, OR FAIL
+                $conflict = self::word($tokens[$index + 1]);
+                $index += 2;
+            } else {
+                break;
+            }
+        }
+
+        if ('INTO' === self::word($tokens[$index] ?? null)) {
+            ++$index;
+        }
+
+        [$table, $tableSql, $index] = self::tableName($tokens, $index);
+        if (null === $table) {
+            return self::unsupported($tokens, self::INSERT, 'its table could not be read');
+        }
+
+        if ($isReplace || 'REPLACE' === $conflict) {
+            return self::unsupported($tokens, self::INSERT, 'it replaces the rows its rows conflict with (REPLACE), deleting them', $table, true);
+        }
+
+        if ('FAIL' === $conflict) {
+            return self::unsupported($tokens, self::INSERT, 'INSERT OR FAIL (SQLite) keeps the rows inserted before an error', $table, true);
+        }
+
+        $ignoresConflicts = $ignoresConflicts || 'IGNORE' === $conflict;
+
+        // PostgreSQL: INSERT INTO <table> AS <alias>
+        if ('AS' === self::word($tokens[$index] ?? null)) {
+            $index += 2;
+        }
+
+        // MySQL: INSERT INTO <table> PARTITION (<partitions>)
+        if ('PARTITION' === self::word($tokens[$index] ?? null) && '(' === ($tokens[$index + 1][1] ?? null)) {
+            $index = self::closing($tokens, $index + 1) + 1;
+        }
+
+        $columns = null;
+        $isQuery = \in_array(self::word($tokens[$index + 1] ?? null), ['SELECT', 'WITH'], true);
+        if (self::PUNCTUATION === ($tokens[$index][0] ?? null) && '(' === $tokens[$index][1] && !$isQuery) {
+            $depth = $tokens[$index][3];
+            $end = $index + 1;
+            while (isset($tokens[$end]) && !(self::PUNCTUATION === $tokens[$end][0] && ')' === $tokens[$end][1] && $depth === $tokens[$end][3])) {
+                ++$end;
+            }
+
+            $columns = self::columnList(\array_slice($tokens, $index + 1, $end - $index - 1));
+            if (null === $columns) {
+                return self::unsupported($tokens, self::INSERT, 'its columns could not be read', $table, true);
+            }
+
+            $index = $end + 1;
+        }
+
+        // PostgreSQL: OVERRIDING SYSTEM VALUE, OVERRIDING USER VALUE
+        if ('OVERRIDING' === self::word($tokens[$index] ?? null) && 'VALUE' === self::word($tokens[$index + 2] ?? null)) {
+            $index += 3;
+        }
+
+        $source = self::word($tokens[$index] ?? null);
+        $rows = null;
+        $end = \count($tokens);
+        if ('VALUES' === $source || 'VALUE' === $source) {
+            $rows = 0;
+            for ($i = $index + 1; $i < $end; ++$i) {
+                [$type, $text, , $depth] = $tokens[$i];
+                if (0 !== $depth) {
+                    continue;
+                }
+
+                if (self::PUNCTUATION === $type && '(' === $text) {
+                    ++$rows;
+                } elseif (self::WORD === $type && 'ROW' !== mb_strtoupper($text)) {
+                    // the rows of VALUES … UNION SELECT, VALUES … LIMIT (PostgreSQL) are not known before it runs
+                    if (!\in_array(mb_strtoupper($text), ['AS', 'ON', 'RETURNING'], true)) {
+                        $rows = null;
+                    }
+
+                    break;
+                } elseif (self::PUNCTUATION === $type && ';' === $text) {
+                    break;
+                }
+            }
+        } elseif ('DEFAULT' === $source && 'VALUES' === self::word($tokens[$index + 1] ?? null)) {
+            $rows = 1;
+            $columns = [];
+        } elseif ('SET' === $source) {
+            return self::unsupported($tokens, self::INSERT, 'its values could not be read (INSERT … SET)', $table, true);
+        } elseif (!\in_array($source, ['SELECT', 'WITH', 'TABLE'], true) && (self::PUNCTUATION !== ($tokens[$index][0] ?? null) || '(' !== $tokens[$index][1])) {
+            return self::unsupported($tokens, self::INSERT, 'its values could not be read', $table, true);
+        }
+
+        $returning = false;
+        for ($i = $index; $i < $end; ++$i) {
+            [$type, $text, , $depth] = $tokens[$i];
+            if (0 !== $depth) {
+                continue;
+            }
+
+            if (self::PUNCTUATION === $type && ';' === $text) {
+                if ($i + 1 < $end) {
+                    return self::unsupported($tokens, self::INSERT, 'it holds several statements', $table);
+                }
+
+                break;
+            }
+
+            $word = self::word($tokens[$i]);
+            if ('ON' === $word && 'DUPLICATE' === self::word($tokens[$i + 1] ?? null)) {
+                return self::unsupported($tokens, self::INSERT, 'it updates the rows its rows conflict with (ON DUPLICATE KEY UPDATE)', $table, true);
+            }
+
+            if ('ON' === $word && 'CONFLICT' === self::word($tokens[$i + 1] ?? null)) {
+                $j = $i + 2;
+                while ($j < $end && 'DO' !== self::word($tokens[$j])) {
+                    ++$j;
+                }
+
+                if ('NOTHING' !== self::word($tokens[$j + 1] ?? null)) {
+                    return self::unsupported($tokens, self::INSERT, 'it updates the rows its rows conflict with (ON CONFLICT DO UPDATE)', $table, true);
+                }
+
+                $ignoresConflicts = true;
+                $i = $j + 1;
+            } elseif ('RETURNING' === $word) {
+                $returning = true;
+            }
+        }
+
+        $last = $tokens[$end - 1];
+        if (self::PUNCTUATION === $last[0] && ';' === $last[1] && $end > 1) {
+            $last = $tokens[$end - 2];
+        }
+
+        return new self(self::INSERT, $table, [$table], $tableSql, returning: $returning, insertedColumns: $columns, insertedRows: $rows, ignoresConflicts: $ignoresConflicts, insertEnd: $last[2] + mb_strlen($last[1], '8bit'));
+    }
+
+    /**
+     * The names of a list of columns (`a, "b", c`), lowercase, without quotes; null when it holds anything else.
+     *
+     * @param list<array{int, string, int, int}> $tokens
+     *
+     * @return null|list<string>
+     */
+    private static function columnList(array $tokens): ?array
+    {
+        $columns = [];
+        foreach ($tokens as $i => [$type, $text]) {
+            $isName = 0 === $i % 2;
+            if ($isName && self::WORD !== $type && self::NAME !== $type) {
+                return null;
+            }
+
+            if (!$isName && (self::PUNCTUATION !== $type || ',' !== $text)) {
+                return null;
+            }
+
+            if ($isName) {
+                $columns[] = self::normalize($text);
+            }
+        }
+
+        return [] !== $tokens && 0 === \count($tokens) % 2 ? null : $columns;
+    }
+
+    /**
      * @param list<array{int, string, int, int}> $tokens
      */
     private static function parseDelete(string $sql, array $tokens): self
@@ -288,7 +486,7 @@ final readonly class SqlStatement
         // (PostgreSQL: first word of a parenthesis), not the locking clause of a SELECT (FOR UPDATE, FOR NO KEY UPDATE)
         foreach ($tokens as $i => $token) {
             $word = self::word($token);
-            if ('UPDATE' !== $word && 'DELETE' !== $word) {
+            if ('UPDATE' !== $word && 'DELETE' !== $word && 'INSERT' !== $word) {
                 continue;
             }
 
@@ -296,7 +494,11 @@ final readonly class SqlStatement
             $isStatement = null !== $previous && self::PUNCTUATION === $previous[0] && '(' === $previous[1]
                 || 0 === $token[3] && !\in_array(self::word($previous), ['FOR', 'KEY', 'ON'], true);
             if ($isStatement) {
-                return self::unsupported($tokens, 'UPDATE' === $word ? self::UPDATE : self::DELETE, 'it starts with a CTE (WITH …)');
+                return self::unsupported($tokens, match ($word) {
+                    'UPDATE' => self::UPDATE,
+                    'DELETE' => self::DELETE,
+                    default => self::INSERT,
+                }, 'it starts with a CTE (WITH …)');
             }
         }
 
@@ -304,9 +506,9 @@ final readonly class SqlStatement
     }
 
     /**
-     * @param list<array{int, string, int, int}> $tokens
-     * @param self::DELETE|self::UPDATE          $kind
-     * @param list<string>                       $assignedColumns
+     * @param list<array{int, string, int, int}>     $tokens
+     * @param self::DELETE|self::INSERT|self::UPDATE $kind
+     * @param list<string>                           $assignedColumns
      */
     private static function withCondition(string $sql, array $tokens, string $kind, string $table, string $tableSql, ?string $alias, ?int $whereIndex, ?int $tailIndex, int $end, array $assignedColumns): self
     {
@@ -358,10 +560,10 @@ final readonly class SqlStatement
     }
 
     /**
-     * @param list<array{int, string, int, int}> $tokens
-     * @param self::DELETE|self::UPDATE          $kind
-     * @param bool                               $writesTableOnly whether the statement writes to $table only, reading
-     *                                                            the others (UPDATE … FROM, DELETE … USING)
+     * @param list<array{int, string, int, int}>     $tokens
+     * @param self::DELETE|self::INSERT|self::UPDATE $kind
+     * @param bool                                   $writesTableOnly whether the statement writes to $table only, reading
+     *                                                                the others (UPDATE … FROM, DELETE … USING)
      */
     private static function unsupported(array $tokens, string $kind, string $reason, ?string $table = null, bool $writesTableOnly = false): self
     {
@@ -557,6 +759,24 @@ final readonly class SqlStatement
     private static function word(?array $token): ?string
     {
         return null !== $token && self::WORD === $token[0] ? mb_strtoupper($token[1]) : null;
+    }
+
+    /**
+     * Index of the parenthesis closing the one at $open (the last token when it is not closed).
+     *
+     * @param list<array{int, string, int, int}> $tokens
+     */
+    private static function closing(array $tokens, int $open): int
+    {
+        $depth = $tokens[$open][3];
+        $count = \count($tokens);
+        for ($i = $open + 1; $i < $count; ++$i) {
+            if (self::PUNCTUATION === $tokens[$i][0] && ')' === $tokens[$i][1] && $depth === $tokens[$i][3]) {
+                return $i;
+            }
+        }
+
+        return $count - 1;
     }
 
     /**

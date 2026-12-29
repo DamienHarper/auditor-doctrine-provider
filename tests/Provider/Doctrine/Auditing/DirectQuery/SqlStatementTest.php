@@ -39,7 +39,9 @@ final class SqlStatementTest extends TestCase
 
         yield 'select' => ['SELECT * FROM post', false];
 
-        yield 'insert' => ['INSERT INTO post VALUES (1)', false];
+        yield 'insert' => ['INSERT INTO post VALUES (1)', true];
+
+        yield 'replace' => ['replace into post values (1)', true];
 
         yield 'savepoint' => ['SAVEPOINT DOCTRINE_2', false];
 
@@ -209,6 +211,145 @@ final class SqlStatementTest extends TestCase
         $this->assertSame([2, 3], $statement->whereParameters);
     }
 
+    /**
+     * @param null|list<string> $columns
+     */
+    #[DataProvider('provideInsertsCases')]
+    public function testInserts(string $sql, string $table, ?array $columns, ?int $rows, bool $ignoresConflicts = false, bool $returning = false): void
+    {
+        $statement = SqlStatement::parse($sql, false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(SqlStatement::INSERT, $statement->kind);
+        $this->assertNull($statement->unsupported);
+        $this->assertSame($table, $statement->table);
+        $this->assertSame([$table], $statement->tables);
+        $this->assertSame($columns, $statement->insertedColumns);
+        $this->assertSame($rows, $statement->insertedRows);
+        $this->assertSame($ignoresConflicts, $statement->ignoresConflicts);
+        $this->assertSame($returning, $statement->returning);
+    }
+
+    /**
+     * @return iterable<string, array{0: string, 1: string, 2: null|list<string>, 3: null|int, 4?: bool, 5?: bool}>
+     */
+    public static function provideInsertsCases(): iterable
+    {
+        yield 'values' => ['INSERT INTO post (title, "Body") VALUES (?, ?)', 'post', ['title', 'body'], 1];
+
+        yield 'several rows' => ["insert into Post (title) values ('a'), ((SELECT 'b')), (concat('c', ?))", 'post', ['title'], 3];
+
+        yield 'every column' => ['INSERT INTO blog.post VALUES (1, 2)', 'blog.post', null, 1];
+
+        yield 'mysql rows' => ['INSERT LOW_PRIORITY INTO post (title) VALUES ROW(?), ROW(?) AS new', 'post', ['title'], 2];
+
+        yield 'without into' => ['INSERT post (title) VALUE (?)', 'post', ['title'], 1];
+
+        yield 'select' => ['INSERT INTO post (title) SELECT fullname FROM author WHERE id IN (?, ?)', 'post', ['title'], null];
+
+        yield 'parenthesized select' => ['INSERT INTO post (SELECT * FROM archive)', 'post', null, null];
+
+        yield 'cte select' => ['INSERT INTO post (title) WITH a AS (SELECT 1) SELECT * FROM a', 'post', ['title'], null];
+
+        yield 'default values' => ['INSERT INTO post DEFAULT VALUES', 'post', [], 1];
+
+        yield 'no column' => ['INSERT INTO post () VALUES ()', 'post', [], 1];
+
+        yield 'mysql ignore' => ['INSERT IGNORE INTO post (title) VALUES (?)', 'post', ['title'], 1, true];
+
+        yield 'sqlite ignore' => ['INSERT OR IGNORE INTO post (title) VALUES (?)', 'post', ['title'], 1, true];
+
+        yield 'do nothing' => ['INSERT INTO post AS p (id) VALUES (?) ON CONFLICT (id) WHERE p.id > 0 DO NOTHING RETURNING id', 'post', ['id'], 1, true, true];
+
+        yield 'returning' => ['INSERT INTO post (title) VALUES (?) RETURNING *;', 'post', ['title'], 1, false, true];
+
+        yield 'mysql partition' => ['INSERT INTO post PARTITION (p0, p1) (title) VALUES (?)', 'post', ['title'], 1];
+
+        yield 'overriding' => ['INSERT INTO post (id, title) OVERRIDING SYSTEM VALUE VALUES (?, ?)', 'post', ['id', 'title'], 1];
+
+        yield 'values and a union' => ['INSERT INTO post (title) VALUES (?) UNION SELECT title FROM archive', 'post', ['title'], null];
+
+        yield 'values and a limit' => ['INSERT INTO post (title) VALUES (?), (?) LIMIT 1', 'post', ['title'], null];
+    }
+
+    /**
+     * Where the auditor appends its RETURNING clause.
+     */
+    #[DataProvider('provideTheEndOfAnInsertCases')]
+    public function testTheEndOfAnInsert(string $sql, string $statement): void
+    {
+        $parsed = SqlStatement::parse($sql, false);
+
+        $this->assertInstanceOf(SqlStatement::class, $parsed);
+        $this->assertSame($statement, mb_substr($sql, 0, (int) $parsed->insertEnd, '8bit'));
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function provideTheEndOfAnInsertCases(): iterable
+    {
+        yield 'bare' => ['INSERT INTO post (title) VALUES (?)', 'INSERT INTO post (title) VALUES (?)'];
+
+        yield 'semicolon and spaces' => ["INSERT INTO post (title) VALUES (?) ;\n ", 'INSERT INTO post (title) VALUES (?)'];
+
+        yield 'comments' => ["INSERT INTO post (title) VALUES ('a') -- one\n; /* two */ -- three", "INSERT INTO post (title) VALUES ('a')"];
+
+        yield 'comment in a string' => ["INSERT INTO post (title) VALUES ('a -- b;')", "INSERT INTO post (title) VALUES ('a -- b;')"];
+
+        yield 'multibyte' => ["INSERT INTO post (title) VALUES ('é');", "INSERT INTO post (title) VALUES ('é')"];
+    }
+
+    #[DataProvider('provideUnsupportedInsertsCases')]
+    public function testUnsupportedInserts(string $sql, string $reason): void
+    {
+        $statement = SqlStatement::parse($sql, true);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(SqlStatement::INSERT, $statement->kind);
+        $this->assertSame('post', $statement->table);
+        $this->assertSame($reason, $statement->unsupported);
+        if ('it holds several statements' !== $reason) {
+            $this->assertSame(['post'], $statement->tables, 'An INSERT writes to its table only, whatever it reads.');
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function provideUnsupportedInsertsCases(): iterable
+    {
+        yield 'replace' => ['REPLACE INTO post (id) SELECT id FROM author', 'it replaces the rows its rows conflict with (REPLACE), deleting them'];
+
+        yield 'or replace' => ['INSERT OR REPLACE INTO post (id) VALUES (?)', 'it replaces the rows its rows conflict with (REPLACE), deleting them'];
+
+        yield 'or fail' => ['INSERT OR FAIL INTO post (id) VALUES (?)', 'INSERT OR FAIL (SQLite) keeps the rows inserted before an error'];
+
+        yield 'on duplicate key' => ['INSERT INTO post (id) VALUES (?) ON DUPLICATE KEY UPDATE title = VALUES(title)', 'it updates the rows its rows conflict with (ON DUPLICATE KEY UPDATE)'];
+
+        yield 'do update' => ['INSERT INTO post (id) VALUES (?) ON CONFLICT (id) DO UPDATE SET title = excluded.title', 'it updates the rows its rows conflict with (ON CONFLICT DO UPDATE)'];
+
+        yield 'set' => ['INSERT INTO post SET title = ?', 'its values could not be read (INSERT … SET)'];
+
+        yield 'columns' => ['INSERT INTO post (title + 1) VALUES (?)', 'its columns could not be read'];
+
+        yield 'trailing comma' => ['INSERT INTO post (title,) VALUES (?)', 'its columns could not be read'];
+
+        yield 'values' => ['INSERT INTO post (title) FROM author', 'its values could not be read'];
+
+        yield 'several statements' => ['INSERT INTO post (title) VALUES (?); DELETE FROM author', 'it holds several statements'];
+    }
+
+    public function testAnInsertInACte(): void
+    {
+        $statement = SqlStatement::parse('WITH a AS (SELECT 1) INSERT INTO post (title) SELECT * FROM a', false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(SqlStatement::INSERT, $statement->kind);
+        $this->assertSame('it starts with a CTE (WITH …)', $statement->unsupported);
+        $this->assertContains('post', $statement->tables);
+    }
+
     public function testBackslashEscapes(): void
     {
         // MySQL: the quote after the backslash does not end the literal, so the "?" is inside it
@@ -277,7 +418,8 @@ final class SqlStatementTest extends TestCase
         $this->assertNull(SqlStatement::parse('WITH c AS (SELECT id FROM post) SELECT * FROM post WHERE id IN (SELECT id FROM c) FOR UPDATE', false), 'A locking read is no write.');
         $this->assertNull(SqlStatement::parse('WITH c AS (SELECT id FROM post) SELECT * FROM c FOR NO KEY UPDATE', false));
         $this->assertNull(SqlStatement::parse('SELECT * FROM post', false));
-        $this->assertNull(SqlStatement::parse('INSERT INTO post VALUES (1)', false));
+        $this->assertNull(SqlStatement::parse('ROLLBACK TO SAVEPOINT DOCTRINE_2', false));
+        $this->assertNull(SqlStatement::parse('RELEASE SAVEPOINT DOCTRINE_2', false));
         $this->assertNull(SqlStatement::parse('', false));
     }
 
