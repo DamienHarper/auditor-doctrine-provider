@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware;
 
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditor;
 use Doctrine\DBAL\Driver;
 use Doctrine\DBAL\Driver\Middleware\AbstractDriverMiddleware;
 
@@ -33,7 +34,18 @@ final class AuditorDriver extends AbstractDriverMiddleware
      */
     private readonly AuditInsertBuffer $insertBuffer;
 
-    public function __construct(Driver $wrappedDriver)
+    /**
+     * Watches the UPDATE and DELETE statements run outside of a flush (`direct_queries` option).
+     */
+    private ?DirectQueryAuditor $directQueryAuditor = null;
+
+    /**
+     * @param null|\Closure(): mixed $directQueryLoader called once, at the first statement that may be an UPDATE or a
+     *                                                  DELETE, when no auditor of the direct queries watches the
+     *                                                  connection yet: a dependency injection container builds the
+     *                                                  provider there, which then watches it
+     */
+    public function __construct(Driver $wrappedDriver, private ?\Closure $directQueryLoader = null)
     {
         parent::__construct($wrappedDriver);
 
@@ -49,6 +61,38 @@ final class AuditorDriver extends AbstractDriverMiddleware
     public function getInsertBuffer(): AuditInsertBuffer
     {
         return $this->insertBuffer;
+    }
+
+    /**
+     * Watches the UPDATE and DELETE statements of the connections of this driver, or stops watching them (null).
+     */
+    public function watchDirectQueries(?DirectQueryAuditor $auditor): void
+    {
+        $this->directQueryAuditor = $auditor;
+        $this->directQueryLoader = null;
+    }
+
+    /**
+     * Whether the statements of the connections may go through an auditor of the direct queries: false by default,
+     * so that nothing is looked at.
+     */
+    public function watchesDirectQueries(): bool
+    {
+        return $this->directQueryAuditor instanceof DirectQueryAuditor || $this->directQueryLoader instanceof \Closure;
+    }
+
+    /**
+     * The auditor of the direct queries, after the loader has run once if it is not known yet.
+     */
+    public function getDirectQueryAuditor(): ?DirectQueryAuditor
+    {
+        if (!$this->directQueryAuditor instanceof DirectQueryAuditor && $this->directQueryLoader instanceof \Closure) {
+            $loader = $this->directQueryLoader;
+            $this->directQueryLoader = null;
+            $loader();
+        }
+
+        return $this->directQueryAuditor;
     }
 
     public function addFlusher(callable $flusher): void

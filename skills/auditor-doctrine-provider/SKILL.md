@@ -92,6 +92,7 @@ $auditor->registerProvider($provider);
 | `full_snapshot_on_remove` | `false` | `remove` entries record every audited field's last value |
 | `skip_disabled_entities` | `false` | No audit table for entities disabled by configuration |
 | `compression` | `false` | `JSON COMPRESSED` diffs/extra_data on MariaDB only |
+| `direct_queries` | `'ignore'` | `'warn'`: a `warning` on the provider logger before each UPDATE/DELETE/TRUNCATE run outside of a flush on an audited table (DQL, DBAL, raw SQL) |
 | `utf8_convert` | `false` | Convert strings to UTF-8 before storing |
 | `mask_secret` | `null` | Key of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` HMACs, 32 bytes min.; changing it changes later hashes |
 | `ignored_columns_resolver`, `root_resolver`, `entity_label_resolver`, `read_scope` | `null` | Callables, see docs |
@@ -377,7 +378,8 @@ them best effort and logs failures to `$provider->setLogger($psrLogger)`.
 ## What is NOT audited
 
 - DQL `UPDATE`/`DELETE` (`$em->createQuery()`), query builder bulk updates and raw DBAL/SQL: they bypass the
-  UnitOfWork. Only changes flushed through `persist()` / `remove()` / `flush()` are audited.
+  UnitOfWork. Only changes flushed through `persist()` / `remove()` / `flush()` are audited. `direct_queries: 'warn'`
+  logs a warning for each of them (not for INSERTs, join tables, DB cascades, nor SQL run outside the connection).
 - Entities with a composite primary key (they can still be association targets).
 - Anything flushed on a connection without `AuditorMiddleware`.
 - To-many association changes are `associate`/`dissociate` entries, not field diffs; an association listed in

@@ -4,9 +4,15 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware;
 
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditor;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectWrite;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\SqlStatement;
 use Doctrine\DBAL\Driver\Connection as ConnectionInterface;
 use Doctrine\DBAL\Driver\Exception as DriverException;
 use Doctrine\DBAL\Driver\Middleware\AbstractConnectionMiddleware;
+use Doctrine\DBAL\Driver\Result;
+use Doctrine\DBAL\Driver\Statement;
+use Doctrine\ORM\Persisters\Collection\ManyToManyPersister;
 
 /**
  * @interal
@@ -26,9 +32,42 @@ final class AuditorConnection extends AbstractConnectionMiddleware
      */
     private const string SAVEPOINT_PATTERN = '/^\s*(SAVEPOINT|SAVE\s+TRANSACTION|RELEASE\s+SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT|ROLLBACK\s+TRANSACTION)\s+(\S+?)\s*;?\s*$/i';
 
+    /**
+     * Persisters of the ORM whose statements belong to a flush that the unit of work audits itself: those of the
+     * entities, and the one of the join tables (not watched). The DELETE that OneToManyPersister runs for a replaced
+     * collection with orphanRemoval deletes rows the unit of work does not audit: it is a direct query.
+     */
+    private const string ORM_ENTITY_PERSISTERS = 'Doctrine\ORM\Persisters\Entity\\';
+
+    private const string ORM_MANY_TO_MANY_PERSISTER = ManyToManyPersister::class;
+
+    /** Frames looked at to tell a statement of the persisters of the ORM. */
+    private const int BACKTRACE_DEPTH = 30;
+
     public function __construct(ConnectionInterface $connection, private readonly AuditorDriver $auditorDriver)
     {
         parent::__construct($connection);
+    }
+
+    /**
+     * An UPDATE, DELETE or TRUNCATE statement on the table of audited entities run outside of a flush goes through the
+     * auditor of the direct queries (`direct_queries` option), here and in query() and exec().
+     */
+    #[\Override]
+    public function prepare(string $sql): Statement
+    {
+        $statement = parent::prepare($sql);
+        $write = $this->directWrite($sql);
+
+        return null !== $write ? new AuditorStatement($statement, $write[0], $write[1]) : $statement;
+    }
+
+    #[\Override]
+    public function query(string $sql): Result
+    {
+        $write = $this->directWrite($sql);
+
+        return null !== $write ? $write[0]->run($write[1], fn (): Result => parent::query($sql)) : parent::query($sql);
     }
 
     /**
@@ -38,7 +77,8 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     #[\Override]
     public function exec(string $sql): int|string
     {
-        $result = parent::exec($sql);
+        $write = $this->directWrite($sql);
+        $result = null !== $write ? $write[0]->run($write[1], fn (): int|string => parent::exec($sql)) : parent::exec($sql);
 
         $firstLetter = mb_strtoupper(mb_ltrim($sql)[0] ?? '');
         if (('S' === $firstLetter || 'R' === $firstLetter) && 1 === preg_match(self::SAVEPOINT_PATTERN, $sql, $matches)) {
@@ -120,6 +160,34 @@ final class AuditorConnection extends AbstractConnectionMiddleware
         $this->auditorDriver->resetSavepoints();
 
         parent::rollBack();
+    }
+
+    /**
+     * The auditor of the direct queries and the statement, when $sql is an UPDATE, DELETE or TRUNCATE statement on the
+     * table of audited entities that is not run by a flush.
+     *
+     * @return null|array{DirectQueryAuditor, DirectWrite}
+     */
+    private function directWrite(string $sql): ?array
+    {
+        if (!$this->auditorDriver->watchesDirectQueries() || !SqlStatement::mayWrite($sql)) {
+            return null;
+        }
+
+        $auditor = $this->auditorDriver->getDirectQueryAuditor();
+        if (!$auditor instanceof DirectQueryAuditor || !$auditor->isEnabled()) {
+            return null;
+        }
+
+        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, self::BACKTRACE_DEPTH) as $frame) {
+            if (isset($frame['class']) && (str_starts_with($frame['class'], self::ORM_ENTITY_PERSISTERS) || self::ORM_MANY_TO_MANY_PERSISTER === $frame['class'])) {
+                return null;
+            }
+        }
+
+        $write = $auditor->inspect($this, $sql);
+
+        return $write instanceof DirectWrite ? [$auditor, $write] : null;
     }
 
     private function isRolledBack(DriverException $exception): bool

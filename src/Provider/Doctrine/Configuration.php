@@ -38,6 +38,12 @@ final class Configuration implements ConfigurationInterface
      */
     public const int AUTO_BATCH_SIZE = 500;
 
+    /** `direct_queries`: the UPDATE and DELETE statements run outside of a flush are left alone. */
+    public const string DIRECT_QUERIES_IGNORE = 'ignore';
+
+    /** `direct_queries`: a warning is logged for each UPDATE or DELETE statement run on an audited table outside of a flush. */
+    public const string DIRECT_QUERIES_WARN = 'warn';
+
     private ?DoctrineProvider $provider = null;
 
     private readonly string $tablePrefix;
@@ -66,6 +72,9 @@ final class Configuration implements ConfigurationInterface
     private readonly bool $batchSizeAuto;
 
     private readonly bool $compression;
+
+    /** @var self::DIRECT_QUERIES_* */
+    private readonly string $directQueries;
 
     private readonly bool $skipDisabledEntities;
 
@@ -172,6 +181,7 @@ final class Configuration implements ConfigurationInterface
         $this->batchSize = \is_int($config['batch_size']) ? $config['batch_size'] : self::AUTO_BATCH_SIZE;
         $this->skipDisabledEntities = $config['skip_disabled_entities'];
         $this->compression = $config['compression'];
+        $this->directQueries = $config['direct_queries'];
         $this->storageMapper = $config['storage_mapper'];
         $this->ignoredColumnsResolver = $config['ignored_columns_resolver'];
         $this->rootResolver = $config['root_resolver'];
@@ -482,6 +492,18 @@ final class Configuration implements ConfigurationInterface
     public function getVerificationTableName(): string
     {
         return $this->tablePrefix.'audit_verification';
+    }
+
+    /**
+     * What is done with the UPDATE and DELETE statements run on the tables of the audited entities outside of a flush
+     * (DQL, query builder of DBAL, SQL run on the connection): left alone ("ignore", the default) or reported by a
+     * warning ("warn").
+     *
+     * @return self::DIRECT_QUERIES_*
+     */
+    public function getDirectQueries(): string
+    {
+        return $this->directQueries;
     }
 
     /**
@@ -942,6 +964,7 @@ final class Configuration implements ConfigurationInterface
                 'batch_size' => self::BATCH_SIZE_AUTO,
                 'skip_disabled_entities' => false,
                 'compression' => false,
+                'direct_queries' => self::DIRECT_QUERIES_IGNORE,
                 'ignored_columns_resolver' => null,
                 'root_resolver' => null,
                 'entity_label_resolver' => null,
@@ -969,6 +992,7 @@ final class Configuration implements ConfigurationInterface
             ->setAllowedValues('batch_size', static fn (int|string $value): bool => \is_int($value) ? $value >= 0 : self::BATCH_SIZE_AUTO === $value)
             ->setAllowedTypes('skip_disabled_entities', 'bool')
             ->setAllowedTypes('compression', 'bool')
+            ->setAllowedValues('direct_queries', [self::DIRECT_QUERIES_IGNORE, self::DIRECT_QUERIES_WARN])
             ->setAllowedTypes('ignored_columns_resolver', ['null', 'callable'])
             ->setAllowedTypes('root_resolver', ['null', 'callable'])
             ->setAllowedTypes('entity_label_resolver', ['null', 'callable'])
@@ -993,6 +1017,7 @@ final class Configuration implements ConfigurationInterface
             ->setInfo('integrity_timestamp_untrusted_certificates', 'PEM files of intermediate certificates the timestamps do not include (see [Integrity](integrity.md#-timestamps))')
             ->setInfo('batch_size', "Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert))")
             ->setInfo('skip_disabled_entities', 'No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities))')
+            ->setInfo('direct_queries', "What is done with the `UPDATE` and `DELETE` statements run outside of a flush on the tables of the audited entities: `'ignore'` or `'warn'` (a warning is logged) (see [Direct Queries](direct-queries.md))")
             ->setInfo('compression', 'Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression))')
             ->setInfo('ignored_columns_resolver', 'Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object))')
             ->setInfo('root_resolver', 'Callable returning extra audit roots of an entity object (see [Histories](../../querying/history.md#-declaring-roots))')
