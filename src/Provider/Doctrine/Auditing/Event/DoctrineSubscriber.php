@@ -131,6 +131,8 @@ final class DoctrineSubscriber implements ResetInterface
         // A single flusher per database transaction processes everything populated until the commit.
         if ($driver instanceof AuditorDriver) {
             $this->registerFlusher($entityManager, $transaction, $driver);
+            // the DELETE of a replaced collection with orphanRemoval removes rows the unit of work does not audit
+            $driver->armCollectionDeletions($this->deletesOrphans($entityManager) ? $entityManager : null);
         }
     }
 
@@ -145,27 +147,33 @@ final class DoctrineSubscriber implements ResetInterface
      *                                                                            former row, and their identifiers
      * @param list<array{object, array<string, array{mixed, mixed}>}> $insertions copies of the entities filled with
      *                                                                            their row, and their changesets
+     * @param bool                                                    $direct     false for the rows of a replaced
+     *                                                                            collection with orphanRemoval that a
+     *                                                                            flush deletes: entries of the flush
      */
-    public function addDirectChanges(EntityManagerInterface $entityManager, array $updates, array $removals, array $insertions = []): void
+    public function addDirectChanges(EntityManagerInterface $entityManager, array $updates, array $removals, array $insertions = [], bool $direct = true): void
     {
         $entityManagerId = spl_object_id($entityManager);
         $driver = $this->auditorDriver($entityManager);
         $transaction = $this->transaction($entityManager, $driver);
 
-        $direct = new Transaction($entityManager, $transaction->getTransactionId());
-        $direct->markDirect();
-        $direct->setBlameContext($this->provider->getAuditor()->getConfiguration()->getBlameContextStack()->current());
+        $changes = new Transaction($entityManager, $transaction->getTransactionId());
+        if ($direct) {
+            $changes->markDirect();
+        }
+
+        $changes->setBlameContext($this->provider->getAuditor()->getConfiguration()->getBlameContextStack()->current());
         foreach ($insertions as [$entity, $changeset]) {
-            $direct->insert($entity, $changeset);
+            $changes->insert($entity, $changeset);
         }
 
         foreach ($updates as [$entity, $changeset]) {
-            $direct->update($entity, $changeset);
+            $changes->update($entity, $changeset);
         }
 
         foreach ($removals as [$entity, $id]) {
-            $direct->remove($entity, $id);
-            $direct->rememberRemovedId($entity, $id);
+            $changes->remove($entity, $id);
+            $changes->rememberRemovedId($entity, $id);
         }
 
         // the roots are resolved now, with the former values of the changed associations, as at the onFlush of a flush
@@ -174,15 +182,33 @@ final class DoctrineSubscriber implements ResetInterface
             $this->rootResolver ??= new RootResolver($this->provider);
             foreach ([...$insertions, ...$updates, ...array_map(static fn (array $removal): array => [$removal[0], []], $removals)] as [$entity, $changeset]) {
                 if ($configuration->hasRoots(DoctrineHelper::getRealClassName($entity))) {
-                    $direct->addRoots($entity, $this->rootResolver->resolve($entityManager, $entity, $changeset));
+                    $changes->addRoots($entity, $this->rootResolver->resolve($entityManager, $entity, $changeset));
                 }
             }
         }
 
-        $this->confirmedTransactions[$entityManagerId][] = [$direct, $driver?->getCurrentSavepoint()];
+        $this->confirmedTransactions[$entityManagerId][] = [$changes, $driver?->getCurrentSavepoint()];
         if ($driver instanceof AuditorDriver) {
             $this->registerFlusher($entityManager, $transaction, $driver);
         }
+    }
+
+    /**
+     * Whether the flush of $entityManager in progress has a removal entry of $entity already: scheduled for deletion, or
+     * soft deleted by Gedmo (which keeps the row), inside an outer database transaction or not.
+     */
+    public function removesItself(EntityManagerInterface $entityManager, object $entity): bool
+    {
+        $entityManagerId = spl_object_id($entityManager);
+        foreach ([$this->pendingTransactions[$entityManagerId][0] ?? null, $this->transactions[$entityManagerId] ?? null] as $transaction) {
+            foreach ($transaction?->getRemoved() ?? [] as $removal) {
+                if ($removal->source === $entity) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -196,6 +222,7 @@ final class DoctrineSubscriber implements ResetInterface
     {
         $entityManager = $args->getObjectManager();
         $entityManagerId = spl_object_id($entityManager);
+        $this->auditorDriver($entityManager)?->armCollectionDeletions(null);
         if (!isset($this->pendingTransactions[$entityManagerId])) {
             return;
         }
@@ -379,6 +406,29 @@ final class DoctrineSubscriber implements ResetInterface
             };
             $driver->addFlusher($this->flushers[$entityManagerId]);
         }
+    }
+
+    /**
+     * Whether the flush deletes a replaced collection with orphanRemoval (one-to-many: the ORM deletes the rows of the
+     * elements) whose elements, or some of them (subclasses of a single table inheritance), are audited.
+     */
+    private function deletesOrphans(EntityManagerInterface $entityManager): bool
+    {
+        foreach ($entityManager->getUnitOfWork()->getScheduledCollectionDeletions() as $collection) {
+            $mapping = $collection->getMapping();
+            if (!$mapping->isOneToMany() || !$mapping->orphanRemoval) {
+                continue;
+            }
+
+            $meta = $entityManager->getClassMetadata($mapping->targetEntity);
+            foreach ([$meta->getName(), ...$meta->subClasses] as $class) {
+                if ($this->provider->isAudited($class)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private function auditorDriver(EntityManagerInterface $entityManager): ?AuditorDriver

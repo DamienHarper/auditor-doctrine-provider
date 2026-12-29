@@ -109,6 +109,14 @@ final readonly class SqlStatement
     }
 
     /**
+     * Whether the first word of $sql (after spaces and comments) is one of $words.
+     */
+    public static function startsWith(string $sql, string ...$words): bool
+    {
+        return 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:'.implode('|', $words).')\b~is', $sql);
+    }
+
+    /**
      * Reads an UPDATE, DELETE, TRUNCATE, INSERT or REPLACE statement; null for any other statement.
      *
      * @param bool $backslashEscapes whether a backslash escapes a character in a string literal (MySQL, MariaDB)

@@ -96,11 +96,12 @@ final class DirectQueryAuditor
 
     /**
      * The statement when it is an UPDATE, DELETE, TRUNCATE or INSERT statement on the table of audited entities, null
-     * otherwise.
+     * otherwise. With $collectionDeletion (a DELETE while a flush deletes a replaced collection with orphanRemoval), it
+     * is returned whatever the mode of the audited entities: the connection tells it from a direct query.
      */
-    public function inspect(AuditorConnection $driverConnection, string $sql): ?DirectWrite
+    public function inspect(AuditorConnection $driverConnection, string $sql, bool $collectionDeletion = false): ?DirectWrite
     {
-        if (!$this->isEnabled()) {
+        if (!$collectionDeletion && !$this->isEnabled()) {
             return null;
         }
 
@@ -124,7 +125,7 @@ final class DirectQueryAuditor
             // a statement on several tables is looked at for the first one whose entities do not ignore it
             $entities = array_values(array_filter(array_map(static fn (ClassMetadata $meta): string => $meta->getName(), $classes), $this->provider->isAudited(...)));
             $mode = [] === $entities ? Configuration::DIRECT_QUERIES_IGNORE : $this->modeOf($entities);
-            if (Configuration::DIRECT_QUERIES_IGNORE === $mode) {
+            if (Configuration::DIRECT_QUERIES_IGNORE === $mode && (!$collectionDeletion || [] === $entities)) {
                 continue;
             }
 
@@ -155,6 +156,10 @@ final class DirectQueryAuditor
     public function run(DirectWrite $write, \Closure $execute, array $parameters = [], array $types = []): mixed
     {
         $entities = array_values(array_filter($write->entityNames(), $this->provider->isAudited(...)));
+        if ($write->collectionDeletion) {
+            return $this->auditCollectionDeletion($write, $entities, $execute, $parameters, $types);
+        }
+
         $mode = $this->modeOf($entities);
         if ([] === $entities || Configuration::DIRECT_QUERIES_IGNORE === $mode) {
             return $this->withoutReturnedRows($write, $execute());
@@ -286,6 +291,62 @@ final class DirectQueryAuditor
         $this->dispatch($write, $entities, null === $reason ? DirectQueryOutcome::Audited : DirectQueryOutcome::NotAudited, $reason, $changes);
 
         return $result;
+    }
+
+    /**
+     * Runs the DELETE of a replaced collection with orphanRemoval, which a flush runs in its transaction, and records
+     * the removal of its rows as the flush does (no "direct" mark, no event, no row limit), with the unit of work of
+     * the flushing entity manager. One that cannot be audited (class table inheritance, derived identifier) or not
+     * fully (rows deleted without being read) is never refused: a flush does not fail for it, it is logged.
+     *
+     * @template T
+     *
+     * @param list<class-string>               $entities
+     * @param \Closure(): T                    $execute
+     * @param array<int|string, mixed>         $parameters
+     * @param array<int|string, ParameterType> $types
+     *
+     * @return T
+     */
+    private function auditCollectionDeletion(DirectWrite $write, array $entities, \Closure $execute, array $parameters, array $types): mixed
+    {
+        $unsupported = $write->unsupported ?? $this->unsupported($write);
+        if (null !== $unsupported) {
+            $result = $execute();
+            $this->reportUnauditedCollection($write, $entities, $unsupported, $result);
+
+            return $result;
+        }
+
+        // a failure is thrown to the flush, which rolls its transaction back
+        [$result, $reason] = $this->recordChanges($write, $entities, $execute, $parameters, $types);
+        if (null !== $reason) {
+            $this->reportUnauditedCollection($write, $entities, $reason, $result);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Logs the DELETE of a replaced collection with orphanRemoval whose rows, or some of them, got no entry, when it
+     * deleted rows.
+     *
+     * @param list<class-string> $entities
+     */
+    private function reportUnauditedCollection(DirectWrite $write, array $entities, string $reason, mixed $result): void
+    {
+        $rows = $this->changedRows($write, $result);
+        if (0 === $rows) {
+            return;
+        }
+
+        $this->provider->getLogger()->warning('A flush deleted rows of {entities} in "{table}" for a replaced collection with orphanRemoval without auditing all of them ({reason}).', [
+            'table' => $write->table,
+            'entities' => implode(', ', $entities),
+            'reason' => $reason,
+            'rows' => $rows,
+            'sql' => $this->redact($write),
+        ]);
     }
 
     /**
@@ -509,10 +570,11 @@ final class DirectQueryAuditor
     {
         $statement = $write->statement;
         $rows = new RowHydrator($write->entityManager, $write->classes[0]);
-        $maxRows = $this->configuration()->getDirectQueriesMaxRows();
+        // the DELETE of a collection is part of a flush: no limit, as for the entities a flush removes
+        $maxRows = $write->collectionDeletion ? null : $this->configuration()->getDirectQueriesMaxRows();
 
-        $before = $this->selectRows($write, $rows, $parameters, $types, $maxRows + 1);
-        if (\count($before) > $maxRows) {
+        $before = $this->selectRows($write, $rows, $parameters, $types, null === $maxRows ? null : $maxRows + 1);
+        if (null !== $maxRows && \count($before) > $maxRows) {
             $reason = \sprintf('it changes more than %d rows ("direct_queries_max_rows" option)', $maxRows);
             $this->refuse($write, $entities, $reason);
             $result = $execute();
@@ -526,8 +588,14 @@ final class DirectQueryAuditor
         // rows that started matching the condition after the read (inserted or changed by another transaction under
         // READ COMMITTED, which FOR UPDATE does not lock) were changed without being read: the statement has run and
         // cannot be audited, thrown (the transaction is rolled back) or logged without any entry
+        $reason = null;
         if (null !== $changed && $changed > \count($before)) {
             $reason = \sprintf('it changed %d rows, %d of them read before it ran: rows started matching its condition in between', $changed, \count($before));
+        }
+
+        // the rows of a collection read under the lock of the flush are deleted: they get their entries, the others are
+        // reported by auditCollectionDeletion() (a flush is never refused)
+        if (null !== $reason && !$write->collectionDeletion) {
             $this->refuse($write, $entities, $reason);
             $this->reportUnaudited($write, $entities, $reason, $result);
 
@@ -535,7 +603,7 @@ final class DirectQueryAuditor
         }
 
         if ([] === $before) {
-            return [$result, null, 0];
+            return [$result, $reason, 0];
         }
 
         $after = [];
@@ -552,6 +620,11 @@ final class DirectQueryAuditor
         foreach ($before as $key => $row) {
             $meta = $rows->classOf($row);
             if (!$meta instanceof ClassMetadata || !\in_array($meta->getName(), $entities, true)) {
+                continue;
+            }
+
+            // an element the flush removes itself (explicitly, as an orphan, or by a soft delete) has its entry already
+            if ($write->collectionDeletion && $this->removedByTheFlush($write->entityManager, $meta, $rows->identifier($meta, $row))) {
                 continue;
             }
 
@@ -573,22 +646,22 @@ final class DirectQueryAuditor
         }
 
         if ([] !== $updates || [] !== $removals) {
-            $this->provider->getDoctrineSubscriber()->addDirectChanges($write->entityManager, $updates, $removals);
+            $this->provider->getDoctrineSubscriber()->addDirectChanges($write->entityManager, $updates, $removals, direct: !$write->collectionDeletion);
         }
 
-        return [$result, null, \count($updates) + \count($removals)];
+        return [$result, $reason, \count($updates) + \count($removals)];
     }
 
     /**
      * Rows the statement is about to change, by identifier, locked until the end of the transaction where the
-     * platform supports it: at most $limit.
+     * platform supports it: at most $limit (null: all of them).
      *
      * @param array<int|string, mixed>         $parameters
      * @param array<int|string, ParameterType> $types
      *
      * @return array<string, array<string, mixed>>
      */
-    private function selectRows(DirectWrite $write, RowHydrator $rows, array $parameters, array $types, int $limit): array
+    private function selectRows(DirectWrite $write, RowHydrator $rows, array $parameters, array $types, ?int $limit): array
     {
         $statement = $write->statement;
         $connection = $write->connection;
@@ -600,7 +673,11 @@ final class DirectQueryAuditor
         }
 
         // its own ORDER BY and LIMIT (MySQL, MariaDB, SQLite) select the same rows
-        $sql = null !== $statement->tail ? $sql.' '.$statement->tail : $platform->modifyLimitQuery($sql, $limit);
+        $sql = match (true) {
+            null !== $statement->tail => $sql.' '.$statement->tail,
+            null !== $limit => $platform->modifyLimitQuery($sql, $limit),
+            default => $sql,
+        };
 
         $sql .= self::lockingClause($platform);
 
@@ -611,7 +688,7 @@ final class DirectQueryAuditor
         while (false !== ($row = $result->fetchAssociative())) {
             $row = self::readStreams($row);
             $selected[$rows->key($row)] = $row;
-            if (\count($selected) >= $limit) {
+            if (null !== $limit && \count($selected) >= $limit) {
                 break;
             }
         }
@@ -619,6 +696,19 @@ final class DirectQueryAuditor
         $result->free();
 
         return $selected;
+    }
+
+    /**
+     * Whether the flush in progress removes itself the entity of a row (by its identifier, as the ORM reads it): only
+     * a managed entity can be.
+     *
+     * @param ClassMetadata<object> $meta
+     */
+    private function removedByTheFlush(EntityManagerInterface $entityManager, ClassMetadata $meta, mixed $identifier): bool
+    {
+        $entity = null === $identifier ? false : $entityManager->getUnitOfWork()->tryGetById([$meta->getSingleIdentifierFieldName() => $identifier], $meta->rootEntityName);
+
+        return \is_object($entity) && $this->provider->getDoctrineSubscriber()->removesItself($entityManager, $entity);
     }
 
     /**
