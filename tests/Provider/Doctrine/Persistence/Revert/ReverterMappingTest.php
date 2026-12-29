@@ -32,9 +32,11 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\UuidBinaryType;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Warranty;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\DefaultSchemaSetupTrait;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Event\PrePersistEventArgs;
+use Doctrine\ORM\Event\PreUpdateEventArgs;
 use Doctrine\ORM\Events;
 use Gedmo\Blameable\BlameableListener;
 use Gedmo\Timestampable\TimestampableListener;
@@ -454,6 +456,70 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame([Member::class, Card::class], array_map(static fn (RevertOperation $operation): string => $operation->object->class, $plan->operations));
         $this->entityManager()->clear();
         $this->assertSame('A', $this->entityManager()->find(Member::class, $member->id)?->card?->number);
+    }
+
+    /**
+     * The text of a UUID is not what its column holds.
+     */
+    public function testAMemberThatAnotherOneIsLinkedToIsNotDeleted(): void
+    {
+        $member = new Member(Uuid::v7());
+        $transaction = $this->flush(fn () => $this->entityManager()->persist($member), Member::class);
+        $friend = new Member(Uuid::v7());
+        $friend->friends->add($member);
+        $this->entityManager()->persist($friend);
+        $this->entityManager()->flush();
+
+        $plan = new Reverter($this->provider)->plan($transaction);
+
+        $this->assertSame([[ObstacleKind::Referenced, 'friends']], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
+    }
+
+    /**
+     * The database holds null, the property an empty array.
+     */
+    public function testAListThatWasEmpty(): void
+    {
+        $product = $this->product(static fn (Product $product): array => $product->codes = []);
+        $transaction = $this->flush(static fn (): array => $product->codes = ['a'], Product::class);
+        $codes = null;
+        $this->entityManager()->getEventManager()->addEventListener(Events::preUpdate, new class($codes) {
+            public function __construct(public mixed &$codes) {}
+
+            public function preUpdate(PreUpdateEventArgs $event): void
+            {
+                $this->codes = $event->getObject()->codes;
+            }
+        });
+
+        new Reverter($this->provider)->revert($transaction);
+
+        $this->assertSame([], $codes);
+        $this->assertNull($this->row($product->id)['codes']);
+    }
+
+    /**
+     * PostgreSQL gives it back with the offset of the session.
+     */
+    public function testAnInstantGivenWithAnOffset(): void
+    {
+        $isPostgreSQL = $this->entityManager()->getConnection()->getDatabasePlatform() instanceof PostgreSQLPlatform;
+        if ($isPostgreSQL) {
+            $this->entityManager()->getConnection()->executeStatement("SET TIME ZONE 'Asia/Tokyo'");
+        }
+
+        $product = $this->product(static fn (Product $product): \DateTimeImmutable => $product->soldAt = new \DateTimeImmutable('2026-01-01 10:00:00+05:00'));
+        $id = $product->id;
+        $transaction = $this->flush(static fn (): \DateTimeImmutable => $product->soldAt = new \DateTimeImmutable('2026-01-01 11:00:00+05:00'), Product::class);
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertCount(1, $plan->operations);
+        $this->entityManager()->clear();
+        $soldAt = $this->entityManager()->find(Product::class, $id)?->soldAt;
+        // the other databases keep the time, without the offset
+        $this->assertSame(new \DateTimeImmutable('2026-01-01 10:00:00'.($isPostgreSQL ? '+05:00' : ''))->getTimestamp(), $soldAt?->getTimestamp());
+        $this->assertTrue(new Reverter($this->provider)->plan($transaction)->isEmpty());
     }
 
     /**

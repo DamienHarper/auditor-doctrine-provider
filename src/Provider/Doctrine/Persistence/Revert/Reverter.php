@@ -32,9 +32,12 @@ use Doctrine\DBAL\Exception\ConstraintViolationException;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Exception\ORMException;
+use Doctrine\ORM\Mapping\AssociationMapping;
 use Doctrine\ORM\Mapping\ClassMetadata;
+use Doctrine\ORM\Mapping\InverseSideMapping;
 use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
 use Doctrine\ORM\ORMInvalidArgumentException;
+use Doctrine\ORM\PersistentCollection;
 
 /**
  * Reverts whole actions: the entities a transaction created are deleted, the ones it deleted are created again with
@@ -297,6 +300,13 @@ final readonly class Reverter implements ReverterInterface
             }
         }
 
+        foreach ($plan->operations as $operation) {
+            $entity = OperationKind::Delete === $operation->kind ? $store->find($operation->object) : null;
+            if (null !== $entity) {
+                self::readCollections($entityManager, $entity);
+            }
+        }
+
         $find = static fn (Reference $object): object => $created[(string) $object] ?? $store->find($object) ?? throw new InvalidArgumentException(\sprintf('%s does not exist any more.', $object));
         foreach ($plan->operations as $operation) {
             $entity = $find($operation->object);
@@ -524,6 +534,7 @@ final readonly class Reverter implements ReverterInterface
         $planned = array_filter(array_column($removed, 1));
         foreach ($removed as [$object, $entity]) {
             if (null !== $entity) {
+                self::forgetMoved($entityManager, $entity);
                 self::call($object, static fn () => $entityManager->remove($entity), $obstacles);
             }
         }
@@ -592,10 +603,11 @@ final readonly class Reverter implements ReverterInterface
                 }
 
                 // the plan changes $changed objects at most: one more tells whether another one is left
+                // not through the repository: the one of an application may be a service bound to its own entity manager
                 /** @var list<object> $referrers */
                 $referrers = $isManyToMany
-                    ? $entityManager->createQueryBuilder()->select('e')->from($meta->getName(), 'e')->where(':entity MEMBER OF e.'.$name)->setParameter('entity', $entity)->setMaxResults($changed + 1)->getQuery()->getResult()
-                    : $entityManager->getRepository($meta->getName())->findBy([$name => $entity], null, $changed + 1);
+                    ? self::linked($entityManager, $meta, $mapping, $entity, $changed + 1)
+                    : $uow->getEntityPersister($meta->getName())->loadAll([$name => $entity], null, $changed + 1);
                 foreach ($referrers as $referrer) {
                     $refers = $isManyToMany
                         ? self::collection($meta, $referrer, $name)->contains($entity)
@@ -604,6 +616,79 @@ final readonly class Reverter implements ReverterInterface
                         yield [$referrer, $name];
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * The entities linked to $entity by a many-to-many association. The identifier is given with its type: the text of a
+     * UUID is not what a binary column holds.
+     *
+     * @param ClassMetadata<object> $meta
+     *
+     * @return list<object>
+     */
+    private static function linked(EntityManagerInterface $entityManager, ClassMetadata $meta, ManyToManyOwningSideMapping $mapping, object $entity, int $limit): array
+    {
+        $target = $entityManager->getClassMetadata($mapping->targetEntity);
+        $query = $entityManager->createQueryBuilder()->select('e')->from($meta->getName(), 'e')->setMaxResults($limit);
+        $condition = \sprintf('t MEMBER OF e.%s', $mapping->fieldName);
+        foreach ($target->getIdentifierFieldNames() as $i => $id) {
+            $condition .= \sprintf(' AND t.%s = :id%d', $id, $i);
+            $query->setParameter('id'.$i, $target->getFieldValue($entity, $id), $target->getTypeOfField($id));
+        }
+
+        /** @var list<object> */
+        return $query->where(\sprintf('EXISTS (SELECT 1 FROM %s t WHERE %s)', $target->getName(), $condition))->getQuery()->getResult();
+    }
+
+    /**
+     * The inverse associations through which the deletion of an entity cascades, by field.
+     *
+     * @return array<string, InverseSideMapping>
+     */
+    private static function cascades(EntityManagerInterface $entityManager, object $entity): array
+    {
+        return array_filter(
+            $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity))->associationMappings,
+            static fn (AssociationMapping $mapping): bool => $mapping instanceof InverseSideMapping && !$mapping->isManyToMany() && ($mapping->isCascadeRemove() || $mapping->orphanRemoval),
+        );
+    }
+
+    /**
+     * Reads the collections of an entity to delete before the plan is applied: Doctrine sets the entity as the owner of
+     * what it reads, which would undo a move.
+     */
+    private static function readCollections(EntityManagerInterface $entityManager, object $entity): void
+    {
+        $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
+        foreach (array_keys(self::cascades($entityManager, $entity)) as $name) {
+            $value = DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity);
+            if ($value instanceof PersistentCollection) {
+                $value->initialize();
+            }
+        }
+    }
+
+    /**
+     * Takes the entities that the plan moved elsewhere out of the associations of an entity to delete: the deletion would
+     * cascade to them.
+     */
+    private static function forgetMoved(EntityManagerInterface $entityManager, object $entity): void
+    {
+        $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
+        foreach (self::cascades($entityManager, $entity) as $name => $mapping) {
+            $target = $entityManager->getClassMetadata($mapping->targetEntity);
+            $isMoved = static fn (object $other): bool => $entity !== DoctrineHelper::getReflectionPropertyValue($target, $mapping->mappedBy, $other);
+            $value = DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity);
+            if ($value instanceof PersistentCollection) {
+                // on the collection itself, orphanRemoval would schedule their deletion
+                $collection = $value->unwrap();
+                foreach ($collection->filter($isMoved) as $other) {
+                    $collection->removeElement($other);
+                }
+            } elseif (\is_object($value) && $isMoved($value)) {
+                $meta->setFieldValue($entity, $name, null);
             }
         }
     }

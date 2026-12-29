@@ -101,7 +101,7 @@ final class RevertStore implements RevertStoreInterface
                     continue;
                 }
 
-                $values[$name] = $value;
+                $values[$name] = $this->readValue($object->class, $name, $value);
             }
         }
 
@@ -163,7 +163,20 @@ final class RevertStore implements RevertStoreInterface
 
     public function readValue(string $class, string $field, mixed $value): mixed
     {
-        return $this->metadata($class)?->hasAssociation($field) ? Reference::fromSummary($value) : $value;
+        $meta = $this->metadata($class);
+        if (true === $meta?->hasAssociation($field)) {
+            return Reference::fromSummary($value);
+        }
+
+        // PostgreSQL gives an instant back with the offset of its session
+        if (\is_string($value) && true === $meta?->hasField($field) && 1 === preg_match('/\d[+-]\d{2}:?\d{2}$/D', $value) && \in_array($meta->getTypeOfField($field), ['datetimetz', Types::DATETIMETZ_IMMUTABLE], true)) {
+            $instant = $this->instant($class, $field, $value);
+            $platform = $this->entityManager->getConnection()->getDatabasePlatform();
+
+            return $instant instanceof \DateTimeInterface ? \DateTimeImmutable::createFromInterface($instant)->setTimezone(new \DateTimeZone('UTC'))->format($platform->getDateTimeTzFormatString()) : $value;
+        }
+
+        return $value;
     }
 
     public function instant(string $class, string $field, mixed $value): ?\DateTimeInterface
@@ -362,7 +375,8 @@ final class RevertStore implements RevertStoreInterface
     {
         $connection = $this->entityManager->getConnection();
         $type = $this->getType($connection, $meta, $field);
-        if (null === $value || !$type instanceof Type || \in_array($type, DoctrineHelper::jsonTypes($connection), true)) {
+        // null goes through the type too: a "simple_array" gives an empty array
+        if (!$type instanceof Type || \in_array($type, DoctrineHelper::jsonTypes($connection), true)) {
             return $value;
         }
 

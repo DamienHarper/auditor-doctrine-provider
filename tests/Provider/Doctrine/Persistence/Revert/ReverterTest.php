@@ -26,9 +26,11 @@ use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use DH\Auditor\User\User;
 use Doctrine\DBAL\Exception as DBALException;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\EntityRepository;
 use Doctrine\ORM\Event\PrePersistEventArgs;
 use Doctrine\ORM\Events;
 use Doctrine\ORM\ORMInvalidArgumentException;
+use Doctrine\ORM\Repository\RepositoryFactory;
 use Gedmo\SoftDeleteable\SoftDeleteableListener;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -201,6 +203,51 @@ final class ReverterTest extends TestCase
 
         $this->assertSame([ObstacleKind::Referenced], array_values(array_unique($this->kinds($plan->obstacles), SORT_REGULAR)));
         $this->assertSame(Comment::class.'#'.$comment->getId(), (string) $plan->obstacles[0]->object);
+    }
+
+    /**
+     * The repositories that Symfony injects belong to the entity manager of the application.
+     */
+    public function testTheRepositoriesOfTheApplicationAreNotUsed(): void
+    {
+        $entityManager = $this->entityManager();
+        $author = $this->author('Ann');
+        $transaction = (string) $this->lastEntry(Author::class)->transactionId;
+        $post = $this->post('Since');
+        $this->flush(static fn (): Post => $post->setCoauthor($author));
+        $entityManager->getConfiguration()->setRepositoryFactory(new readonly class($entityManager) implements RepositoryFactory {
+            public function __construct(private EntityManagerInterface $entityManager) {}
+
+            public function getRepository(EntityManagerInterface $entityManager, string $entityName): EntityRepository
+            {
+                return new EntityRepository($this->entityManager, $this->entityManager->getClassMetadata($entityName));
+            }
+        });
+
+        $plan = new Reverter($this->provider)->plan($transaction);
+
+        $this->assertSame(['coauthor'], array_column($plan->obstacles, 'field'));
+    }
+
+    /**
+     * The deletion of an author cascades to its posts.
+     */
+    public function testAPostMovedToTheAuthorThatTheActionCreated(): void
+    {
+        $post = $this->post('Hello');
+        $post->setAuthor($ann = $this->author('Ann'));
+        $this->entityManager()->flush();
+        $transaction = $this->flush(function () use ($post, &$bob): void {
+            $this->entityManager()->persist($bob = new Author()->setFullname('Bob')->setEmail('bob@example.com'));
+            $post->setAuthor($bob);
+        });
+        $ids = [$post->getId(), $ann->getId(), $bob?->getId()];
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertEqualsCanonicalizing(['Author', 'Post'], array_column($this->summary($plan), 1));
+        $this->assertSame($ids[1], $this->fresh(Post::class, $ids[0])->getAuthor()?->getId());
+        $this->assertNull($this->entityManager()->find(Author::class, $ids[2]));
     }
 
     public function testAnAuthorWithAPostSinceIsNotDeleted(): void

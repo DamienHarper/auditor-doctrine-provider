@@ -26,6 +26,11 @@ class Member
     #[ORM\JoinTable(name: 'revert_member_spare')]
     public Collection $spares;
 
+    /** @var Collection<int, Member> */
+    #[ORM\ManyToMany(targetEntity: self::class)]
+    #[ORM\JoinTable(name: 'revert_member_friend')]
+    public Collection $friends;
+
     public function __construct(
         #[ORM\Id]
         #[ORM\Column(type: UuidBinaryType::NAME)]
@@ -34,5 +39,6 @@ class Member
         public ?Card $card = null,
     ) {
         $this->spares = new ArrayCollection();
+        $this->friends = new ArrayCollection();
     }
 }

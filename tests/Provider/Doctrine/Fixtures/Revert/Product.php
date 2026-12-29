@@ -77,6 +77,9 @@ class Product
     #[ORM\Column(length: 2, nullable: true)]
     public ?string $origin = 'FR';
 
+    #[ORM\Column(type: Types::DATETIMETZ_IMMUTABLE, nullable: true)]
+    public ?\DateTimeImmutable $soldAt = null;
+
     /** Written by the Gedmo listener in the tests that register it, by the tests themselves otherwise. */
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     #[Gedmo\Timestampable(on: 'update')]
