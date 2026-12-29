@@ -65,10 +65,14 @@ class Product
     public mixed $hash = null;
 
     #[ORM\Column(type: NonceType::NAME, nullable: true)]
-    public ?string $token = null;
+    public ?string $token = 'none';
 
     #[ORM\Column(length: 20, unique: true, nullable: true)]
     public ?string $sku = null;
+
+    #[ORM\Column(length: 4, nullable: true)]
+    #[Mask]
+    public ?string $pin = '0000';
 
     #[ORM\Column(length: 2, nullable: true)]
     public ?string $origin = 'FR';

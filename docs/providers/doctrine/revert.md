@@ -78,8 +78,9 @@ They add to the [limits that do not depend on the provider](https://damienharper
   back.
 - The many-to-many links that an entity loses when it is deleted are not audited: they are not put back (the plan tells
   it).
-- [Masked](attributes.md) and binary fields are not put back. Ignored fields come back empty; a mandatory one prevents
-  the entity from being created again, unless a `prePersist` listener fills it.
+- [Masked](attributes.md), binary and ignored fields are not put back: in an entity created again, they are empty or have
+  the default value of the class; a mandatory one without default prevents the entity from being created again, unless a
+  `prePersist` listener fills it.
 - A nullable field that no audit entry mentions was empty when the entity was created: it comes back `null`, not with the
   default value of its class. The plan tells it (`UnknownState`), as the field may also have been added to the class since.
 - A field whose type never writes a value twice in the same way (an encryption with a nonce) is not put back: nothing

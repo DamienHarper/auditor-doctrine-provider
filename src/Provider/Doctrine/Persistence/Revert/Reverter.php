@@ -16,7 +16,6 @@ use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\JsonFilter;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\TransactionIdFilter;
 use DH\Auditor\Revert\ConflictStrategy;
 use DH\Auditor\Revert\Field;
-use DH\Auditor\Revert\FieldKind;
 use DH\Auditor\Revert\Obstacle;
 use DH\Auditor\Revert\ObstacleKind;
 use DH\Auditor\Revert\OperationKind;
@@ -289,6 +288,7 @@ final readonly class Reverter implements ReverterInterface
         foreach ($plan->operations as $operation) {
             if (OperationKind::Create === $operation->kind) {
                 $created[(string) $operation->object] = $this->instantiate($entityManager, $store, $identifiers, $operation->object);
+                $this->clearDefaults($store, $entityManager->getClassMetadata($operation->object->class), $created[(string) $operation->object], $operation, $plan, $notices);
             }
         }
 
@@ -297,7 +297,7 @@ final readonly class Reverter implements ReverterInterface
             $entity = $find($operation->object);
             $meta = $entityManager->getClassMetadata($operation->object->class);
             match ($operation->kind) {
-                OperationKind::Create, OperationKind::Update, OperationKind::Restore => $this->write($store, $meta, $entity, $operation, $find, $obstacles, $notices),
+                OperationKind::Create, OperationKind::Update, OperationKind::Restore => $this->write($store, $meta, $entity, $operation, $find, $obstacles),
                 OperationKind::Link => self::collection($meta, $entity, (string) $operation->field)->add($find($operation->target ?? $operation->object)),
                 OperationKind::Unlink => self::collection($meta, $entity, (string) $operation->field)->removeElement($find($operation->target ?? $operation->object)),
                 OperationKind::Delete => null,
@@ -346,14 +346,9 @@ final readonly class Reverter implements ReverterInterface
      * @param ClassMetadata<object>       $meta
      * @param \Closure(Reference): object $find
      * @param list<Obstacle>              $obstacles
-     * @param list<Obstacle>              $notices
      */
-    private function write(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, \Closure $find, array &$obstacles, array &$notices): void
+    private function write(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, \Closure $find, array &$obstacles): void
     {
-        if (OperationKind::Create === $operation->kind) {
-            $this->clearDefaults($store, $meta, $entity, $operation, $notices);
-        }
-
         $values = $operation->values;
         $softDeleteField = $store->softDeleteField($operation->object->class);
         if (OperationKind::Restore === $operation->kind && null !== $softDeleteField) {
@@ -381,15 +376,20 @@ final readonly class Reverter implements ReverterInterface
      * @param ClassMetadata<object> $meta
      * @param list<Obstacle>        $notices
      */
-    private function clearDefaults(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, array &$notices): void
+    private function clearDefaults(RevertStore $store, ClassMetadata $meta, object $entity, RevertOperation $operation, RevertPlan $plan, array &$notices): void
     {
         foreach (array_keys($meta->fieldMappings) as $name) {
-            if (\array_key_exists($name, $operation->values) || $meta->isIdentifier($name) || $store->isIgnored($entity, $name) || null === DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity)) {
+            if (\array_key_exists($name, $operation->values) || $store->isIgnored($entity, $name) || null === DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity)) {
                 continue;
             }
 
             $field = $store->field($operation->object->class, $name);
-            if (!$field instanceof Field || !$field->nullable || \in_array($field->kind, [FieldKind::Masked, FieldKind::Unreadable, FieldKind::Automatic], true)) {
+            if (!$field instanceof Field || !$field->nullable) {
+                continue;
+            }
+
+            // an entry mentions it, without its value
+            if (array_any($plan->notices, static fn (Obstacle $notice): bool => $name === $notice->field && (string) $operation->object === (string) $notice->object)) {
                 continue;
             }
 

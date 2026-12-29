@@ -66,7 +66,7 @@ final class ReverterMappingTest extends TestCase
         $plan = new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
 
         $this->assertSame(array_replace($before, ['secret' => null, 'note' => null, 'version' => 1]), $this->row($id));
-        $this->assertSame(['secret', 'note'], array_column($plan->notices, 'field'));
+        $this->assertSame($snapshot ? ['secret', 'note'] : ['secret', 'token', 'pin', 'note'], array_column($plan->notices, 'field'));
         $product = $this->entityManager()->find(Product::class, $id);
         $this->assertSame(ProductStatus::Published, $product->status);
         $this->assertSame(['color' => 'red', 'sizes' => [1, 2]], $product->options);
@@ -95,6 +95,30 @@ final class ReverterMappingTest extends TestCase
         $notices = array_map(static fn (Obstacle $notice): array => [$notice->kind, $notice->field], $plan->notices);
         $this->assertSame(!$snapshot, \in_array([ObstacleKind::UnknownState, 'origin'], $notices, true));
         $this->assertNotContains('codes', array_column($plan->notices, 'field'));
+    }
+
+    /**
+     * Nothing tells that such a field was empty: it is left to its class.
+     */
+    #[TestWith(['origin', 'FR'])]
+    #[TestWith(['pin', '0000'])]
+    public function testAFieldThatTheEntriesDoNotTellHasTheDefaultValueOfItsClass(string $field, string $default): void
+    {
+        if ('origin' === $field) {
+            $this->provider->getConfiguration()->setEntities([Product::class => ['enabled' => true, 'ignored_columns' => [$field]]]);
+        }
+
+        $product = $this->product(static fn (Product $product): string => $product->pin = '1234');
+        $id = $product->id;
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($product), Product::class);
+
+        $plan = new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
+
+        $this->entityManager()->clear();
+        $this->assertSame($default, $this->entityManager()->find(Product::class, $id)?->{$field});
+        $kinds = array_column(array_filter($plan->notices, static fn (Obstacle $notice): bool => $notice->field === $field), 'kind');
+        $this->assertCount(1, $kinds);
+        $this->assertNotContains(ObstacleKind::UnknownState, $kinds);
     }
 
     public function testAnUpdateOfEveryField(): void
@@ -486,7 +510,7 @@ final class ReverterMappingTest extends TestCase
     }
 
     /**
-     * @param null|\Closure(Product): void $change
+     * @param null|\Closure(Product): mixed $change
      */
     private function product(?\Closure $change = null): Product
     {
@@ -502,6 +526,8 @@ final class ReverterMappingTest extends TestCase
         $product->size->width = 30;
         $product->secret = 'secret';
         $product->note = 'note';
+        $product->pin = null;
+        $product->token = null;
         $change?->__invoke($product);
         $this->entityManager()->persist($product);
         $this->entityManager()->flush();
