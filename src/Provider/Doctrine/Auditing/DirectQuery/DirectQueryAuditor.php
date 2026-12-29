@@ -28,7 +28,7 @@ use Doctrine\ORM\Mapping\ClassMetadata;
  * identifier. Each row changed gives an entry, built by the code of the flush from a copy of the entity filled with
  * the row (never managed by the entity manager), marked `"direct": true` and written when the database transaction
  * is committed. A statement run outside of a transaction runs in one, so that it is not committed without its
- * entries.
+ * entries. Once a statement has run, a DirectQueryEvent tells what became of it.
  *
  * @internal
  *
@@ -134,7 +134,10 @@ final class DirectQueryAuditor
             'sql' => $this->redact($write),
         ]);
 
-        return $execute();
+        $result = $execute();
+        $this->dispatch($write, $entities, DirectQueryOutcome::Reported);
+
+        return $result;
     }
 
     /**
@@ -164,8 +167,10 @@ final class DirectQueryAuditor
         $unsupported = $write->unsupported ?? $this->unsupported($write);
         if (null !== $unsupported) {
             $this->refuse($write, $entities, $unsupported);
+            $result = $execute();
+            $this->dispatch($write, $entities, DirectQueryOutcome::NotAudited, $unsupported);
 
-            return $execute();
+            return $result;
         }
 
         $connection = $write->connection;
@@ -183,8 +188,8 @@ final class DirectQueryAuditor
         };
 
         try {
-            /** @var T $result */
-            $result = $this->recordChanges($write, $entities, $run, $parameters, $types);
+            /** @var array{T, ?string, int} $recorded */
+            $recorded = $this->recordChanges($write, $entities, $run, $parameters, $types);
             if ($isOwnTransaction) {
                 $connection->commit();
             }
@@ -204,6 +209,9 @@ final class DirectQueryAuditor
             throw $throwable;
         }
 
+        [$result, $reason, $changes] = $recorded;
+        $this->dispatch($write, $entities, null === $reason ? DirectQueryOutcome::Audited : DirectQueryOutcome::NotAudited, $reason, $changes);
+
         return $result;
     }
 
@@ -215,7 +223,8 @@ final class DirectQueryAuditor
      * @param array<int|string, mixed>         $parameters
      * @param array<int|string, ParameterType> $types
      *
-     * @return T
+     * @return array{T, ?string, int} the result of the statement, why it could not be audited (null when it was),
+     *                                and the number of rows whose changes are recorded
      */
     private function recordChanges(DirectWrite $write, array $entities, \Closure $execute, array $parameters, array $types): mixed
     {
@@ -225,14 +234,15 @@ final class DirectQueryAuditor
 
         $before = $this->selectRows($write, $rows, $parameters, $types, $maxRows + 1);
         if (\count($before) > $maxRows) {
-            $this->refuse($write, $entities, \sprintf('it changes more than %d rows ("direct_queries_max_rows" option)', $maxRows));
+            $reason = \sprintf('it changes more than %d rows ("direct_queries_max_rows" option)', $maxRows);
+            $this->refuse($write, $entities, $reason);
 
-            return $execute();
+            return [$execute(), $reason, 0];
         }
 
         $result = $execute();
         if ([] === $before) {
-            return $result;
+            return [$result, null, 0];
         }
 
         $after = SqlStatement::UPDATE === $statement->kind ? $this->reselectRows($write, $rows, array_keys($before)) : [];
@@ -264,7 +274,7 @@ final class DirectQueryAuditor
             $this->provider->getDoctrineSubscriber()->addDirectChanges($write->entityManager, $updates, $removals);
         }
 
-        return $result;
+        return [$result, null, \count($updates) + \count($removals)];
     }
 
     /**
@@ -439,6 +449,18 @@ final class DirectQueryAuditor
             'reason' => $reason,
             'sql' => $this->redact($write),
         ]);
+    }
+
+    /**
+     * Tells the listeners what became of a statement that has run.
+     *
+     * @param list<class-string> $entities
+     */
+    private function dispatch(DirectWrite $write, array $entities, DirectQueryOutcome $outcome, ?string $reason = null, int $changes = 0): void
+    {
+        if ($this->provider->isRegistered()) {
+            $this->provider->getAuditor()->getEventDispatcher()->dispatch(new DirectQueryEvent($write->connection, $write->sql, $write->table, $entities, $outcome, $reason, $changes));
+        }
     }
 
     /**

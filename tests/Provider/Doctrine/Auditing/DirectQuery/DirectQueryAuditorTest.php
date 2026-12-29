@@ -7,6 +7,8 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorDriver;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorMiddleware;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditor;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryEvent;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryOutcome;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
@@ -48,6 +50,24 @@ final class DirectQueryAuditorTest extends TestCase
         $this->assertSame('post', $context['table']);
         $this->assertSame(Post::class, $context['entities']);
         $this->assertStringStartsWith('UPDATE post SET', $context['sql']);
+    }
+
+    public function testAnEventTellsTheStatementWasReported(): void
+    {
+        $events = [];
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(DirectQueryEvent::class, static function (DirectQueryEvent $event) use (&$events): void {
+            $events[] = $event;
+        });
+
+        $connection = $this->entityManager()->getConnection();
+        $connection->executeStatement("UPDATE post SET title = 'x' WHERE id = 1");
+
+        $this->assertCount(1, $events);
+        $this->assertSame(DirectQueryOutcome::Reported, $events[0]->outcome);
+        $this->assertSame($connection, $events[0]->connection);
+        $this->assertSame("UPDATE post SET title = 'x' WHERE id = 1", $events[0]->sql, 'The statement as run, with its literals.');
+        $this->assertSame([Post::class], $events[0]->entities);
+        $this->assertSame(0, $events[0]->changes);
     }
 
     public function testTheLiteralsOfTheStatementAreNotLogged(): void

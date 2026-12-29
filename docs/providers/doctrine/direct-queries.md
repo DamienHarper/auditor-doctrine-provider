@@ -128,6 +128,39 @@ To run such a statement on purpose, disable auditing for its entities first
 (`$provider->getConfiguration()->disableAuditFor(Post::class)`, or `Auditor::disableAuditing()`), and enable it back
 afterwards.
 
+## 📡 The `DirectQueryEvent`
+
+Once a statement has run, with `'warn'` or `'audit'`, a `DirectQueryEvent` is dispatched on the event dispatcher of
+the auditor: what became of it. The profiler panel of auditor-bundle reads it to tell the direct queries audited
+from the others; an application can listen to it to count them, or to send them to its monitoring.
+
+```php
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryEvent;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryOutcome;
+
+$auditor->getEventDispatcher()->addListener(DirectQueryEvent::class, static function (DirectQueryEvent $event): void {
+    if (DirectQueryOutcome::Audited !== $event->outcome) {
+        // $event->table, $event->entities, $event->reason, $event->sql (with its literals)
+    }
+});
+```
+
+| Property | |
+|---|---|
+| `connection` | the DBAL connection that ran it |
+| `sql` | the statement as run, **with its literals**: do not log it as is where they may be secrets |
+| `table`, `entities` | the audited table it writes to, and the audited entities stored there |
+| `outcome` | `Reported` (`'warn'`: a warning was logged), `Audited` (`'audit'`: its changes are recorded), `NotAudited` (`'audit'` with `direct_queries_unsupported: 'log'`: it ran without audit) |
+| `reason` | why it could not be audited, with `NotAudited` |
+| `changes` | with `Audited`: the number of rows whose changes are recorded, one entry each (0 for a statement that changes nothing) |
+
+- `Audited` tells that the changes are recorded, not that the entries are written: they are written when the
+  transaction is committed, and not at all when it is rolled back.
+- A statement that fails, or that is refused (`'throw'`), dispatches no event.
+- The event is dispatched after the statement ran, inside the transaction of the application when there is one
+  (after the commit of its own transaction otherwise): a listener that throws makes the call fail for the
+  application, but does not undo the statement.
+
 ## 🔎 What is reported
 
 A statement is reported when all of these hold:

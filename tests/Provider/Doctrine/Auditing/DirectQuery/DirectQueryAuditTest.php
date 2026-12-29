@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
 
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryEvent;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryOutcome;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\UnauditableQueryException;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
@@ -14,6 +16,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\CommitFailedRollbackOnly;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityNotFoundException;
 use PHPUnit\Framework\Attributes\Small;
@@ -260,6 +263,67 @@ final class DirectQueryAuditTest extends TestCase
         $this->assertSame('First post', $this->connection()->fetchOne('SELECT title FROM post WHERE id = 1'));
     }
 
+    public function testAnEventTellsWhatBecameOfTheStatement(): void
+    {
+        $events = $this->events();
+        $sql = "UPDATE post SET body = 'Same body for all' WHERE id IN (?, ?)";
+        $this->connection()->executeStatement($sql, [1, 2]);
+        $this->connection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 0");
+
+        $this->assertCount(2, $events);
+        $this->assertSame(DirectQueryOutcome::Audited, $events[0]->outcome);
+        $this->assertSame($this->connection(), $events[0]->connection);
+        $this->assertSame($sql, $events[0]->sql);
+        $this->assertSame('post', $events[0]->table);
+        $this->assertSame([Post::class], $events[0]->entities);
+        $this->assertSame(2, $events[0]->changes);
+        $this->assertNull($events[0]->reason);
+        $this->assertSame(DirectQueryOutcome::Audited, $events[1]->outcome, 'A statement that changes nothing is audited too.');
+        $this->assertSame(0, $events[1]->changes);
+    }
+
+    public function testAStatementRefusedDispatchesNoEvent(): void
+    {
+        $events = $this->events();
+
+        try {
+            $this->connection()->executeStatement('UPDATE post SET id = 100 WHERE id = 1');
+            $this->fail('The statement is refused.');
+        } catch (UnauditableQueryException) {
+        }
+
+        $this->assertCount(0, $events);
+    }
+
+    public function testAStatementRunWithoutAuditIsTold(): void
+    {
+        $this->rebuild(['direct_queries_max_rows' => 2, 'direct_queries_unsupported' => Configuration::DIRECT_QUERIES_UNSUPPORTED_LOG]);
+        $events = $this->events();
+
+        $this->connection()->executeStatement("UPDATE post SET title = 'x'");
+
+        $this->assertCount(1, $events);
+        $this->assertSame(DirectQueryOutcome::NotAudited, $events[0]->outcome);
+        $this->assertStringContainsString('more than 2 rows', (string) $events[0]->reason);
+        $this->assertSame(0, $events[0]->changes);
+    }
+
+    public function testAnUnsupportedStatementRunWithoutAuditIsTold(): void
+    {
+        $this->rebuild(['direct_queries_unsupported' => Configuration::DIRECT_QUERIES_UNSUPPORTED_LOG]);
+        if ($this->connection()->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+            $this->markTestSkipped('MySQL has no row assignment.');
+        }
+
+        $events = $this->events();
+        $this->connection()->executeStatement("UPDATE post SET (title, body) = ('a', 'b') WHERE id = 1");
+
+        $this->assertCount(1, $events);
+        $this->assertSame(DirectQueryOutcome::NotAudited, $events[0]->outcome);
+        $this->assertSame('its assignments could not be read', $events[0]->reason);
+        $this->assertSame([], $this->newEntries('post_audit'));
+    }
+
     public function testTheEntriesJoinTheHashChain(): void
     {
         $this->rebuild(['integrity' => true]);
@@ -322,6 +386,21 @@ final class DirectQueryAuditTest extends TestCase
                 $this->logs[] = [(string) $message, $context];
             }
         });
+    }
+
+    /**
+     * The events dispatched from now on.
+     *
+     * @return \ArrayObject<int, DirectQueryEvent>
+     */
+    private function events(): \ArrayObject
+    {
+        $events = new \ArrayObject();
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(DirectQueryEvent::class, static function (DirectQueryEvent $event) use ($events): void {
+            $events[] = $event;
+        });
+
+        return $events;
     }
 
     /**

@@ -370,7 +370,8 @@ them best effort and logs failures to `$provider->setLogger($psrLogger)`.
 - DQL `UPDATE`/`DELETE` (`$em->createQuery()`), query builder bulk updates and raw DBAL/SQL: they bypass the
   UnitOfWork. Only changes flushed through `persist()` / `remove()` / `flush()` are audited. `direct_queries: 'warn'`
   logs a warning for each of them, `'audit'` audits the rows they change (not INSERTs, join tables, DB cascades,
-  nor SQL run outside the connection).
+  nor SQL run outside the connection); a `DirectQueryEvent` (outcome `Reported`, `Audited`,
+  `NotAudited`) is dispatched on the auditor's event dispatcher after each of them.
 - Entities with a composite primary key (they can still be association targets).
 - Anything flushed on a connection without `AuditorMiddleware`.
 - To-many association changes are `associate`/`dissociate` entries, not field diffs; an association listed in
