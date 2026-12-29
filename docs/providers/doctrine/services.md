@@ -42,7 +42,7 @@ $auditingService = new AuditingService(
 
 ```php
 $provider->registerAuditingService($auditingService);
-// ↑ This attaches DoctrineSubscriber to the event manager of the entity manager (onFlush, postFlush).
+// ↑ This attaches DoctrineSubscriber to the event manager of the entity manager (preFlush, onFlush, postFlush).
 //   The connection must have been created with the AuditorMiddleware.
 ```
 
@@ -69,7 +69,7 @@ $provider->disableListenerAttachment();   // before registerAuditingService()
 $provider->registerAuditingService(new AuditingService('default', $entityManager));
 
 // then, on the event manager of each auditing entity manager:
-// - $provider->getDoctrineSubscriber() on onFlush, postFlush (and Gedmo's postSoftDelete)
+// - $provider->getDoctrineSubscriber() on preFlush, onFlush, postFlush (and Gedmo's postSoftDelete)
 // - new CreateSchemaListener($provider) on postGenerateSchemaTable
 // (TableSchemaListener does nothing any more: it is not needed)
 ```
