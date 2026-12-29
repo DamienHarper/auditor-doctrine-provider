@@ -165,11 +165,31 @@ final class SqlStatementTest extends TestCase
         $this->assertSame(['author'], $statement->tables, 'The table only read is not one written to.');
     }
 
+    public function testADataModifyingCte(): void
+    {
+        $statement = SqlStatement::parse('WITH d AS (DELETE FROM post WHERE id = ? RETURNING id) SELECT * FROM d', false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(SqlStatement::DELETE, $statement->kind);
+        $this->assertContains('post', $statement->tables);
+    }
+
     public function testOtherStatements(): void
     {
+        $this->assertNull(SqlStatement::parse('WITH c AS (SELECT id FROM post) SELECT * FROM post WHERE id IN (SELECT id FROM c) FOR UPDATE', false), 'A locking read is no write.');
+        $this->assertNull(SqlStatement::parse('WITH c AS (SELECT id FROM post) SELECT * FROM c FOR NO KEY UPDATE', false));
         $this->assertNull(SqlStatement::parse('SELECT * FROM post', false));
         $this->assertNull(SqlStatement::parse('INSERT INTO post VALUES (1)', false));
         $this->assertNull(SqlStatement::parse('', false));
+    }
+
+    public function testRedact(): void
+    {
+        $this->assertSame(
+            'UPDATE post SET title = ?, body = ? , views = ? WHERE id = ? AND x = :x',
+            SqlStatement::redact("UPDATE post SET title = 'secret', body = 'it''s' /* token */, views = 1.5 WHERE id = ? AND x = :x", false),
+        );
+        $this->assertSame('UPDATE t1 SET a = ?', SqlStatement::redact("UPDATE t1 SET a = 'it\\'s'", true), 'Names keep their digits.');
     }
 
     public function testNormalize(): void

@@ -102,7 +102,7 @@ final class DirectQueryAuditor
             'type' => mb_strtoupper($write->statement->kind),
             'table' => $write->table,
             'entities' => implode(', ', $entities),
-            'sql' => $write->sql,
+            'sql' => SqlStatement::redact($write->sql, $write->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform),
         ]);
 
         return $execute();
@@ -125,14 +125,17 @@ final class DirectQueryAuditor
     private function tablesOf(AuditorConnection $driverConnection): array
     {
         $entities = array_keys($this->configuration()->getEntities());
-        $version = implode("\0", $entities);
+        $services = $this->provider->getAuditingServices();
+
+        // the audited entities and the auditing entity managers can change after the first statement
+        $version = implode("\0", $entities)."\0".implode(',', array_map(spl_object_id(...), $services));
         if (isset($this->tables[$driverConnection]) && $this->tables[$driverConnection][0] === $version) {
             return [$this->tables[$driverConnection][1], $this->tables[$driverConnection][2]];
         }
 
         $connection = null;
         $tables = [];
-        foreach ($this->provider->getAuditingServices() as $service) {
+        foreach ($services as $service) {
             \assert($service instanceof AuditingService);   // helps PHPStan
             $entityManager = $service->getEntityManager();
             $candidate = $entityManager->getConnection();
@@ -148,7 +151,10 @@ final class DirectQueryAuditor
             }
         }
 
-        $this->tables[$driverConnection] = [$version, $connection, $tables];
+        // the connection of an entity manager not connected yet when the statement runs is looked for again next time
+        if ($connection instanceof Connection) {
+            $this->tables[$driverConnection] = [$version, $connection, $tables];
+        }
 
         return [$connection, $tables];
     }

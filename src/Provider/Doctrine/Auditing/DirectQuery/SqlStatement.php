@@ -115,6 +115,24 @@ final readonly class SqlStatement
     }
 
     /**
+     * $sql without its literals and comments, to be logged: each string literal and number becomes `?`, each comment
+     * a space.
+     */
+    public static function redact(string $sql, bool $backslashEscapes): string
+    {
+        $redacted = '';
+        $end = 0;
+        foreach (self::tokenize($sql, $backslashEscapes) as [$type, $text, $start]) {
+            $gap = mb_substr($sql, $end, $start - $end, '8bit');
+            $redacted .= '' === mb_trim($gap) ? $gap : ' ';
+            $redacted .= self::STRING === $type || 1 === preg_match('~^\d[\d.]*$|^\.\d~', $text) ? '?' : $text;
+            $end = $start + mb_strlen($text, '8bit');
+        }
+
+        return $redacted;
+    }
+
+    /**
      * Lowercase, without quotes, with its schema when it has one.
      */
     public static function normalize(string $name): string
@@ -248,10 +266,18 @@ final readonly class SqlStatement
      */
     private static function parseWith(array $tokens): ?self
     {
-        // the UPDATE or DELETE statement after the CTE, or a data-modifying statement inside it (PostgreSQL)
-        foreach ($tokens as $token) {
+        // the UPDATE or DELETE statement after the CTE (at the top level), or a data-modifying statement inside it
+        // (PostgreSQL: first word of a parenthesis), not the locking clause of a SELECT (FOR UPDATE, FOR NO KEY UPDATE)
+        foreach ($tokens as $i => $token) {
             $word = self::word($token);
-            if ('UPDATE' === $word || 'DELETE' === $word) {
+            if ('UPDATE' !== $word && 'DELETE' !== $word) {
+                continue;
+            }
+
+            $previous = $tokens[$i - 1] ?? null;
+            $isStatement = null !== $previous && self::PUNCTUATION === $previous[0] && '(' === $previous[1]
+                || 0 === $token[3] && !\in_array(self::word($previous), ['FOR', 'KEY', 'ON'], true);
+            if ($isStatement) {
                 return self::unsupported($tokens, 'UPDATE' === $word ? self::UPDATE : self::DELETE, 'it starts with a CTE (WITH …)');
             }
         }

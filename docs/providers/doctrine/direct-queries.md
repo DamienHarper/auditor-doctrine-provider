@@ -54,7 +54,7 @@ A direct {type} statement on "{table}" changes {entities} outside of a flush: it
 | `type`      | `UPDATE` or `DELETE` (a `TRUNCATE` is a `DELETE`)                                     |
 | `table`     | the table written to, lowercase, without quotes (with its schema when written so)     |
 | `entities`  | the audited entities stored in that table, comma-separated (subclasses of a single table inheritance included) |
-| `sql`       | the statement, as run (with its placeholders, without the values bound to them)        |
+| `sql`       | the statement, with `?` for its literals (strings, numbers) and without its comments; the values bound to it are not logged |
 
 Use it to find the code that changes audited data without the unit of work, before deciding whether to rewrite it
 with `persist()` and `flush()`, or to accept that it is not audited.
@@ -71,12 +71,16 @@ A statement is reported when all of these hold:
    inheritance, or any table of the hierarchy for a class table inheritance (`JOINED`). For a statement that writes to
    several tables (a MySQL multi-table `UPDATE` or `DELETE`, several statements in one string, a CTE), every table it
    mentions counts;
-4. it is not run by the persisters of the ORM, that is by a `flush()`;
+4. it is not run by a `flush()` for changes the unit of work audits;
 5. auditing is enabled, for the provider and for one of the entities stored in the table (`isAudited()`).
 
-A statement run by a flush is told apart by the call stack: it is run from a class of the `Doctrine\ORM\Persisters`
-namespace. The statements written by the unit of work (`UPDATE` of the changed entities, `DELETE` of the removed
-ones, and of the rows of the join tables) are run there; a DQL query never is.
+A statement run by a flush is told apart by the call stack: the entity persisters of the ORM (namespace
+`Doctrine\ORM\Persisters\Entity`) run the `UPDATE` of the changed entities and the `DELETE` of the removed ones, which
+the unit of work audits, and `ManyToManyPersister` the statements on the join tables. A DQL query never runs there.
+
+One statement of a flush is reported: the `DELETE … WHERE <foreign key> = ?` that the ORM runs when a collection with
+`orphanRemoval` is replaced by another one (`$bundle->setItems(new ArrayCollection())`). It deletes the elements of the
+former collection without removing them from the unit of work, so they get no `remove` entry: it is a direct query.
 
 ## ⚠️ Limits
 

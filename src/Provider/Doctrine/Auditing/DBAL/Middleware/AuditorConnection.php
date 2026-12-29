@@ -12,6 +12,7 @@ use Doctrine\DBAL\Driver\Exception as DriverException;
 use Doctrine\DBAL\Driver\Middleware\AbstractConnectionMiddleware;
 use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\Driver\Statement;
+use Doctrine\ORM\Persisters\Collection\ManyToManyPersister;
 
 /**
  * @interal
@@ -32,10 +33,13 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     private const string SAVEPOINT_PATTERN = '/^\s*(SAVEPOINT|SAVE\s+TRANSACTION|RELEASE\s+SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT|ROLLBACK\s+TRANSACTION)\s+(\S+?)\s*;?\s*$/i';
 
     /**
-     * Namespace of the persisters of the ORM: a statement run from there belongs to a flush, which the unit of work
-     * audits itself.
+     * Persisters of the ORM whose statements belong to a flush that the unit of work audits itself: those of the
+     * entities, and the one of the join tables (not watched). The DELETE that OneToManyPersister runs for a replaced
+     * collection with orphanRemoval deletes rows the unit of work does not audit: it is a direct query.
      */
-    private const string ORM_PERSISTERS = 'Doctrine\ORM\Persisters\\';
+    private const string ORM_ENTITY_PERSISTERS = 'Doctrine\ORM\Persisters\Entity\\';
+
+    private const string ORM_MANY_TO_MANY_PERSISTER = ManyToManyPersister::class;
 
     /** Frames looked at to tell a statement of the persisters of the ORM. */
     private const int BACKTRACE_DEPTH = 30;
@@ -160,7 +164,7 @@ final class AuditorConnection extends AbstractConnectionMiddleware
 
     /**
      * The auditor of the direct queries and the statement, when $sql is an UPDATE, DELETE or TRUNCATE statement on the
-     * table of audited entities that is not run by the persisters of the ORM.
+     * table of audited entities that is not run by a flush.
      *
      * @return null|array{DirectQueryAuditor, DirectWrite}
      */
@@ -176,7 +180,7 @@ final class AuditorConnection extends AbstractConnectionMiddleware
         }
 
         foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, self::BACKTRACE_DEPTH) as $frame) {
-            if (isset($frame['class']) && str_starts_with($frame['class'], self::ORM_PERSISTERS)) {
+            if (isset($frame['class']) && (str_starts_with($frame['class'], self::ORM_ENTITY_PERSISTERS) || self::ORM_MANY_TO_MANY_PERSISTER === $frame['class'])) {
                 return null;
             }
         }

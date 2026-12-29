@@ -50,6 +50,32 @@ final class DirectQueryAuditorTest extends TestCase
         $this->assertStringStartsWith('UPDATE post SET', $context['sql']);
     }
 
+    public function testTheLiteralsOfTheStatementAreNotLogged(): void
+    {
+        $this->entityManager()->getConnection()->executeStatement("UPDATE author SET email = 'secret@example.com' WHERE id = 1");
+
+        $this->assertSame('UPDATE author SET email = ? WHERE id = ?', $this->logs[0][2]['sql']);
+    }
+
+    public function testAnAuditingServiceRegisteredAfterTheFirstStatementIsTakenIntoAccount(): void
+    {
+        $service = $this->provider->getAuditingServiceForEntity(Post::class);
+
+        $provider = new DoctrineProvider($this->createProviderConfiguration(['direct_queries' => Configuration::DIRECT_QUERIES_WARN]));
+        $this->createAuditor()->registerProvider($provider);
+        $provider->getConfiguration()->setEntities([Post::class => ['enabled' => true]]);
+        $provider->setLogger($this->provider->getLogger());
+        $this->auditorDriver()->watchDirectQueries($provider->getDirectQueryAuditor());
+
+        $connection = $service->getEntityManager()->getConnection();
+        $connection->executeStatement("UPDATE post SET title = 'x' WHERE id = 1");
+        $this->assertSame([], $this->logs, 'No auditing entity manager on the connection yet.');
+
+        $provider->registerAuditingService($service);
+        $connection->executeStatement("UPDATE post SET title = 'y' WHERE id = 1");
+        $this->assertCount(1, $this->logs);
+    }
+
     public function testADqlDeleteIsReported(): void
     {
         // the table name of Comment is quoted in its mapping
