@@ -70,6 +70,8 @@ soft deletes it.
 
 ## 🚧 Limits
 
+They add to the [limits that do not depend on the provider](https://damienharper.github.io/auditor-docs/auditor/concepts/revert#-limits).
+
 - Rows deleted **by the database** (`ON DELETE CASCADE`) or by a DQL or SQL query are not audited: they do not come
   back.
 - The many-to-many links that an entity loses when it is deleted are not audited: they are not put back (the plan tells

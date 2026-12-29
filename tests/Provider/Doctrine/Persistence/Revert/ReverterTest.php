@@ -162,6 +162,28 @@ final class ReverterTest extends TestCase
         $this->assertSame('remove', $this->lastEntry(Author::class)->type);
     }
 
+    public function testAnEntityCreatedWithTheOneThatRefersToItIsRemovedToo(): void
+    {
+        $entityManager = $this->entityManager();
+        $this->deletePostsForGood();
+        $author = new Author();
+        $author->setFullname('Ann')->setEmail('ann@example.com');
+        $post = new Post();
+        $post->setTitle('Hello')->setBody('World')->setCreatedAt(new \DateTimeImmutable())->setAuthor($author);
+        $transaction = $this->flush(static function () use ($entityManager, $author, $post): void {
+            $entityManager->persist($author);
+            $entityManager->persist($post);
+        });
+        $ids = [$author->getId(), $post->getId()];
+
+        $plan = new Reverter($this->provider)->revert($transaction);
+
+        $this->assertEqualsCanonicalizing(['Author', 'Post'], array_column($this->summary($plan), 1));
+        $entityManager->clear();
+        $this->assertNull($entityManager->find(Author::class, $ids[0]));
+        $this->assertNull($entityManager->find(Post::class, $ids[1]));
+    }
+
     public function testAnObjectThatOthersReferToIsNotDeleted(): void
     {
         $entityManager = $this->entityManager();

@@ -242,6 +242,7 @@ final readonly class Reverter implements ReverterInterface
     private function prepare(EntityManagerInterface $entityManager, RevertStore $store, AssignedIdentifiers $identifiers, array $entries, array $transactionIds, ConflictStrategy $strategy): RevertPlan
     {
         $plan = new RevertPlanner($store)->plan($entries, $transactionIds, $strategy);
+        $plan = $plan->with($store->altered($entries), []);
         if ([] !== $plan->obstacles) {
             return $plan;
         }

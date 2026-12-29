@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Persistence\Revert;
 
+use DH\Auditor\Integrity\EntryHasher;
+use DH\Auditor\Model\Entry;
 use DH\Auditor\Provider\Doctrine\Auditing\Root\ObjectIdentifier;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\AuditTrait;
+use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter\SimpleFilter;
@@ -15,13 +18,17 @@ use DH\Auditor\Provider\Doctrine\Transaction\NeedsConversionToAuditableType;
 use DH\Auditor\Revert\Field;
 use DH\Auditor\Revert\FieldKind;
 use DH\Auditor\Revert\ObjectState;
+use DH\Auditor\Revert\Obstacle;
+use DH\Auditor\Revert\ObstacleKind;
 use DH\Auditor\Revert\Reference;
 use DH\Auditor\Revert\RevertStoreInterface;
 use Doctrine\Common\Collections\Collection;
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\LockMode;
 use Doctrine\DBAL\Types\Type;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\EntityNotFoundException;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
 use Gedmo\Mapping\MappedEventSubscriber;
@@ -37,10 +44,16 @@ final class RevertStore implements RevertStoreInterface
 {
     use AuditTrait;
 
+    /** Rows read at once, below the parameters that every database takes. */
+    private const int CHUNK_SIZE = 500;
+
     private readonly ObjectIdentifier $identifier;
 
     /** @var array<string, true> objects whose row is locked */
     private array $locked = [];
+
+    /** @var list<Entry> entries read by history() */
+    private array $history = [];
 
     /**
      * @param EntityManagerInterface $entityManager without filter: the soft deleted entities are read too
@@ -164,10 +177,66 @@ final class RevertStore implements RevertStoreInterface
 
     public function history(Reference $object): array
     {
-        return self::query($this->provider, $object->class)
+        $entries = self::query($this->provider, $object->class)
             ->addFilter(new SimpleFilter(Query::OBJECT_ID, $object->id))
             ->execute()
         ;
+        array_push($this->history, ...$entries);
+
+        return $entries;
+    }
+
+    /**
+     * The entries that no longer give their hash, in the chained audit tables, among the ones given and those that
+     * history() read: what they hold would be written in the data of the application.
+     *
+     * @param list<Entry> $entries
+     *
+     * @return list<Obstacle>
+     */
+    public function altered(array $entries): array
+    {
+        $configuration = $this->provider->getConfiguration();
+        \assert($configuration instanceof Configuration);
+        $tables = [];
+        $objects = [];
+        foreach ([...$entries, ...$this->history] as $entry) {
+            $class = $entry->getDiffSource()['class'] ?? null;
+            if (null === $entry->id || !\is_string($class) || !$this->provider->hasAuditTable($class)) {
+                continue;
+            }
+
+            $query = self::query($this->provider, $class);
+            if ($configuration->isChainedAuditTable($query->getTable())) {
+                $tables[$query->getTable()] = $query;
+                $objects[$query->getTable()][$entry->id] = new Reference($class, $entry->objectId);
+            }
+        }
+
+        $obstacles = [];
+        foreach ($tables as $table => $query) {
+            foreach (array_chunk(array_keys($objects[$table]), self::CHUNK_SIZE) as $ids) {
+                $rows = $query->getConnection()->createQueryBuilder()
+                    ->select('*')
+                    ->from($query->getTable())
+                    ->where('id IN (:ids)')
+                    ->setParameter('ids', $ids, ArrayParameterType::INTEGER)
+                    ->orderBy('id', 'ASC')
+                    ->executeQuery()
+                    ->fetchAllAssociative()
+                ;
+                foreach ($rows as $row) {
+                    $row = array_change_key_case($row);
+                    if (EntryHasher::isAltered($row)) {
+                        $id = is_numeric($row['id'] ?? null) ? (int) $row['id'] : 0;
+                        $object = $objects[$table][$id];
+                        $obstacles[] = new Obstacle(ObstacleKind::Altered, $object, \sprintf('%s: its audit entry %d ("%s") was modified, or redacted, since it was written.', $object, $id, $table));
+                    }
+                }
+            }
+        }
+
+        return $obstacles;
     }
 
     /**
@@ -203,7 +272,17 @@ final class RevertStore implements RevertStoreInterface
 
         $this->lock($object);
 
-        return $this->entityManager->find($class, [$idField => $id]);
+        $entity = $this->entityManager->find($class, [$idField => $id]);
+        if (null !== $entity) {
+            // known through an association of another entity: find() gives it back without its values
+            try {
+                $this->entityManager->initializeObject($entity);
+            } catch (EntityNotFoundException) {
+                return null;
+            }
+        }
+
+        return $entity;
     }
 
     /**
