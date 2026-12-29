@@ -74,8 +74,18 @@ mistake, a **note** recalls a choice of the configuration. The exit code is `1` 
 given entity is not audited: `audit:doctor 'App\Entity\Invoice'` can guard a deployment. Warnings do not change it.
 
 > [!NOTE]
-> The command checks the configuration, not the code that makes the changes: DQL `UPDATE` / `DELETE` and raw SQL are
-> never audited (see the limitations of the [DoctrineProvider](providers/doctrine/index.md)).
+> What the command cannot tell:
+>
+> - **The code that makes the changes** is not read: DQL `UPDATE` / `DELETE` and raw SQL are never audited (see the
+>   [limitations](providers/doctrine/index.md#-limitations) of the DoctrineProvider).
+> - **Whether an entry can really be written**: it reads the schema of the audit tables, it does not try the rights of the
+>   database user on them.
+> - **Another process** may run with another configuration: another environment, or a worker started before the last
+>   deployment.
+> - **The entities of the other entity managers**: only those of the auditing services are known.
+>
+> With an entity, the findings about another one are left out. A finding about several entities, such as the list of the
+> missing audit tables, is still shown, and still counts for the exit code.
 
 In code, `DoctrineProvider::getNotAuditedReason($entity, $field)` gives the reason behind `isAudited()` and
 `isAuditedField()`: a `NotAuditedReason`, `null` when the entity (or the field) is audited.
