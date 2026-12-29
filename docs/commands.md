@@ -17,16 +17,79 @@ When using auditor-bundle or the standalone `auditor-doctrine-provider`, these c
 
 | Command                  | Description                                          |
 |--------------------------|------------------------------------------------------|
+| `audit:doctor`           | Explain why changes are not audited                  |
 | `audit:schema:update`    | Create or update audit tables to the current schema  |
 | `audit:schema:migrate`   | Migrate legacy v1 audit tables to schema v2          |
 | `audit:clean`            | Remove old audit entries                             |
 | `audit:snapshot`         | Record the current state of existing entities        |
+| `audit:revert`           | Revert whole actions (transactions, or an agent run) |
 | `audit:export`           | Export audit entries as NDJSON, JSON or CSV          |
 | `audit:roots:rebuild`    | Index existing entries under their audit roots       |
 | `audit:verify`           | Verify the chained audit tables (integrity)          |
 | `audit:checkpoint`       | Seal the chained audit tables with a signed checkpoint |
 | `audit:integrity:adopt`  | Chain the entries written before integrity was enabled |
 | `audit:integrity:keygen` | Generate the key pair of the checkpoints             |
+
+## 🩺 `audit:doctor`
+
+Looks for what prevents changes from being audited, and says what to do about it. It writes nothing to the database.
+
+### Usage
+
+```bash
+php bin/console audit:doctor [entity]
+```
+
+### Arguments and options
+
+<!-- reference:command audit:doctor -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `entity` |  |  | Entity to explain field by field (FQCN, or short name when unique) |
+<!-- /reference -->
+
+### Examples
+
+```bash
+# Check the whole setup, in the environment that has the problem
+php bin/console audit:doctor --env=prod
+
+# Explain one entity, field by field (its class name, or its short name when it is unique)
+php bin/console audit:doctor Post
+```
+
+### What it checks
+
+| Check | Problems reported |
+|---|---|
+| Auditor | Auditing disabled (`enabled: false`), or for the provider; no listener storing the entries |
+| Services | No auditing or storage service, several storage services without a `storage_mapper` |
+| Entity managers | DBAL connection without the `AuditorMiddleware`, Doctrine listeners missing or declared twice |
+| Audited entities | None declared, classes that do not exist or are not mapped, subclasses of an audited entity left out; the mapped entities that are not audited are listed |
+| Auditing attributes | Attributes changed since the metadata cache was filled; `#[Auditable]` on a class that is not mapped with `#[ORM\Entity]`, or on a mapped superclass whose entities do not have it; attributes of a previous version, which PHP ignores (see [`audit:schema:migrate`](#before-it-migrates)) |
+| Audited fields | Entities whose fields are all ignored, unknown properties in `audited_columns` |
+| Audit tables | Missing, still on the v1 schema, or not up to date |
+
+An **error** means that changes are not audited or cannot be written, a **warning** that some are likely left out by
+mistake, a **note** recalls a choice of the configuration. The exit code is `1` when there is an error, or when the
+given entity is not audited: `audit:doctor 'App\Entity\Invoice'` can guard a deployment. Warnings do not change it.
+
+> [!NOTE]
+> What the command cannot tell:
+>
+> - **The code that makes the changes** is not read: DQL `UPDATE` / `DELETE` and raw SQL are never audited (see the
+>   [limitations](providers/doctrine/index.md#-limitations) of the DoctrineProvider).
+> - **Whether an entry can really be written**: it reads the schema of the audit tables, it does not try the rights of the
+>   database user on them.
+> - **Another process** may run with another configuration: another environment, or a worker started before the last
+>   deployment.
+> - **The entities of the other entity managers**: only those of the auditing services are known.
+>
+> With an entity, the findings about another one are left out. A finding about several entities, such as the list of the
+> missing audit tables, is still shown, and still counts for the exit code.
+
+In code, `DoctrineProvider::getNotAuditedReason($entity, $field)` gives the reason behind `isAudited()` and
+`isAuditedField()`: a `NotAuditedReason`, `null` when the entity (or the field) is audited.
 
 ## 🛠️ `audit:schema:update`
 
@@ -374,6 +437,53 @@ php bin/console audit:snapshot --all --batch-size=2000
 | 1    | Error (e.g. entity not audited)                 |
 | 2    | Invalid arguments                               |
 
+## 🔁 `audit:revert`
+
+Puts back what an action changed: everything that one or several transactions wrote, together, all of it or nothing.
+See [Reverting an action](providers/doctrine/revert.md) for what can and cannot be reverted.
+
+### Usage
+
+```bash
+php bin/console audit:revert [options] [--] [<transactions>...]
+```
+
+### Arguments and options
+
+<!-- reference:command audit:revert -->
+| Argument / option | Shortcut | Default | Description |
+|---|---|---|---|
+| `transactions...` |  |  | Ids of the transactions to revert, together |
+| `--agent-run=AGENT_RUN` |  |  | Revert everything that a run of an AI agent changed (the "run" of its blame context) |
+| `--conflict=CONFLICT` |  | `refuse` | What to do with a value changed since: "refuse" the revert, "skip" the value, or "overwrite" it |
+| `--dry-run` |  |  | Show what the revert would do without writing anything |
+| `--no-confirm` |  |  | Skip the confirmation question |
+<!-- /reference -->
+
+### Examples
+
+```bash
+# What would be done, and what prevents it
+php bin/console audit:revert 01JGM3Q4T8Z7V5N2K6X9B1C0DE --dry-run
+
+# Revert, after a confirmation
+php bin/console audit:revert 01JGM3Q4T8Z7V5N2K6X9B1C0DE
+
+# Everything an AI agent changed in one run, except what was changed since
+php bin/console audit:revert --agent-run=0197c1f0-6f0e-7b1c-9a52-3f1f7f0f4a11 --conflict=skip
+```
+
+The command reads the entries whatever the roles and the read scope. Without interaction (`-n`, a cron job), it needs
+`--no-confirm`.
+
+### Exit Codes
+
+| Code | Meaning                                                                      |
+|------|------------------------------------------------------------------------------|
+| 0    | Reverted, nothing to revert, dry run without obstacle, or cancelled by user  |
+| 1    | An obstacle prevents the revert (nothing is written), or no entry was found  |
+| 2    | Invalid arguments, or no confirmation possible                               |
+
 ## 📤 `audit:export`
 
 Exports audit entries as NDJSON (default, recommended for large exports), JSON or CSV, streamed to the standard
@@ -578,6 +688,10 @@ The command is already running in another process.
 6. **Test in staging** - Verify commands work as expected before production
 
 ## 🔧 Troubleshooting
+
+### Changes are not audited
+
+Run [`audit:doctor`](#-auditdoctor), with the name of the entity.
 
 ### "The command is already running"
 

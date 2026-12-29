@@ -20,7 +20,7 @@
   "prefer-stable": true,
   "require": {
     "php": ">=8.4",
-    "damienharper/auditor": "^5.4",
+    "damienharper/auditor": "^5.4@dev",
     "doctrine/dbal": "^4.6",
     "doctrine/orm": "^3.7",
     "psr/log": "^1.1 || ^2.0 || ^3.0",
@@ -80,7 +80,6 @@
     "bench:baseline": "vendor/bin/phpbench run benchmarks/AuditBench.php benchmarks/ReadBench.php benchmarks/SnapshotBench.php --report=aggregate --tag=before --store",
     "bench:compare": "vendor/bin/phpbench run benchmarks/AuditBench.php benchmarks/ReadBench.php benchmarks/SnapshotBench.php --report=aggregate --ref=before --progress=plain",
     "bench:html": "vendor/bin/phpbench run benchmarks/AuditBench.php benchmarks/ReadBench.php benchmarks/SnapshotBench.php --report=aggregate --ref=before --output=html_file",
-    "bench:direct-queries": "vendor/bin/phpbench run benchmarks/DirectQueryBench.php --report=aggregate",
     "profile": "php benchmarks/profile.php",
     "update-tools": "composer update --working-dir=tools/php-cs-fixer ; composer update --working-dir=tools/phpstan ; composer update --working-dir=tools/rector"
   },

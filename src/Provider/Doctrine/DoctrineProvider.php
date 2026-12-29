@@ -19,6 +19,7 @@ use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditor;
 use DH\Auditor\Provider\Doctrine\Auditing\Event\DoctrineSubscriber;
 use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
 use DH\Auditor\Provider\Doctrine\Auditing\Integrity\KnownHeads;
+use DH\Auditor\Provider\Doctrine\Auditing\NotAuditedReason;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\TransactionManager;
 use DH\Auditor\Provider\Doctrine\Model\Transaction;
 use DH\Auditor\Provider\Doctrine\Persistence\Event\CreateSchemaListener;
@@ -48,6 +49,13 @@ use Symfony\Contracts\Service\ResetInterface;
  */
 final class DoctrineProvider extends AbstractProvider implements LoggerAwareInterface, ResetInterface
 {
+    /**
+     * Item of the ORM metadata cache that holds the auditing attributes of the entities.
+     *
+     * @internal
+     */
+    public const string ATTRIBUTES_CACHE_KEY = '__DH_ATTRIBUTES__';
+
     /**
      * Retention options that, when given in the configuration, take precedence over the #[Auditable] ones.
      */
@@ -189,7 +197,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         // A single subscriber for every entity manager: its state is kept per entity manager, and entity managers
         // sharing an event manager do not get it twice
         $doctrineSubscriber = $this->getDoctrineSubscriber();
-        $evm->addEventListener([Events::onFlush, Events::postFlush], $doctrineSubscriber);
+        $evm->addEventListener([Events::preFlush, Events::onFlush, Events::postFlush], $doctrineSubscriber);
 
         // Register soft delete listener if Gedmo SoftDeleteable is available
         if (class_exists(SoftDeleteableListener::class)) {
@@ -201,8 +209,8 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
 
     /**
      * Leaves the Doctrine listeners to the caller: registerAuditingService() no longer attaches them to the event
-     * manager of the entity manager, and the caller attaches getDoctrineSubscriber() (onFlush, postFlush and Gedmo's
-     * postSoftDelete) and CreateSchemaListener (postGenerateSchemaTable) itself.
+     * manager of the entity manager, and the caller attaches getDoctrineSubscriber() (preFlush, onFlush, postFlush and
+     * Gedmo's postSoftDelete) and CreateSchemaListener (postGenerateSchemaTable) itself.
      *
      * A dependency injection container uses it to declare them as lazy listeners of the event managers: they are
      * registered with an event manager when it is created and build the provider on the first flush, so the flushes
@@ -221,8 +229,8 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     }
 
     /**
-     * The subscriber that audits the flushes of the auditing entity managers (onFlush, postFlush and Gedmo's
-     * postSoftDelete), shared by all of them and reset by reset().
+     * The subscriber that audits the flushes of the auditing entity managers (preFlush, onFlush, postFlush and
+     * Gedmo's postSoftDelete), shared by all of them and reset by reset().
      */
     public function getDoctrineSubscriber(): DoctrineSubscriber
     {
@@ -589,34 +597,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
      */
     public function isAudited(object|string $entity): bool
     {
-        \assert($this->auditor instanceof Auditor);
-        if (!$this->auditor->getConfiguration()->enabled) {
-            return false;
-        }
-
-        // auditing switched off for this provider with Auditor::disableAuditing()
-        if ($this->auditor->hasProvider(self::class) && !$this->auditor->isAuditingEnabled($this)) {
-            return false;
-        }
-
-        /** @var Configuration $configuration */
-        $configuration = $this->configuration;
-        $class = DoctrineHelper::getRealClassName($entity);
-
-        // is $entity part of audited entities?
-        $entities = $configuration->getEntities();
-        if (!\array_key_exists($class, $entities)) {
-            // no => $entity is not audited
-            return false;
-        }
-
-        $entityOptions = $entities[$class];
-
-        if (isset($entityOptions['enabled'])) {
-            return (bool) $entityOptions['enabled'];
-        }
-
-        return true;
+        return !$this->getEntityNotAuditedReason($entity) instanceof NotAuditedReason;
     }
 
     /**
@@ -628,37 +609,16 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
      */
     public function isAuditedField(object|string $entity, string $field): bool
     {
-        // is $field is part of globally ignored columns?
-        \assert($this->configuration instanceof Configuration);   // helps PHPStan
-        if (\in_array($field, $this->configuration->getIgnoredColumns(), true)) {
-            // yes => $field is not audited
-            return false;
-        }
+        return !$this->getFieldNotAuditedReason($entity, $field) instanceof NotAuditedReason;
+    }
 
-        // is $entity audited?
-        if (!$this->isAudited($entity)) {
-            // no => $field is not audited
-            return false;
-        }
-
-        $class = DoctrineHelper::getRealClassName($entity);
-        $entityOptions = $this->configuration->getEntities()[$class];
-
-        // are columns excluded and is field part of them?
-        // yes => $field is not audited
-        if (isset($entityOptions['ignored_columns']) && \in_array($field, $entityOptions['ignored_columns'], true)) {
-            return false;
-        }
-
-        // is there an allowlist and is field missing from it?
-        // yes => $field is not audited
-        if (\is_array($entityOptions['audited_columns'] ?? null) && !\in_array($field, $entityOptions['audited_columns'], true)) {
-            return false;
-        }
-
-        // does the resolver ignore the field for this object?
-        // yes => $field is not audited
-        return !\is_object($entity) || !\in_array($field, $this->configuration->resolveIgnoredColumns($entity), true);
+    /**
+     * Why the changes of $entity, or of its $field when given, are not audited; null when they are. It is what
+     * isAudited() and isAuditedField() answer from.
+     */
+    public function getNotAuditedReason(object|string $entity, ?string $field = null): ?NotAuditedReason
+    {
+        return null === $field ? $this->getEntityNotAuditedReason($entity) : $this->getFieldNotAuditedReason($entity, $field);
     }
 
     public function supportsStorage(): bool
@@ -686,7 +646,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         $attributeLoader = new AttributeLoader($entityManager);
 
         if ($metadataCache instanceof CacheItemPoolInterface) {
-            $item = $metadataCache->getItem('__DH_ATTRIBUTES__');
+            $item = $metadataCache->getItem(self::ATTRIBUTES_CACHE_KEY);
             if (!$item->isHit() || !\is_array($attributeEntities = $item->get())) {
                 $attributeEntities = $attributeLoader->load();
                 $item->set($attributeEntities);
@@ -779,6 +739,54 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         $this->configuration->setEntities($merged);
 
         return $this;
+    }
+
+    private function getEntityNotAuditedReason(object|string $entity): ?NotAuditedReason
+    {
+        \assert($this->auditor instanceof Auditor);
+        if (!$this->auditor->getConfiguration()->enabled) {
+            return NotAuditedReason::AuditorDisabled;
+        }
+
+        // auditing switched off for this provider with Auditor::disableAuditing()
+        if ($this->auditor->hasProvider(self::class) && !$this->auditor->isAuditingEnabled($this)) {
+            return NotAuditedReason::ProviderDisabled;
+        }
+
+        \assert($this->configuration instanceof Configuration);   // helps PHPStan
+        $entities = $this->configuration->getEntities();
+        $class = DoctrineHelper::getRealClassName($entity);
+        if (!\array_key_exists($class, $entities)) {
+            return NotAuditedReason::EntityNotAuditable;
+        }
+
+        return (bool) ($entities[$class]['enabled'] ?? true) ? null : NotAuditedReason::EntityDisabled;
+    }
+
+    private function getFieldNotAuditedReason(object|string $entity, string $field): ?NotAuditedReason
+    {
+        \assert($this->configuration instanceof Configuration);   // helps PHPStan
+        if (\in_array($field, $this->configuration->getIgnoredColumns(), true)) {
+            return NotAuditedReason::FieldIgnoredGlobally;
+        }
+
+        $reason = $this->getEntityNotAuditedReason($entity);
+        if ($reason instanceof NotAuditedReason) {
+            return $reason;
+        }
+
+        $entityOptions = $this->configuration->getEntities()[DoctrineHelper::getRealClassName($entity)];
+        if (isset($entityOptions['ignored_columns']) && \in_array($field, $entityOptions['ignored_columns'], true)) {
+            return NotAuditedReason::FieldIgnored;
+        }
+
+        if (\is_array($entityOptions['audited_columns'] ?? null) && !\in_array($field, $entityOptions['audited_columns'], true)) {
+            return NotAuditedReason::FieldNotListed;
+        }
+
+        return \is_object($entity) && \in_array($field, $this->configuration->resolveIgnoredColumns($entity), true)
+            ? NotAuditedReason::FieldIgnoredByResolver
+            : null;
     }
 
     /**
