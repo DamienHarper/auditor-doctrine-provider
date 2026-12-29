@@ -16,6 +16,16 @@ use PHPUnit\Framework\TestCase;
 #[Small]
 final class SqlStatementTest extends TestCase
 {
+    #[TestWith(['DELETE FROM post', ['DELETE'], true])]
+    #[TestWith(["/* a comment */\n-- another\n  delete from post", ['DELETE'], true])]
+    #[TestWith(['REPLACE INTO post VALUES (1)', ['INSERT', 'REPLACE'], true])]
+    #[TestWith(['DELETED_POSTS', ['DELETE'], false])]
+    #[TestWith(['SELECT 1 FROM post WHERE 1 = 1; DELETE FROM post', ['DELETE'], false])]
+    public function testStartsWith(string $sql, array $words, bool $expected): void
+    {
+        $this->assertSame($expected, SqlStatement::startsWith($sql, ...$words));
+    }
+
     #[DataProvider('provideMayWriteCases')]
     public function testMayWrite(string $sql, bool $expected): void
     {

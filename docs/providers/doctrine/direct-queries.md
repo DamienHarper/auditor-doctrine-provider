@@ -291,9 +291,43 @@ A statement run by a flush is told apart by the call stack: the entity persister
 `Doctrine\ORM\Persisters\Entity`) run the `INSERT` of the new entities, the `UPDATE` of the changed ones and the
 `DELETE` of the removed ones, which the unit of work audits, and `ManyToManyPersister` the statements on the join tables. A DQL query never runs there.
 
-One statement of a flush is reported: the `DELETE … WHERE <foreign key> = ?` that the ORM runs when a collection with
-`orphanRemoval` is replaced by another one (`$bundle->setItems(new ArrayCollection())`). It deletes the elements of the
-former collection without removing them from the unit of work, so they get no `remove` entry: it is a direct query.
+A `DELETE` run by `OneToManyPersister` is not a direct query either: see
+[collections replaced with `orphanRemoval`](#-collections-replaced-with-orphanremoval).
+
+## 🧺 Collections replaced with `orphanRemoval`
+
+When a collection with `orphanRemoval` is replaced by another one (`$bundle->setItems(new ArrayCollection())`), the
+ORM deletes the elements of the former collection by one `DELETE … WHERE <foreign key> = ?` (`OneToManyPersister`),
+without removing them from the unit of work: no listener of the ORM sees them. Whatever `direct_queries` says
+(`'ignore'` included), the provider audits this statement as the flush would:
+
+- it is watched only during the flush of an entity manager whose unit of work deletes such a collection of an audited
+  entity (its target class or one of its subclasses), from `onFlush` to `postFlush`: other flushes pay nothing more;
+- its rows are read before it runs, with its condition (`SELECT … FOR UPDATE`, a plain `SELECT` on SQLite), without
+  row limit (`direct_queries_max_rows` does not apply), and told apart in the unit of work of the entity manager that
+  flushes;
+- they get the `remove` entries of the flush (same transaction id, written at its commit, rolled back with it), not
+  marked `"direct"`, with the full snapshot of `full_snapshot_on_remove`, their roots and their labels; no
+  `DirectQueryEvent` is dispatched;
+- an element that the flush removes itself as well (`$entityManager->remove()`, or Gedmo SoftDeleteable, which turns
+  the removal into an update) keeps its own entry only;
+- a `DELETE` run by a listener of the flush meanwhile is a direct query, handled by its mode.
+
+Limits:
+
+- **Never refused**: a flush does not fail because these rows cannot be audited, whatever
+  `direct_queries_unsupported` says. The statement runs, and a warning is logged when it deleted rows, for elements of
+  a class table inheritance (the ORM deletes them from each of its tables through a temporary table: one warning per
+  table) or with an association as identifier (derived identity).
+- **Rows that start matching between the read and the statement** (a transaction committed meanwhile, under
+  `READ COMMITTED`) are deleted without entry: the rows read get theirs, and a warning gives the number of rows deleted.
+- **Memory and time**: every element of the collection is read and kept until its entry is built, without limit, as
+  if the elements were removed one by one.
+- **Single table inheritance**: the ORM deletes the rows whose discriminator is the value of the target class only
+  (an element of a subclass stays in the table when the target class has a value of its own); the entries follow the
+  rows deleted.
+- **New in 2.4**: these deletions were not audited before. The default configuration now writes their `remove`
+  entries, at the cost of one `SELECT` per collection replaced.
 
 ## ⚠️ Limits of the detection
 
@@ -318,7 +352,9 @@ former collection without removing them from the unit of work, so they get no `r
   migration that updates an audited table, or a purge of the database (`DELETE FROM` each table), is reported; with
   `'audit'`, it is audited, or refused when it changes more than `direct_queries_max_rows` rows (a purge of a large
   table, a `TRUNCATE`). Disable auditing around them, or use `'log'`.
-- **Several entity managers on one connection**: the table is told under the entity manager registered first.
+- **Several entity managers on one connection**: the table is told under the entity manager registered first (the
+  `DELETE` of a [collection replaced with `orphanRemoval`](#-collections-replaced-with-orphanremoval) under the entity
+  manager that flushes).
 
 ## ⚠️ Limits of the audit
 
@@ -357,8 +393,6 @@ former collection without removing them from the unit of work, so they get no `r
   and gets no entry), `ON UPDATE CURRENT_TIMESTAMP` columns (they are
   read again for an `UPDATE`, so a changed value does show, but as a change of the statement), foreign keys
   `ON DELETE CASCADE` / `ON UPDATE CASCADE` on the rows of other tables.
-- **A replaced collection with `orphanRemoval`** whose elements are also removed explicitly in the same flush gets
-  two `remove` entries for those elements: one from the unit of work, one from the `DELETE` of the collection.
 - **A statement run by an `onFlush` listener outside of a transaction** runs before the flush opens its own: its
   changes join the entries of that flush (same transaction id), written when the flush's transaction is committed. The
   statement itself is committed at once (autocommit), so its entries are lost if the flush then fails, its rows are
@@ -370,12 +404,15 @@ former collection without removing them from the unit of work, so they get no `r
 - **One `SELECT` per to-one target to label**, as for a flush: a target not loaded in the entity manager is read when
   its label is needed (`entity_label_resolver`, `__toString()`).
 - **Memory**: the rows read (two copies for an `UPDATE`) and their objects are kept until the statement is described,
-  which is what `direct_queries_max_rows` bounds.
+  which is what `direct_queries_max_rows` bounds (not for the elements of a
+  [collection replaced with `orphanRemoval`](#-collections-replaced-with-orphanremoval)).
 
 ## ⏱️ Cost
 
 With `'ignore'` (the default) for the provider and every entity, only the first statement that may write is looked
-at (the options of the entities are read then), and nothing afterwards. Otherwise, even when a single entity sets
+at (the options of the entities are read then), and nothing afterwards, except during a flush that deletes a
+[collection replaced with `orphanRemoval`](#-collections-replaced-with-orphanremoval): each `DELETE` then costs a look
+at the call stack, and the collection one `SELECT`. Otherwise, even when a single entity sets
 another mode, every statement of the connection pays the first two steps below, and every direct query the third:
 
 - every statement prepared or run on the connection costs a test of its first word (after its comments);

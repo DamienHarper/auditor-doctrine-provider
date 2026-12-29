@@ -13,13 +13,13 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\InverseSideDeletion\BundleCover;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\InverseSideDeletion\BundleItem;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\InverseSideDeletion\BundleTag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
-use Doctrine\Common\Collections\ArrayCollection;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
 
 /**
- * Statements of a flush that the unit of work does not audit, reported as direct queries.
+ * Statements of a flush are not direct queries (see OrphanCollectionDeletionTest for the DELETE of a replaced
+ * collection with orphanRemoval).
  *
  * @internal
  */
@@ -50,25 +50,6 @@ final class DirectQueryFlushTest extends TestCase
         $entityManager->flush();
 
         $this->assertSame([], $this->logs);
-    }
-
-    public function testTheDeletionOfAReplacedCollectionWithOrphanRemovalIsReported(): void
-    {
-        $entityManager = $this->provider->getAuditingServiceForEntity(Bundle::class)->getEntityManager();
-        $bundle = new Bundle('bundle');
-        new BundleItem($bundle, 'item');
-        $entityManager->persist($bundle);
-        $entityManager->flush();
-
-        // the items are deleted by one DELETE … WHERE bundle_id = ?, without a removal the unit of work would audit
-        \Closure::bind(static function (Bundle $bundle): void {
-            $bundle->items = new ArrayCollection();
-        }, null, Bundle::class)($bundle);
-        $entityManager->flush();
-
-        $this->assertCount(1, $this->logs);
-        $this->assertSame('inverse_side_deletion_bundle_item', $this->logs[0]['table']);
-        $this->assertSame(BundleItem::class, $this->logs[0]['entities']);
     }
 
     private function createAndInitDoctrineProvider(): void

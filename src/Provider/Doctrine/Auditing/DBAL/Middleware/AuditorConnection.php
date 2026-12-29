@@ -12,7 +12,9 @@ use Doctrine\DBAL\Driver\Exception as DriverException;
 use Doctrine\DBAL\Driver\Middleware\AbstractConnectionMiddleware;
 use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\Driver\Statement;
+use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Persisters\Collection\ManyToManyPersister;
+use Doctrine\ORM\Persisters\Collection\OneToManyPersister;
 
 /**
  * @interal
@@ -35,11 +37,14 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     /**
      * Persisters of the ORM whose statements belong to a flush that the unit of work audits itself: those of the
      * entities, and the one of the join tables (not watched). The DELETE that OneToManyPersister runs for a replaced
-     * collection with orphanRemoval deletes rows the unit of work does not audit: it is a direct query.
+     * collection with orphanRemoval deletes rows the unit of work does not audit: the auditor of the direct queries
+     * reads them, and they get the remove entries of the flush.
      */
     private const string ORM_ENTITY_PERSISTERS = 'Doctrine\ORM\Persisters\Entity\\';
 
     private const string ORM_MANY_TO_MANY_PERSISTER = ManyToManyPersister::class;
+
+    private const string ORM_ONE_TO_MANY_PERSISTER = OneToManyPersister::class;
 
     /** Frames looked at to tell a statement of the persisters of the ORM. */
     private const int BACKTRACE_DEPTH = 30;
@@ -219,7 +224,7 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     {
         // an INSERT of the application gives the last identifier of the database again; while the entries are written
         // at the commit, only one on the table of an entity (below): the provider writes the entries
-        $isInsert = null !== $this->lastInsertId && 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:INSERT|REPLACE)\b~is', $sql);
+        $isInsert = null !== $this->lastInsertId && SqlStatement::startsWith($sql, 'INSERT', 'REPLACE');
         if ($isInsert && !$this->writesAudit) {
             $this->lastInsertId = null;
         }
@@ -233,16 +238,25 @@ final class AuditorConnection extends AbstractConnectionMiddleware
             return null;
         }
 
+        // a flush that deletes a replaced collection with orphanRemoval: its DELETE is read whatever the mode (one of a
+        // class table inheritance too; the rows of its temporary table are on no audited table)
+        $flushing = $this->auditorDriver->getCollectionDeletions();
+        $collectionDeletion = $flushing instanceof EntityManagerInterface && SqlStatement::startsWith($sql, 'DELETE') && $this->runBy(self::ORM_ONE_TO_MANY_PERSISTER);
+
         // "ignore" for the provider and every entity: nothing more is looked at (the auditor stays attached, the
         // entities and their modes can change)
-        if (!$auditor->isEnabled()) {
+        if (!$collectionDeletion && !$auditor->isEnabled()) {
             return null;
         }
 
         // the table first (the audit INSERTs of the provider are on tables of no entity), then the call stack
-        $write = $auditor->inspect($this, $sql);
+        $write = $auditor->inspect($this, $sql, $collectionDeletion);
         if (!$write instanceof DirectWrite) {
             return null;
+        }
+
+        if ($collectionDeletion) {
+            return [$auditor, $write->asCollectionDeletion($flushing)];
         }
 
         if ($isInsert) {
@@ -256,6 +270,11 @@ final class AuditorConnection extends AbstractConnectionMiddleware
         }
 
         return [$auditor, $write];
+    }
+
+    private function runBy(string $class): bool
+    {
+        return array_any(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, self::BACKTRACE_DEPTH), static fn (array $frame): bool => ($frame['class'] ?? null) === $class);
     }
 
     private function isRolledBack(DriverException $exception): bool
