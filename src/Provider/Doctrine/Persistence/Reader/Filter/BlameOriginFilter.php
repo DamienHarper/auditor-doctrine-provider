@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Persistence\Reader\Filter;
 
+use DH\Auditor\Blame\BlameContext;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\History\BlameOrigin;
 use DH\Auditor\Provider\Doctrine\Persistence\Helper\JsonPlatformHelper;
@@ -16,7 +17,7 @@ use Doctrine\DBAL\Platforms\SQLitePlatform;
 
 /**
  * Keeps the entries made from some origins (see BlameOrigin): a web request of an authenticated user, a console
- * command, a message handler or anything else.
+ * command, a message handler, an AI agent or anything else.
  *
  * Reads the blame JSON column of schema v2 tables: it needs a platform with native JSON functions.
  *
@@ -72,17 +73,21 @@ final readonly class BlameOriginFilter implements PlatformAwareFilterInterface
         }
 
         $platform = $connection->getDatabasePlatform();
-        [$viaType, $firewall] = match (true) {
-            $platform instanceof PostgreSQLPlatform => ["(CAST(at.blame AS jsonb) -> 'via' ->> 'type')", "(CAST(at.blame AS jsonb) ->> 'user_firewall')"],
+        [$viaType, $revertOrigin, $firewall] = match (true) {
+            $platform instanceof PostgreSQLPlatform => ["(CAST(at.blame AS jsonb) -> 'via' ->> 'type')", "(CAST(at.blame AS jsonb) -> 'via' -> 'data' ->> 'origin')", "(CAST(at.blame AS jsonb) ->> 'user_firewall')"],
             // JSON_UNQUOTE() turns a JSON null into the string "null" (JSON_VALUE() needs MySQL 8.0.21)
-            $platform instanceof AbstractMySQLPlatform => ["NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.via.type')), 'null')", "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.user_firewall')), 'null')"],
-            $platform instanceof SQLitePlatform => ["json_extract(at.blame, '$.via.type')", "json_extract(at.blame, '$.user_firewall')"],
+            $platform instanceof AbstractMySQLPlatform => ["NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.via.type')), 'null')", "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.via.data.origin')), 'null')", "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(at.blame, '$.user_firewall')), 'null')"],
+            $platform instanceof SQLitePlatform => ["json_extract(at.blame, '$.via.type')", "json_extract(at.blame, '$.via.data.origin')", "json_extract(at.blame, '$.user_firewall')"],
             default => throw new InvalidArgumentException(\sprintf('Filtering on the blame origin is not supported on %s.', JsonPlatformHelper::getPlatformName($connection))),
         };
 
+        // a revert has the origin of the context it ran in
+        $viaType = \sprintf("(CASE WHEN %1\$s = '%2\$s' THEN %3\$s ELSE %1\$s END)", $viaType, BlameContext::REVERT, $revertOrigin);
+
         $console = BlameOrigin::CONSOLE_CONTEXT;
         $messenger = BlameOrigin::MESSENGER_CONTEXT;
-        $noContext = \sprintf("(%1\$s IS NULL OR %1\$s NOT IN ('%2\$s', '%3\$s'))", $viaType, $console, $messenger);
+        $agent = BlameOrigin::AGENT_CONTEXT;
+        $noContext = \sprintf("(%1\$s IS NULL OR %1\$s NOT IN ('%2\$s', '%3\$s', '%4\$s'))", $viaType, $console, $messenger, $agent);
         $hasFirewall = \sprintf("(%1\$s IS NOT NULL AND %1\$s <> '')", $firewall);
 
         $conditions = [];
@@ -90,6 +95,7 @@ final readonly class BlameOriginFilter implements PlatformAwareFilterInterface
             $conditions[] = match ($origin) {
                 BlameOrigin::Console => \sprintf("%s = '%s'", $viaType, $console),
                 BlameOrigin::Messenger => \sprintf("%s = '%s'", $viaType, $messenger),
+                BlameOrigin::Agent => \sprintf("%s = '%s'", $viaType, $agent),
                 BlameOrigin::Http => \sprintf('(%s AND %s)', $noContext, $hasFirewall),
                 BlameOrigin::System => \sprintf('(%s AND NOT %s)', $noContext, $hasFirewall),
             };

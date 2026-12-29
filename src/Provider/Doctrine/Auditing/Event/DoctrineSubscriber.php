@@ -20,6 +20,7 @@ use Doctrine\DBAL\Driver\Middleware\AbstractDriverMiddleware;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\ORM\Event\PostFlushEventArgs;
+use Doctrine\ORM\Event\PreFlushEventArgs;
 use Doctrine\ORM\UnitOfWork;
 use Doctrine\Persistence\Event\LifecycleEventArgs;
 use Symfony\Contracts\Service\ResetInterface;
@@ -81,6 +82,33 @@ final class DoctrineSubscriber implements ResetInterface
     public function __construct(
         private readonly DoctrineProvider $provider
     ) {}
+
+    /**
+     * It is called at the start of EntityManager#flush(). Outside of a database transaction, nothing is waiting for a
+     * commit: the entries left come from a flush that failed before its transaction began (an onFlush listener that
+     * throws, a lost connection), which neither commits nor rolls back. They must not be written with this flush.
+     *
+     * Not done by onFlush: Gedmo dispatches the postSoftDelete events of the current flush before it. Nor when the
+     * transaction fails to begin: a connection that reconnects by itself begins it again.
+     *
+     * @see https://www.doctrine-project.org/projects/doctrine-orm/en/latest/reference/events.html#preflush
+     */
+    public function preFlush(PreFlushEventArgs $args): void
+    {
+        $entityManager = $args->getObjectManager();
+        $entityManagerId = spl_object_id($entityManager);
+        $transaction = $this->transactions[$entityManagerId] ?? null;
+        if (!$transaction instanceof Transaction
+            || ($this->isEmpty($transaction) && !isset($this->confirmedTransactions[$entityManagerId]))
+            || 0 !== $entityManager->getConnection()->getTransactionNestingLevel()
+            || $this->isNestedFlush($entityManager)
+        ) {
+            return;
+        }
+
+        unset($this->confirmedTransactions[$entityManagerId]);
+        $transaction->reset();
+    }
 
     /**
      * It is called inside EntityManager#flush() after the changes to all the managed entities
@@ -176,7 +204,8 @@ final class DoctrineSubscriber implements ResetInterface
         unset($this->pendingTransactions[$entityManagerId]);
 
         $driver = $this->auditorDriver($entityManager);
-        $transaction = new Transaction($entityManager, $this->transaction($entityManager, $driver)->getTransactionId());
+        $outer = $this->transaction($entityManager, $driver);
+        $transaction = new Transaction($entityManager, $outer->getTransactionId(), $outer);
         $transaction->setBlameContext($pending->getBlameContext());
         $this->confirmedTransactions[$entityManagerId][] = [$transaction, $driver?->getCurrentSavepoint()];
 
@@ -204,7 +233,8 @@ final class DoctrineSubscriber implements ResetInterface
             $transaction->dissociate($dto->source, $dto->getTarget(), $dto->getMapping());
         }
 
-        // Identifiers of the entities deleted by this flush, captured before Doctrine reset them.
+        // Identifiers of the entities deleted by this flush, captured before Doctrine reset them. The entries of the
+        // previous flushes are not written yet: they name these entities too.
         $transaction->rememberRemovedIdsOf($pending);
     }
 
@@ -222,12 +252,41 @@ final class DoctrineSubscriber implements ResetInterface
         }
     }
 
+    /**
+     * Forgets an entity manager that is not used any more, once its entries are written.
+     */
+    public function forget(EntityManagerInterface $entityManager): void
+    {
+        $id = spl_object_id($entityManager);
+        // inside an outer database transaction, the entries are written later: when it is committed
+        if (!$entityManager->getConnection()->isTransactionActive()) {
+            unset($this->transactions[$id], $this->flushers[$id], $this->pendingTransactions[$id], $this->confirmedTransactions[$id], $this->runningFlushers[$id], $this->remoteAuditTables[$id]);
+        }
+    }
+
     public function reset(): void
     {
+        $transactionActive = false;
+
         // the single-row statements kept by the insert buffers may reference stale database connections
         foreach ($this->provider->getAuditingServices() as $auditingService) {
             \assert($auditingService instanceof AuditingService);
-            $this->auditorDriver($auditingService->getEntityManager())?->getInsertBuffer()->forgetStatements();
+            $entityManager = $auditingService->getEntityManager();
+            $driver = $this->auditorDriver($entityManager);
+            $driver?->getInsertBuffer()->forgetStatements();
+
+            if (0 === $entityManager->getConnection()->getTransactionNestingLevel()) {
+                // the flushers left come from flushes that failed before their transaction began
+                $driver?->resetFlusherList();
+            } else {
+                $transactionActive = true;
+            }
+        }
+
+        // The entries of a transaction in progress are still to be written. DBAL also counts one as active when it
+        // failed to begin, until the connection is closed: preFlush drops its entries then.
+        if ($transactionActive) {
+            return;
         }
 
         $this->transactions = [];
@@ -437,6 +496,23 @@ final class DoctrineSubscriber implements ResetInterface
         }
 
         return null;
+    }
+
+    /**
+     * Whether the flush that starts was called by a listener of another flush of the same entity manager, whose entries
+     * are still to be written. Read from the call stack: a flush that failed leaves no other trace than its entries.
+     */
+    private function isNestedFlush(EntityManagerInterface $entityManager): bool
+    {
+        $unitOfWork = $entityManager->getUnitOfWork();
+        $flushes = 0;
+        foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT | DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+            if ('commit' === $frame['function'] && ($frame['object'] ?? null) === $unitOfWork) {
+                ++$flushes;
+            }
+        }
+
+        return $flushes > 1;
     }
 
     private function isEmpty(Transaction $transaction): bool

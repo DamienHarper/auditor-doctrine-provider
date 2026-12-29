@@ -122,41 +122,17 @@ final class TransactionHydrator implements TransactionHydratorInterface
     private function hydrateWithScheduledDeletions(Transaction $transaction, EntityManagerInterface $entityManager): void
     {
         $uow = $entityManager->getUnitOfWork();
-        $configuration = $this->provider->getConfiguration();
-        $fullSnapshot = $configuration instanceof Configuration && $configuration->isFullSnapshotOnRemoveEnabled();
         $entities = array_values($uow->getScheduledEntityDeletions());
         for ($i = \count($entities) - 1; $i >= 0; --$i) {
             $entity = $entities[$i];
+            // the entries of the entities that referred to it are written once Doctrine has reset its identifier
+            $this->rememberRemovedId($transaction, $entityManager, $entity);
             if ($this->provider->isAudited($entity)) {
                 $uow->initializeObject($entity);
                 $transaction->remove(
                     $entity,
                     $this->id($entityManager, $entity),
                 );
-
-                if ($fullSnapshot) {
-                    $this->rememberRemovedTargetIds($transaction, $entityManager, $entity);
-                }
-            }
-        }
-    }
-
-    /**
-     * The snapshot of a removed entity records the targets of its owning-side to-one associations: the identifier
-     * of a target deleted in the same flush is captured now, before Doctrine resets it.
-     */
-    private function rememberRemovedTargetIds(Transaction $transaction, EntityManagerInterface $entityManager, object $entity): void
-    {
-        $uow = $entityManager->getUnitOfWork();
-        $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
-        foreach ($meta->associationMappings as $fieldName => $mapping) {
-            if (!$mapping->isToOneOwningSide()) {
-                continue;
-            }
-
-            $target = DoctrineHelper::getReflectionPropertyValue($meta, $fieldName, $entity);
-            if (\is_object($target) && $uow->isScheduledForDelete($target)) {
-                $this->rememberRemovedId($transaction, $entityManager, $target);
             }
         }
     }
@@ -169,9 +145,14 @@ final class TransactionHydrator implements TransactionHydratorInterface
     private function rememberRemovedId(Transaction $transaction, EntityManagerInterface $entityManager, object $target): void
     {
         $targetMeta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($target));
-        $transaction->rememberRemovedId($target, $targetMeta->isIdentifierComposite
-            ? implode('-', $entityManager->getUnitOfWork()->getEntityIdentifier($target))
-            : $this->id($entityManager, $target, $targetMeta));
+        if (!$targetMeta->isIdentifierComposite && $targetMeta->hasField($targetMeta->getSingleIdentifierFieldName())) {
+            $transaction->rememberRemovedId($target, $this->id($entityManager, $target, $targetMeta));
+
+            return;
+        }
+
+        // the entity may not be audited: its key may be an association to an entity whose key is one too
+        $transaction->rememberRemovedId($target, implode('-', $entityManager->getUnitOfWork()->getEntityIdentifier($target)));
     }
 
     private function hydrateWithScheduledCollectionUpdates(Transaction $transaction, EntityManagerInterface $entityManager): void

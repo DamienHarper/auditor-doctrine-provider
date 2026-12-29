@@ -110,7 +110,7 @@ flowchart TD
 
 | Version | Status                | Requirements                                                               |
 |---------|-----------------------|----------------------------------------------------------------------------|
-| 2.x     | Active development 🚀 | PHP >= 8.4, Doctrine DBAL >= 4.6, Doctrine ORM >= 3.7, auditor >= 5.2     |
+| 2.x     | Active development 🚀 | PHP >= 8.4, Doctrine DBAL >= 4.6, Doctrine ORM >= 3.7, auditor >= 5.4     |
 | 1.x     | Bug and security fixes | PHP >= 8.4, Doctrine DBAL >= 4.3, Doctrine ORM >= 3.2, auditor >= 4.1     |
 
 ## Quick Links
@@ -123,6 +123,7 @@ flowchart TD
 - [Audit entries](https://damienharper.github.io/auditor-docs/auditor/concepts/entries): what an entry records, in the core
 - [Querying Audits](querying/index.md)
 - [Histories](querying/history.md)
+- [Reverting an action](providers/doctrine/revert.md)
 - [Performance](providers/doctrine/performance.md)
 - [Upgrade Guide](upgrade/index.md)
 

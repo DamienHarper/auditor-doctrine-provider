@@ -331,6 +331,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Command\CleanAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\ExportAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\MigrateSchemaCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\RebuildRootsCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\RevertCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\SnapshotCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\UpdateSchemaCommand;
 use Symfony\Component\Console\Application;
@@ -342,6 +343,7 @@ foreach ([
     new MigrateSchemaCommand(),
     new CleanAuditLogsCommand(),
     new SnapshotCommand(),
+    new RevertCommand(),
     new ExportAuditLogsCommand(),
     new RebuildRootsCommand(),
 ] as $command) {

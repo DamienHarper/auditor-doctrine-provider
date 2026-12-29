@@ -108,12 +108,12 @@ updated by hand.
 
 ### How auditing works
 
-`DoctrineProvider` (`src/Provider/Doctrine/DoctrineProvider.php`) extends the core `AbstractProvider` and registers, on each auditing entity manager, `DoctrineSubscriber` (`onFlush`, `postFlush`, and Gedmo's `postSoftDelete` when Gedmo is installed) plus two schema listeners. One subscriber (`getDoctrineSubscriber()`) is shared by all the auditing entity managers: its state is keyed by `spl_object_id()` of the entity manager and cleared by `reset()`. After `disableListenerAttachment()`, `registerAuditingService()` attaches nothing and the caller declares the listeners (the bundle does it, as lazy Doctrine listeners, so that flushes made before the provider is built are audited).
+`DoctrineProvider` (`src/Provider/Doctrine/DoctrineProvider.php`) extends the core `AbstractProvider` and registers, on each auditing entity manager, `DoctrineSubscriber` (`preFlush`, `onFlush`, `postFlush`, and Gedmo's `postSoftDelete` when Gedmo is installed) plus two schema listeners. One subscriber (`getDoctrineSubscriber()`) is shared by all the auditing entity managers: its state is keyed by `spl_object_id()` of the entity manager and cleared by `reset()`. After `disableListenerAttachment()`, `registerAuditingService()` attaches nothing and the caller declares the listeners (the bundle does it, as lazy Doctrine listeners, so that flushes made before the provider is built are audited).
 
 1. `onFlush`: `TransactionManager::populate()` → `TransactionHydrator` turns the UnitOfWork changesets into insert / update / remove / associate / dissociate entries on the entity manager's `Transaction` model.
 2. On the first flush of a database transaction, the subscriber registers a flusher with `AuditorDriver::addFlusher()`.
 3. `AuditorConnection::commit()` runs the flushers before the real COMMIT: `TransactionManager::process()` → `TransactionProcessor` builds the audit rows (`schema_version` 2, blame computed once per flush) and dispatches a `LifecycleEvent` per entry, persisted by `DoctrineProvider::persist()`. Audits are therefore written in the same database transaction.
-4. If a flusher throws, the connection rolls back; `rollBack()` clears the flushers.
+4. If a flusher throws, the connection rolls back; `rollBack()` clears the flushers. A flush that fails before its transaction begins gets no rollback: the next `preFlush` drops its entries (outside of a transaction, and not for a flush called by a listener of another one, whose entries are kept), as `reset()` does.
 
 The DBAL `AuditorMiddleware` must be configured on the connection, otherwise nothing is written (the test `ConnectionTrait` does it).
 
@@ -129,7 +129,7 @@ Direct queries (`direct_queries` option, per entity too: entity option or `#[Aud
 |---|---|---|
 | `DoctrineProvider` | `DoctrineProvider.php` | Registers listeners, persists audit rows, auditable checks |
 | `Configuration` | `Configuration.php` | Entities, table prefix/suffix, ignored columns, storage mapper, viewer |
-| `DoctrineSubscriber` | `Auditing/Event/DoctrineSubscriber.php` | `onFlush` / `postFlush` entry point |
+| `DoctrineSubscriber` | `Auditing/Event/DoctrineSubscriber.php` | `preFlush` / `onFlush` / `postFlush` entry point |
 | `TransactionHydrator` / `TransactionProcessor` | `Auditing/Transaction/` | Changesets → entries → audit rows |
 | `AuditorMiddleware` / `AuditorDriver` / `AuditorConnection` | `Auditing/DBAL/Middleware/` | Write the audits at commit, hand the direct queries to the `DirectQueryAuditor` |
 | `DirectQueryAuditor` / `SqlStatement` / `DirectWrite` / `RowHydrator` / `DirectQueryEvent` | `Auditing/DirectQuery/` | `UPDATE` / `DELETE` run outside of a flush on audited tables (`direct_queries`); `benchmarks/DirectQueryBench.php` (`composer bench:direct-queries`) |
@@ -142,7 +142,9 @@ Direct queries (`direct_queries` option, per entity too: entity option or `#[Aud
 | `RetentionPruner` | `Persistence/Retention/RetentionPruner.php` | Audit retention (a chained table: its start only, `prune` checkpoint, through `IntegrityManager::prunePrefix()`) |
 | `ChainHeads` / `KnownHeads` | `Auditing/Integrity/` | Integrity (`integrity` option, `#[Auditable(integrity:)]`): heads of the chained tables in `{prefix}audit_chain` created by upsert until a process finds the head existing (one created by a transaction rolled back would be missing), then locked in one `SELECT … FOR UPDATE` before the first entry of a flush, names in byte order (`audit_table` has a binary collation on MySQL/MariaDB, so that upserts and the locking read lock in one order), linked in `persist()`, saved by one prepared `UPDATE` (+2 statements per transaction; on SQLite, which has no `FOR UPDATE`, the heads are first written unchanged to take the write lock, +3); `created_at` truncated to the second for chained tables (in `persist()`); a single-row entry moves the head after its INSERT. MySQL, MariaDB, PostgreSQL and SQLite only; turning `integrity` off for a chained table is refused by the schema update. PostgreSQL needs READ COMMITTED, MariaDB 11.6+ READ COMMITTED or `innodb_snapshot_isolation=OFF` |
 | `IntegrityManager` | `Persistence/Integrity/IntegrityManager.php` | `getChainedTables()`, `verify()`, `seal()`, `recordRedaction()`, `prunePrefix()`; checkpoints in `{prefix}audit_checkpoint`; `audit:verify`, `audit:checkpoint`, `audit:integrity:keygen` |
-| Commands | `Persistence/Command/` | `audit:schema:update`, `audit:schema:migrate`, `audit:clean`, export |
+| `Reverter` / `RevertStore` / `AssignedIdentifiers` | `Persistence/Revert/` | Reverts whole transactions (core `ReverterInterface`): the plan of the core `RevertPlanner` applied to an entity manager of its own (same connection, configuration and event manager), flushed in a `BlameContext::revert()` context; `prepare()` finds the last obstacles on the unit of work (cascades, referrers, missing values); `AssignedIdentifiers` switches the metadata to assigned identifiers while entities are created again, and must always be restored; the values of the plan are written back after the `prePersist` listeners of an entity created again; an entry whose entity is not audited any more is an `Unsupported` obstacle; entries read without roles nor read scope, those of a chained table checked against their hash (`RevertStore::altered()`); `audit:revert` |
+| `Doctor` | `Diagnostic/Doctor.php` | Checks of `audit:doctor` (`DoctorCommand`): what prevents changes from being audited, read only; a new way for an entity not to be audited gets a check there and, when `isAudited()` / `isAuditedField()` answer from it, a `NotAuditedReason` (`DoctrineProvider::getNotAuditedReason()`, also read by the profiler panel of the bundle) |
+| Commands | `Persistence/Command/` | `audit:doctor`, `audit:schema:update`, `audit:schema:migrate`, `audit:clean`, `audit:revert`, export |
 
 ### Audit tables (schema v2)
 
