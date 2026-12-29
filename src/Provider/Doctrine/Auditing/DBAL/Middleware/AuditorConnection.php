@@ -217,14 +217,14 @@ final class AuditorConnection extends AbstractConnectionMiddleware
      */
     private function directWrite(string $sql): ?array
     {
-        // an INSERT of the application gives the last identifier of the database again
-        if (null !== $this->lastInsertId && !$this->writesAudit && 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:INSERT|REPLACE)\b~is', $sql)) {
+        // an INSERT of the application gives the last identifier of the database again; while the entries are written
+        // at the commit, only one on the table of an entity (below): the provider writes the entries
+        $isInsert = null !== $this->lastInsertId && 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:INSERT|REPLACE)\b~is', $sql);
+        if ($isInsert && !$this->writesAudit) {
             $this->lastInsertId = null;
         }
 
-        // the statements run while the entries are written at the commit are those of the provider (audit INSERTs on
-        // tables of no entity, chain heads): not read, a multi-row INSERT of entries is long to cut into tokens
-        if ($this->writesAudit || !$this->auditorDriver->watchesDirectQueries() || !SqlStatement::mayWrite($sql)) {
+        if (!$this->auditorDriver->watchesDirectQueries() || !SqlStatement::mayWrite($sql)) {
             return null;
         }
 
@@ -243,6 +243,10 @@ final class AuditorConnection extends AbstractConnectionMiddleware
         $write = $auditor->inspect($this, $sql);
         if (!$write instanceof DirectWrite) {
             return null;
+        }
+
+        if ($isInsert) {
+            $this->lastInsertId = null;
         }
 
         foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, self::BACKTRACE_DEPTH) as $frame) {

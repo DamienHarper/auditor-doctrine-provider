@@ -77,6 +77,8 @@ final readonly class SqlStatement
      * @param null|int                               $insertedRows     rows of an INSERT … VALUES; null for an INSERT … SELECT
      * @param bool                                   $ignoresConflicts whether an INSERT skips the rows that conflict (MySQL and
      *                                                                 MariaDB IGNORE, SQLite OR IGNORE, ON CONFLICT DO NOTHING)
+     * @param null|int                               $insertEnd        byte offset where an INSERT ends: after its last token, its
+     *                                                                 final `;` and the comments after it left out
      */
     private function __construct(
         public string $kind,
@@ -93,6 +95,7 @@ final readonly class SqlStatement
         public ?array $insertedColumns = null,
         public ?int $insertedRows = null,
         public bool $ignoresConflicts = false,
+        public ?int $insertEnd = null,
     ) {}
 
     /**
@@ -281,6 +284,11 @@ final readonly class SqlStatement
             $index += 2;
         }
 
+        // MySQL: INSERT INTO <table> PARTITION (<partitions>)
+        if ('PARTITION' === self::word($tokens[$index] ?? null) && '(' === ($tokens[$index + 1][1] ?? null)) {
+            $index = self::closing($tokens, $index + 1) + 1;
+        }
+
         $columns = null;
         $isQuery = \in_array(self::word($tokens[$index + 1] ?? null), ['SELECT', 'WITH'], true);
         if (self::PUNCTUATION === ($tokens[$index][0] ?? null) && '(' === $tokens[$index][1] && !$isQuery) {
@@ -298,6 +306,11 @@ final readonly class SqlStatement
             $index = $end + 1;
         }
 
+        // PostgreSQL: OVERRIDING SYSTEM VALUE, OVERRIDING USER VALUE
+        if ('OVERRIDING' === self::word($tokens[$index] ?? null) && 'VALUE' === self::word($tokens[$index + 2] ?? null)) {
+            $index += 3;
+        }
+
         $source = self::word($tokens[$index] ?? null);
         $rows = null;
         $end = \count($tokens);
@@ -312,6 +325,11 @@ final readonly class SqlStatement
                 if (self::PUNCTUATION === $type && '(' === $text) {
                     ++$rows;
                 } elseif (self::WORD === $type && 'ROW' !== mb_strtoupper($text)) {
+                    // the rows of VALUES … UNION SELECT, VALUES … LIMIT (PostgreSQL) are not known before it runs
+                    if (!\in_array(mb_strtoupper($text), ['AS', 'ON', 'RETURNING'], true)) {
+                        $rows = null;
+                    }
+
                     break;
                 } elseif (self::PUNCTUATION === $type && ';' === $text) {
                     break;
@@ -363,7 +381,12 @@ final readonly class SqlStatement
             }
         }
 
-        return new self(self::INSERT, $table, [$table], $tableSql, returning: $returning, insertedColumns: $columns, insertedRows: $rows, ignoresConflicts: $ignoresConflicts);
+        $last = $tokens[$end - 1];
+        if (self::PUNCTUATION === $last[0] && ';' === $last[1] && $end > 1) {
+            $last = $tokens[$end - 2];
+        }
+
+        return new self(self::INSERT, $table, [$table], $tableSql, returning: $returning, insertedColumns: $columns, insertedRows: $rows, ignoresConflicts: $ignoresConflicts, insertEnd: $last[2] + mb_strlen($last[1], '8bit'));
     }
 
     /**
@@ -736,6 +759,24 @@ final readonly class SqlStatement
     private static function word(?array $token): ?string
     {
         return null !== $token && self::WORD === $token[0] ? mb_strtoupper($token[1]) : null;
+    }
+
+    /**
+     * Index of the parenthesis closing the one at $open (the last token when it is not closed).
+     *
+     * @param list<array{int, string, int, int}> $tokens
+     */
+    private static function closing(array $tokens, int $open): int
+    {
+        $depth = $tokens[$open][3];
+        $count = \count($tokens);
+        for ($i = $open + 1; $i < $count; ++$i) {
+            if (self::PUNCTUATION === $tokens[$i][0] && ')' === $tokens[$i][1] && $depth === $tokens[$i][3]) {
+                return $i;
+            }
+        }
+
+        return $count - 1;
     }
 
     /**

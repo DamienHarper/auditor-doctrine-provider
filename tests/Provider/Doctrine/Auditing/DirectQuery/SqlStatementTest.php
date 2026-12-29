@@ -254,6 +254,42 @@ final class SqlStatementTest extends TestCase
         yield 'do nothing' => ['INSERT INTO post AS p (id) VALUES (?) ON CONFLICT (id) WHERE p.id > 0 DO NOTHING RETURNING id', 'post', ['id'], 1, true, true];
 
         yield 'returning' => ['INSERT INTO post (title) VALUES (?) RETURNING *;', 'post', ['title'], 1, false, true];
+
+        yield 'mysql partition' => ['INSERT INTO post PARTITION (p0, p1) (title) VALUES (?)', 'post', ['title'], 1];
+
+        yield 'overriding' => ['INSERT INTO post (id, title) OVERRIDING SYSTEM VALUE VALUES (?, ?)', 'post', ['id', 'title'], 1];
+
+        yield 'values and a union' => ['INSERT INTO post (title) VALUES (?) UNION SELECT title FROM archive', 'post', ['title'], null];
+
+        yield 'values and a limit' => ['INSERT INTO post (title) VALUES (?), (?) LIMIT 1', 'post', ['title'], null];
+    }
+
+    /**
+     * Where the auditor appends its RETURNING clause.
+     */
+    #[DataProvider('provideTheEndOfAnInsertCases')]
+    public function testTheEndOfAnInsert(string $sql, string $statement): void
+    {
+        $parsed = SqlStatement::parse($sql, false);
+
+        $this->assertInstanceOf(SqlStatement::class, $parsed);
+        $this->assertSame($statement, mb_substr($sql, 0, (int) $parsed->insertEnd, '8bit'));
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function provideTheEndOfAnInsertCases(): iterable
+    {
+        yield 'bare' => ['INSERT INTO post (title) VALUES (?)', 'INSERT INTO post (title) VALUES (?)'];
+
+        yield 'semicolon and spaces' => ["INSERT INTO post (title) VALUES (?) ;\n ", 'INSERT INTO post (title) VALUES (?)'];
+
+        yield 'comments' => ["INSERT INTO post (title) VALUES ('a') -- one\n; /* two */ -- three", "INSERT INTO post (title) VALUES ('a')"];
+
+        yield 'comment in a string' => ["INSERT INTO post (title) VALUES ('a -- b;')", "INSERT INTO post (title) VALUES ('a -- b;')"];
+
+        yield 'multibyte' => ["INSERT INTO post (title) VALUES ('é');", "INSERT INTO post (title) VALUES ('é')"];
     }
 
     #[DataProvider('provideUnsupportedInsertsCases')]

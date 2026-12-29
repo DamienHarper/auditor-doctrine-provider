@@ -132,7 +132,7 @@ final class DirectQueryAuditor
             // the application, which returns no row, is run with it
             $runSql = null;
             if (SqlStatement::INSERT === $statement->kind && Configuration::DIRECT_QUERIES_AUDIT === $mode && null === $statement->unsupported && !$statement->returning && $this->hasInsertReturning($connection)) {
-                $runSql = preg_replace('~;\s*+$~', '', $sql)."\nRETURNING *";
+                $runSql = mb_substr($sql, 0, $statement->insertEnd ?? mb_strlen($sql, '8bit'), '8bit')."\nRETURNING *";
             }
 
             return new DirectWrite($statement, $sql, $connection, $table, $entityManager, $classes, $statement->unsupported, $driverConnection->getAuditorDriver(), $runSql, $driverConnection);
@@ -308,7 +308,11 @@ final class DirectQueryAuditor
         if (null !== $write->runSql) {
             \assert($result instanceof Result);
             $count = 0;
+            $first = null;
+            $last = null;
             while (false !== ($row = $result->fetchAssociative())) {
+                $first ??= $row;
+                $last = $row;
                 if (++$count <= $maxRows) {
                     $inserted[] = self::readStreams($row);
                 }
@@ -317,10 +321,12 @@ final class DirectQueryAuditor
             $result->free();
 
             $result = new InsertedRows($count);
-            // the identifier of the last row when the database generated it (PostgreSQL reads lastval() with a
-            // statement, MariaDB tells none for a statement with RETURNING)
+            // the identifier the database gives without the RETURNING clause, when it generated it: of the first row
+            // on MariaDB (LAST_INSERT_ID(), which tells none for a statement with RETURNING), of the last one on
+            // PostgreSQL (lastval(), read by a statement) and SQLite
             $generated = $write->classes[0]->isIdGeneratorIdentity() || $write->classes[0]->isIdGeneratorSequence();
-            $lastInsertId = [] !== $inserted && $generated ? $rows->key($inserted[array_key_last($inserted)]) : null;
+            $identified = $write->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform ? $first : $last;
+            $lastInsertId = null !== $identified && $generated ? $rows->key(self::readStreams($identified)) : null;
         } else {
             $count = (int) $this->changedRows($write, $result);
             $lastInsertId = $this->wrappedLastInsertId($write);
@@ -420,8 +426,10 @@ final class DirectQueryAuditor
             return 'the rows INSERT IGNORE skips leave gaps in the identifiers (MySQL): its rows cannot be read back';
         }
 
-        if (1 !== $statement->insertedRows && 2 === $this->autoIncrement($write)[0]) {
-            return 'its rows may get identifiers that are not consecutive ("innodb_autoinc_lock_mode" is 2): they cannot be read back';
+        // a "simple insert" (rows known before it runs: VALUES) gets consecutive identifiers in every lock mode, a
+        // "bulk insert" (INSERT … SELECT) only with the table lock of the modes 0 and 1
+        if (null === $statement->insertedRows && 2 === $this->autoIncrement($write)[0]) {
+            return 'its rows may get identifiers that are not consecutive (INSERT … SELECT, "innodb_autoinc_lock_mode" is 2): they cannot be read back';
         }
 
         return null;

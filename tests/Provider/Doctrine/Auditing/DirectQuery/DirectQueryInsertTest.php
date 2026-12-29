@@ -56,14 +56,11 @@ final class DirectQueryInsertTest extends TestCase
         $this->assertSame('New tag', $entries[0]['diffs']['source']['label']);
     }
 
+    /**
+     * Several rows given by VALUES get consecutive identifiers on MySQL in every innodb_autoinc_lock_mode.
+     */
     public function testTheRowsOfAnInsertAreAudited(): void
     {
-        if (!$this->readsMultipleRows()) {
-            $this->expectRefusal('not consecutive', fn (): int|string => $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b'), ('c')"));
-
-            return;
-        }
-
         $count = $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b'), ('c')");
 
         $this->assertSame(3, $count);
@@ -72,6 +69,7 @@ final class DirectQueryInsertTest extends TestCase
         $this->assertSame($ids, array_map(static fn (array $entry): string => (string) $entry['object_id'], $entries));
         $this->assertSame(['a', 'b', 'c'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $entries));
         $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
+        $this->assertSame($this->lastInsertIdOf($ids), (string) $this->connection()->lastInsertId(), 'The identifier the database gives without the audit.');
     }
 
     /**
@@ -80,8 +78,8 @@ final class DirectQueryInsertTest extends TestCase
     public function testTheIdentifiersApartByTheIncrement(): void
     {
         $connection = $this->connection();
-        if ($this->hasInsertReturning() || !$this->readsMultipleRows()) {
-            $this->markTestSkipped('MySQL with innodb_autoinc_lock_mode 0 or 1.');
+        if ($this->hasInsertReturning()) {
+            $this->markTestSkipped('MySQL.');
         }
 
         $connection->executeStatement('SET SESSION auto_increment_increment = 3');
@@ -104,8 +102,8 @@ final class DirectQueryInsertTest extends TestCase
     public function testRowsThatCannotBeReadBackAreRefused(): void
     {
         $connection = $this->connection();
-        if ($this->hasInsertReturning() || !$this->readsMultipleRows()) {
-            $this->markTestSkipped('MySQL with innodb_autoinc_lock_mode 0 or 1.');
+        if ($this->hasInsertReturning()) {
+            $this->markTestSkipped('MySQL.');
         }
 
         // the increment is read once per connection
@@ -152,13 +150,44 @@ final class DirectQueryInsertTest extends TestCase
     public function testATrailingSemicolon(): void
     {
         $this->assertSame(1, $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('semicolon');  "));
-        $this->assertSame(['semicolon'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries()));
+        $this->assertSame(1, $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('comment -- in a string') -- a comment"));
+        $titles = ['semicolon', 'comment -- in a string'];
+        if ($this->hasInsertReturning()) {
+            // MySQL runs a comment after the semicolon as a second statement: no identifier is read back
+            $this->assertSame(1, $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('comment'); -- a comment\n/* and another */"));
+            $titles[] = 'comment';
+        }
+
+        $this->assertSame($titles, array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries()));
+    }
+
+    /**
+     * A listener of the audit events runs while the entries are written at the commit: its statements are direct
+     * queries too.
+     */
+    public function testADirectQueryOfAListenerOfTheAuditEvents(): void
+    {
+        $connection = $this->connection();
+        $done = false;
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(LifecycleEvent::class, static function () use ($connection, &$done): void {
+            if (!$done) {
+                $done = true;
+                $connection->executeStatement("UPDATE tag SET title = 'by the listener' WHERE title = 'listened'");
+            }
+        });
+
+        $connection->executeStatement("INSERT INTO tag (title) VALUES ('listened')");
+
+        $entries = $this->newEntries();
+        $this->assertSame(['insert', 'update'], array_column($entries, 'type'));
+        $this->assertTrue($entries[1]['diffs']['direct']);
+        $this->assertSame('by the listener', $entries[1]['diffs']['changes']['title']['new']);
     }
 
     public function testAnInsertSelectIsAudited(): void
     {
         $sql = 'INSERT INTO tag (title) SELECT title FROM post WHERE id <= 2';
-        if (!$this->readsMultipleRows()) {
+        if (!$this->readsSelectedRows()) {
             $this->expectRefusal('not consecutive', fn (): int|string => $this->connection()->executeStatement($sql));
 
             return;
@@ -309,6 +338,17 @@ final class DirectQueryInsertTest extends TestCase
         $this->assertCount(1, $this->logs);
         $this->assertSame(2, $this->logs[0][1]['rows']);
         $this->assertSame(DirectQueryOutcome::NotAudited, $events[0]->outcome);
+
+        if (!$this->hasInsertReturning()) {
+            return;
+        }
+
+        // counted once it has run: the identifier the database gives, read past the rows kept for the entries
+        $this->connection()->executeStatement('INSERT INTO tag (title) SELECT title FROM post');
+        $ids = array_map(strval(...), $this->connection()->fetchFirstColumn('SELECT id FROM tag WHERE title IN (SELECT title FROM post) ORDER BY id'));
+        $this->assertGreaterThan(1, \count($ids));
+        $this->assertSame($this->lastInsertIdOf($ids), (string) $this->connection()->lastInsertId());
+        $this->assertSame([], $this->newEntries());
     }
 
     public function testTheEntriesOfARolledBackTransactionAreNotWritten(): void
@@ -387,9 +427,10 @@ final class DirectQueryInsertTest extends TestCase
     }
 
     /**
-     * Whether several rows of an INSERT can be read back: with INSERT … RETURNING, or innodb_autoinc_lock_mode 0 or 1.
+     * Whether the rows of an INSERT … SELECT can be read back: with INSERT … RETURNING, or innodb_autoinc_lock_mode 0 or
+     * 1.
      */
-    private function readsMultipleRows(): bool
+    private function readsSelectedRows(): bool
     {
         return $this->hasInsertReturning() || 2 !== (int) $this->connection()->fetchOne('SELECT @@innodb_autoinc_lock_mode');
     }
@@ -399,6 +440,17 @@ final class DirectQueryInsertTest extends TestCase
         $platform = $this->connection()->getDatabasePlatform();
 
         return !$platform instanceof AbstractMySQLPlatform || $platform instanceof MariaDBPlatform;
+    }
+
+    /**
+     * The identifier the database gives for the rows of a statement: the first one on MySQL and MariaDB, the last one
+     * elsewhere.
+     *
+     * @param list<string> $ids
+     */
+    private function lastInsertIdOf(array $ids): string
+    {
+        return $this->connection()->getDatabasePlatform() instanceof AbstractMySQLPlatform ? $ids[0] : $ids[\count($ids) - 1];
     }
 
     private function maxTagId(): int
