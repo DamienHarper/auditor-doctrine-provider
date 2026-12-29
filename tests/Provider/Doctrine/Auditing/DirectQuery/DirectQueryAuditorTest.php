@@ -1,0 +1,202 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
+
+use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorDriver;
+use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorMiddleware;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditor;
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Provider\Doctrine\DoctrineProvider;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
+use Doctrine\DBAL\Configuration as DbalConfiguration;
+use Doctrine\DBAL\Driver;
+use Doctrine\DBAL\DriverManager;
+use Doctrine\ORM\EntityManagerInterface;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
+
+/**
+ * @internal
+ */
+#[Small]
+final class DirectQueryAuditorTest extends TestCase
+{
+    use BlogSchemaSetupTrait;
+
+    /** @var list<array{string, string, array<string, mixed>}> */
+    private array $logs = [];
+
+    public function testADqlUpdateIsReported(): void
+    {
+        $this->entityManager()->createQuery('UPDATE '.Post::class.' p SET p.title = :title WHERE p.id = :id')
+            ->setParameter('title', 'Changed')
+            ->setParameter('id', 1)
+            ->execute()
+        ;
+
+        $this->assertCount(1, $this->logs);
+        [$level, $message, $context] = $this->logs[0];
+        $this->assertSame('warning', $level);
+        $this->assertSame('A direct {type} statement on "{table}" changes {entities} outside of a flush: its changes are not audited.', $message);
+        $this->assertSame('UPDATE', $context['type']);
+        $this->assertSame('post', $context['table']);
+        $this->assertSame(Post::class, $context['entities']);
+        $this->assertStringStartsWith('UPDATE post SET', $context['sql']);
+    }
+
+    public function testADqlDeleteIsReported(): void
+    {
+        // the table name of Comment is quoted in its mapping
+        $this->entityManager()->createQuery('DELETE FROM '.Comment::class.' c WHERE c.id = 1')->execute();
+
+        $this->assertCount(1, $this->logs);
+        $this->assertSame('DELETE', $this->logs[0][2]['type']);
+        $this->assertSame('comment', $this->logs[0][2]['table']);
+        $this->assertSame(Comment::class, $this->logs[0][2]['entities']);
+    }
+
+    public function testSqlRunOnTheConnectionIsReported(): void
+    {
+        $connection = $this->entityManager()->getConnection();
+        $comment = $connection->quoteSingleIdentifier('comment');
+
+        // prepared, with parameters
+        $connection->executeStatement('DELETE FROM '.$comment.' WHERE id = ?', [1]);
+
+        // run as is, without parameters (exec())
+        $connection->executeStatement("UPDATE author SET fullname = 'x' WHERE id = 1");
+
+        // run as a query (query())
+        $connection->executeQuery("UPDATE author SET fullname = 'y' WHERE id = 1");
+
+        // a statement whose condition is not read
+        $connection->executeStatement('DELETE FROM '.$comment);
+
+        $this->assertSame(['comment', 'author', 'author', 'comment'], array_map(static fn (array $log): string => $log[2]['table'], $this->logs));
+        $this->assertSame(Author::class, $this->logs[1][2]['entities']);
+    }
+
+    public function testTheStatementsOfAFlushAreNotReported(): void
+    {
+        $entityManager = $this->entityManager();
+        $post = $entityManager->find(Post::class, 1);
+        $this->assertInstanceOf(Post::class, $post);
+
+        $post->setTitle('Changed by the unit of work');
+        $entityManager->flush();
+
+        $entityManager->remove($post);
+        $entityManager->flush();
+
+        $this->assertSame([], $this->logs);
+    }
+
+    public function testOtherStatementsAreNotReported(): void
+    {
+        $connection = $this->entityManager()->getConnection();
+        $connection->executeQuery('SELECT * FROM post');
+        $connection->executeStatement("INSERT INTO tag (title) VALUES ('new')");
+
+        // the audit tables are no table of an audited entity
+        $connection->executeStatement('DELETE FROM post_audit WHERE id = 0');
+
+        $this->assertSame([], $this->logs);
+    }
+
+    public function testTheStatementsOfEntitiesNotAuditedAreNotReported(): void
+    {
+        $this->provider->getConfiguration()->disableAuditFor(Post::class);
+        $this->entityManager()->getConnection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 1");
+        $this->assertSame([], $this->logs, 'An entity whose auditing is disabled.');
+
+        $this->provider->getConfiguration()->enableAuditFor(Post::class);
+        $this->provider->getAuditor()->getConfiguration()->disable();
+        $this->entityManager()->getConnection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 2");
+        $this->assertSame([], $this->logs, 'Auditing disabled.');
+    }
+
+    public function testNothingIsWatchedWithTheDefaultMode(): void
+    {
+        $this->assertSame(Configuration::DIRECT_QUERIES_IGNORE, $this->createProviderConfiguration()->getDirectQueries());
+
+        // a provider built again for the connection, with the default option, stops the watching
+        $provider = new DoctrineProvider($this->createProviderConfiguration());
+        $provider->registerAuditingService($this->provider->getAuditingServiceForEntity(Post::class));
+
+        $this->entityManager()->getConnection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 1");
+
+        $this->assertSame([], $this->logs);
+        $this->assertNull($this->auditorDriver()->getDirectQueryAuditor());
+    }
+
+    public function testTheLoaderRunsOnceAtTheFirstWritingStatement(): void
+    {
+        $calls = 0;
+        $configuration = new DbalConfiguration();
+        $configuration->setMiddlewares([new AuditorMiddleware(static function () use (&$calls): void {
+            ++$calls;
+        })]);
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+
+        $connection->executeStatement('CREATE TABLE t (id INTEGER)');
+        $connection->executeQuery('SELECT * FROM t');
+        $this->assertSame(0, $calls, 'Only a statement that may write runs it.');
+
+        $connection->executeStatement('UPDATE t SET id = 2');
+        $connection->executeStatement('DELETE FROM t');
+        $this->assertSame(1, $calls);
+    }
+
+    public function testTheLoaderIsForgottenOnceTheConnectionIsWatched(): void
+    {
+        $driver = new AuditorDriver($this->createStub(Driver::class), static function (): never {
+            self::fail('The loader is not run once an auditor watches the connection.');
+        });
+
+        $auditor = new DirectQueryAuditor($this->provider);
+        $driver->watchDirectQueries($auditor);
+
+        $this->assertSame($auditor, $driver->getDirectQueryAuditor());
+    }
+
+    private function createAndInitDoctrineProvider(): void
+    {
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration([
+            'direct_queries' => Configuration::DIRECT_QUERIES_WARN,
+        ]));
+
+        $this->provider->setLogger(new class($this->logs) extends AbstractLogger {
+            /**
+             * @param list<array{string, string, array<string, mixed>}> $logs
+             */
+            public function __construct(private array &$logs) {}
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                $this->logs[] = [(string) $level, (string) $message, $context];
+            }
+        });
+    }
+
+    private function entityManager(): EntityManagerInterface
+    {
+        // the seeding runs no direct statement
+        $this->assertSame([], $this->logs);
+
+        return $this->provider->getAuditingServiceForEntity(Post::class)->getEntityManager();
+    }
+
+    private function auditorDriver(): AuditorDriver
+    {
+        $driver = $this->provider->getDoctrineSubscriber()->getWrappedDriver($this->entityManager()->getConnection()->getDriver());
+        $this->assertInstanceOf(AuditorDriver::class, $driver);
+
+        return $driver;
+    }
+}

@@ -63,6 +63,7 @@ $configuration = new Configuration([
 | `batch_size` | `int\|string` | `'auto'` | Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert)) |
 | `skip_disabled_entities` | `bool` | `false` | No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities)) |
 | `compression` | `bool` | `false` | Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression)) |
+| `direct_queries` | `mixed` | `'ignore'` | What is done with the `UPDATE` and `DELETE` statements run outside of a flush on the tables of the audited entities: `'ignore'` or `'warn'` (a warning is logged) (see [Direct Queries](direct-queries.md)) |
 | `ignored_columns_resolver` | `null\|callable` | `null` | Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object)) |
 | `root_resolver` | `null\|callable` | `null` | Callable returning extra audit roots of an entity object (see [Histories](../../querying/history.md#-declaring-roots)) |
 | `entity_label_resolver` | `null\|callable` | `null` | Callable building the label of an entity written in the diffs (see [Entity labels](../../querying/history.md#-entity-labels)) |

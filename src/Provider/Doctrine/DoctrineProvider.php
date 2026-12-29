@@ -14,6 +14,8 @@ use DH\Auditor\Provider\AbstractProvider;
 use DH\Auditor\Provider\ConfigurationInterface;
 use DH\Auditor\Provider\Doctrine\Auditing\Attribute\AttributeLoader;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditInsertBuffer;
+use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorDriver;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditor;
 use DH\Auditor\Provider\Doctrine\Auditing\Event\DoctrineSubscriber;
 use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
 use DH\Auditor\Provider\Doctrine\Auditing\Integrity\KnownHeads;
@@ -70,6 +72,8 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
      * Whether registerAuditingService() attaches the Doctrine listeners to the event manager of the entity manager.
      */
     private bool $attachesListeners = true;
+
+    private ?DirectQueryAuditor $directQueryAuditor = null;
 
     private ?ContainerInterface $diffLabelResolverLocator = null;
 
@@ -166,12 +170,16 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     {
         parent::registerAuditingService($service);
 
+        \assert($service instanceof AuditingService);    // helps PHPStan
+        $entityManager = $service->getEntityManager();
+
+        // UPDATE and DELETE statements run outside of a flush (`direct_queries` option), watched by the DBAL
+        // middleware: the listeners of the flush are not involved, the bundle leaving them to the container
+        $this->watchDirectQueries($entityManager);
+
         if (!$this->attachesListeners) {
             return $this;
         }
-
-        \assert($service instanceof AuditingService);    // helps PHPStan
-        $entityManager = $service->getEntityManager();
         $evm = $entityManager->getEventManager();
 
         // Register audit listeners
@@ -226,6 +234,14 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     }
 
     /**
+     * The auditor of the UPDATE and DELETE statements run outside of a flush (`direct_queries` option).
+     */
+    public function getDirectQueryAuditor(): DirectQueryAuditor
+    {
+        return $this->directQueryAuditor ??= new DirectQueryAuditor($this);
+    }
+
+    /**
      * Resets the provider state for long-running processes (e.g. Symfony Messenger workers).
      *
      * Clears cached prepared statements that may reference stale database connections
@@ -239,6 +255,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         $this->knownHeads->clear();
 
         $this->doctrineSubscriber?->reset();
+        $this->directQueryAuditor?->reset();
     }
 
     public function isStorageMapperRequired(): bool
@@ -757,6 +774,20 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         $this->configuration->setEntities($merged);
 
         return $this;
+    }
+
+    /**
+     * Has the DBAL middleware of the connection of $entityManager report the UPDATE and DELETE statements run outside
+     * of a flush, unless the `direct_queries` option is "ignore" (the default).
+     */
+    private function watchDirectQueries(EntityManagerInterface $entityManager): void
+    {
+        \assert($this->configuration instanceof Configuration);   // helps PHPStan
+        $driver = $this->getDoctrineSubscriber()->getWrappedDriver($entityManager->getConnection()->getDriver());
+        if ($driver instanceof AuditorDriver) {
+            // a provider built again for the same connection (tests, workers) replaces the previous one
+            $driver->watchDirectQueries(Configuration::DIRECT_QUERIES_IGNORE === $this->configuration->getDirectQueries() ? null : $this->getDirectQueryAuditor());
+        }
     }
 
     /**

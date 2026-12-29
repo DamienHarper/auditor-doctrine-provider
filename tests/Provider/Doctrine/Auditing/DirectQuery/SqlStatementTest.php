@@ -1,0 +1,181 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
+
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\SqlStatement;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * @internal
+ */
+#[Small]
+final class SqlStatementTest extends TestCase
+{
+    #[DataProvider('provideMayWriteCases')]
+    public function testMayWrite(string $sql, bool $expected): void
+    {
+        $this->assertSame($expected, SqlStatement::mayWrite($sql));
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function provideMayWriteCases(): iterable
+    {
+        yield 'update' => ['UPDATE post SET title = ?', true];
+
+        yield 'delete, lowercase' => ['delete from post', true];
+
+        yield 'truncate' => ['TRUNCATE post', true];
+
+        yield 'cte' => ['WITH c AS (SELECT 1) DELETE FROM post', true];
+
+        yield 'after spaces and comments' => ["  -- a comment\n /* another */ UPDATE post SET title = ?", true];
+
+        yield 'select' => ['SELECT * FROM post', false];
+
+        yield 'insert' => ['INSERT INTO post VALUES (1)', false];
+
+        yield 'savepoint' => ['SAVEPOINT DOCTRINE_2', false];
+
+        yield 'comment only' => ['-- UPDATE', false];
+    }
+
+    public function testUpdateOfDql(): void
+    {
+        // as written by the SqlWalker of the ORM: no alias, columns qualified by the table name
+        $statement = SqlStatement::parse("UPDATE post SET title = ?, body = 'a ? b' WHERE post.id = ? AND post.author_id IN (SELECT id FROM author WHERE fullname = ?)", false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(SqlStatement::UPDATE, $statement->kind);
+        $this->assertSame('post', $statement->table);
+        $this->assertSame(['post'], $statement->tables);
+        $this->assertSame('post', $statement->tableSql);
+        $this->assertNull($statement->alias);
+        $this->assertSame('post.id = ? AND post.author_id IN (SELECT id FROM author WHERE fullname = ?)', $statement->where);
+        $this->assertSame([2, 3], $statement->whereParameters, 'The "?" of a string literal is no parameter.');
+        $this->assertNull($statement->tail);
+        $this->assertSame(['title', 'body'], $statement->assignedColumns);
+        $this->assertNull($statement->unsupported);
+    }
+
+    public function testUpdateWithAliasSchemaAndTail(): void
+    {
+        $statement = SqlStatement::parse('update `blog`.`Post` p set p.title = :title where p.id > :id order by p.id limit 5', true);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame('blog.post', $statement->table);
+        $this->assertSame('`blog`.`Post`', $statement->tableSql);
+        $this->assertSame('p', $statement->alias);
+        $this->assertSame('p.id > :id', $statement->where);
+        $this->assertSame('order by p.id limit 5', $statement->tail);
+        $this->assertSame(['id'], $statement->whereParameters);
+        $this->assertSame(['title'], $statement->assignedColumns, 'The qualifier of an assigned column is left out.');
+    }
+
+    public function testDelete(): void
+    {
+        $statement = SqlStatement::parse('DELETE FROM post WHERE id = ?', false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(SqlStatement::DELETE, $statement->kind);
+        $this->assertSame('post', $statement->table);
+        $this->assertSame('id = ?', $statement->where);
+        $this->assertSame([1], $statement->whereParameters);
+        $this->assertNull($statement->unsupported);
+    }
+
+    public function testDeleteWithoutCondition(): void
+    {
+        $statement = SqlStatement::parse('DELETE FROM post', false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertNull($statement->where);
+        $this->assertNull($statement->unsupported);
+    }
+
+    public function testCommentsQuotedNamesAndReturning(): void
+    {
+        $statement = SqlStatement::parse("/* c */ -- x\n UPDATE ONLY \"Post\" SET \"Title\" = $1::text WHERE id = ? RETURNING *", false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame('post', $statement->table);
+        $this->assertSame('"Post"', $statement->tableSql);
+        $this->assertSame(['title'], $statement->assignedColumns);
+        $this->assertSame('id = ?', $statement->where);
+        $this->assertSame([1], $statement->whereParameters, 'A "::" cast is no named parameter.');
+        $this->assertNull($statement->tail, 'RETURNING is left out.');
+    }
+
+    public function testBackslashEscapes(): void
+    {
+        // MySQL: the quote after the backslash does not end the literal, so the "?" is inside it
+        $statement = SqlStatement::parse("UPDATE post SET title = 'it\\'s ?' WHERE id = ?", true);
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame([1], $statement->whereParameters);
+    }
+
+    /**
+     * @param list<string> $tables
+     */
+    #[DataProvider('provideUnsupportedStatementsCases')]
+    public function testUnsupportedStatements(string $sql, string $kind, array $tables): void
+    {
+        $statement = SqlStatement::parse($sql, true);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame($kind, $statement->kind);
+        $this->assertNotNull($statement->unsupported);
+        foreach ($tables as $table) {
+            $this->assertContains($table, $statement->tables);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string, SqlStatement::DELETE|SqlStatement::UPDATE, list<string>}>
+     */
+    public static function provideUnsupportedStatementsCases(): iterable
+    {
+        yield 'several tables deleted' => ['DELETE p FROM post p JOIN author a ON a.id = p.author_id WHERE a.fullname = ?', SqlStatement::DELETE, ['post', 'author']];
+
+        yield 'join' => ["UPDATE post p JOIN author a ON a.id = p.author_id SET p.title = 'x'", SqlStatement::UPDATE, ['post', 'author']];
+
+        yield 'update from' => ['UPDATE post SET title = author.fullname FROM author WHERE author.id = post.author_id', SqlStatement::UPDATE, ['post']];
+
+        yield 'delete using' => ['DELETE FROM post USING author WHERE author.id = post.author_id', SqlStatement::DELETE, ['post']];
+
+        yield 'cte' => ["WITH c AS (SELECT id FROM post) UPDATE post SET title = 'x' WHERE id IN (SELECT id FROM c)", SqlStatement::UPDATE, ['post', 'c']];
+
+        yield 'truncate' => ['TRUNCATE TABLE post', SqlStatement::DELETE, ['post']];
+
+        yield 'several statements' => ["UPDATE post SET title = 'x'; DELETE FROM author", SqlStatement::UPDATE, ['post', 'author']];
+
+        yield 'row assignment' => ['UPDATE OR IGNORE post SET (title, body) = (?, ?)', SqlStatement::UPDATE, ['post']];
+    }
+
+    public function testAnUpdateFromWritesToItsTableOnly(): void
+    {
+        $statement = SqlStatement::parse('UPDATE author SET fullname = post.title FROM post WHERE post.author_id = author.id', false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(['author'], $statement->tables, 'The table only read is not one written to.');
+    }
+
+    public function testOtherStatements(): void
+    {
+        $this->assertNull(SqlStatement::parse('SELECT * FROM post', false));
+        $this->assertNull(SqlStatement::parse('INSERT INTO post VALUES (1)', false));
+        $this->assertNull(SqlStatement::parse('', false));
+    }
+
+    public function testNormalize(): void
+    {
+        $this->assertSame('post', SqlStatement::normalize('`Post`'));
+        $this->assertSame('blog.post', SqlStatement::normalize('"Blog"."Post"'));
+        $this->assertSame('blog.post', SqlStatement::normalize('[blog].[post]'));
+    }
+}

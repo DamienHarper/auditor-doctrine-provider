@@ -94,7 +94,7 @@ flowchart TB
 > [!CAUTION]
 > Important limitations to be aware of:
 
-1. **DQL and raw SQL are not tracked** — `UPDATE` or `DELETE` queries executed via DQL (`$em->createQuery(...)`) or raw DBAL bypass the ORM's UnitOfWork and will not be audited. Always use `EntityManager::persist()` and `flush()`.
+1. **DQL and raw SQL are not tracked** — `UPDATE` or `DELETE` queries executed via DQL (`$em->createQuery(...)`) or raw DBAL bypass the ORM's UnitOfWork and will not be audited. Always use `EntityManager::persist()` and `flush()`. The [`direct_queries`](direct-queries.md) option reports them with a warning.
 2. **Composite primary keys** — Not supported for auditing; each entity should have a single primary key. An entity with a composite primary key can still be the target of an association of an audited entity: its identifier is then stored flattened, field names and values joined with `-` (e.g. `"pkName": "article-tag"`, `"article-tag": "12-7"`).
 
 ## 📚 Sections
@@ -104,6 +104,7 @@ flowchart TB
 - [Services](services.md) — AuditingService and StorageService
 - [Schema Management](schema.md) — Audit table management
 - [Multi-Database](multi-database.md) — Store audits in a separate database
+- [Direct queries](direct-queries.md) — `UPDATE` and `DELETE` statements run outside of a flush
 - [Performance](performance.md) — Flush benchmarks and schema v2 migration duration
 
 ## 🚀 Basic Usage

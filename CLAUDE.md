@@ -117,6 +117,8 @@ updated by hand.
 
 The DBAL `AuditorMiddleware` must be configured on the connection, otherwise nothing is written (the test `ConnectionTrait` does it).
 
+Direct queries (`direct_queries` option, `docs/providers/doctrine/direct-queries.md`): `AuditorConnection::prepare()` / `query()` / `exec()` hand the UPDATE, DELETE and TRUNCATE statements to the `DirectQueryAuditor` (`Auditing/DirectQuery/`) that `registerAuditingService()` attaches to the `AuditorDriver` (also with `disableListenerAttachment()`; null with `'ignore'`, so nothing is looked at), unless a frame of `Doctrine\ORM\Persisters\` is in the call stack (a flush); `SqlStatement` is a tokenizer, not a parser (table, alias, WHERE and its parameters, ORDER BY / LIMIT, assigned columns; other shapes marked `unsupported` with the tables they may write to); `AuditorStatement` keeps the bound values. The optional loader closure of `AuditorMiddleware` runs once at the first statement that may write, so that a container builds the provider then (the bundle).
+
 ### Generated documentation
 
 `tests/Provider/Doctrine/Docs/` rewrites the blocks of `docs/` between `<!-- reference:… -->` and `<!-- /reference -->`: the options table of `docs/providers/doctrine/configuration.md` (from `Configuration::configureOptions()`, descriptions in `setInfo()`, Markdown with links to the sections of the page; a lazy or nested default is refused) and the arguments and options of each command in `docs/commands.md` (from the command definitions). Run `composer docs:reference` after changing an option or a command: `DocsReferenceTest` fails otherwise.
@@ -129,7 +131,8 @@ The DBAL `AuditorMiddleware` must be configured on the connection, otherwise not
 | `Configuration` | `Configuration.php` | Entities, table prefix/suffix, ignored columns, storage mapper, viewer |
 | `DoctrineSubscriber` | `Auditing/Event/DoctrineSubscriber.php` | `onFlush` / `postFlush` entry point |
 | `TransactionHydrator` / `TransactionProcessor` | `Auditing/Transaction/` | Changesets → entries → audit rows |
-| `AuditorMiddleware` / `AuditorDriver` / `AuditorConnection` | `Auditing/DBAL/Middleware/` | Write the audits at commit |
+| `AuditorMiddleware` / `AuditorDriver` / `AuditorConnection` | `Auditing/DBAL/Middleware/` | Write the audits at commit, hand the direct queries to the `DirectQueryAuditor` |
+| `DirectQueryAuditor` / `SqlStatement` / `DirectWrite` | `Auditing/DirectQuery/` | `UPDATE` / `DELETE` run outside of a flush on audited tables (`direct_queries`) |
 | `AttributeLoader` | `Auditing/Attribute/AttributeLoader.php` | Reads `#[Auditable]`, `#[Ignore]`, `#[Security]`, `#[DiffLabel]`, `#[Mask]` (not on identifiers nor collections; applied by `AuditTrait` through the core `Masker`, keyed with `mask_secret`) |
 | `ObsoleteAttributeFinder` | `Auditing/Attribute/ObsoleteAttributeFinder.php` | Entities still marked with the attributes of auditor 3.x or provider 1.x, which PHP ignores (classes gone): `audit:schema:migrate` refuses to start, `audit:schema:update` warns |
 | `SchemaManager` | `Persistence/Schema/SchemaManager.php` | Creates and updates the audit tables |
