@@ -98,6 +98,60 @@ final class SqlStatementTest extends TestCase
         $this->assertNull($statement->unsupported);
     }
 
+    public function testDeleteWithTailAndSubquery(): void
+    {
+        $statement = SqlStatement::parse('DELETE FROM post WHERE id IN (SELECT id FROM post WHERE title = ?) ORDER BY id LIMIT 5;', true);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame('id IN (SELECT id FROM post WHERE title = ?)', $statement->where, 'The WHERE of a subquery is not the one of the statement.');
+        $this->assertSame('ORDER BY id LIMIT 5', $statement->tail, 'The final ";" is left out.');
+        $this->assertSame([1], $statement->whereParameters);
+        $this->assertNull($statement->unsupported);
+    }
+
+    public function testUpdateWithAliasAndFinalSemicolon(): void
+    {
+        $statement = SqlStatement::parse('UPDATE post AS p SET p.title = COALESCE(p.body, ?), p.body = ? WHERE p.id = ?;', false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame('p', $statement->alias);
+        $this->assertSame(['title', 'body'], $statement->assignedColumns, 'The "," of a function call separates no assignment.');
+        $this->assertSame('p.id = ?', $statement->where);
+        $this->assertSame([3], $statement->whereParameters);
+        $this->assertNull($statement->unsupported);
+    }
+
+    /**
+     * @param list<string> $tables
+     */
+    #[DataProvider('provideStatementsThatCannotBeReadCases')]
+    public function testStatementsThatCannotBeRead(string $sql, string $reason, array $tables): void
+    {
+        $statement = SqlStatement::parse($sql, false);
+
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame($reason, $statement->unsupported);
+        $this->assertSame($tables, $statement->tables);
+    }
+
+    /**
+     * @return iterable<string, array{string, string, list<string>}>
+     */
+    public static function provideStatementsThatCannotBeReadCases(): iterable
+    {
+        yield 'update without table' => ['UPDATE SET title = ?', 'its table could not be read', []];
+
+        yield 'delete without table' => ['DELETE FROM WHERE id = ?', 'its table could not be read', []];
+
+        yield 'empty where of an update' => ['UPDATE post SET title = ? WHERE', 'its WHERE clause is empty', ['post']];
+
+        yield 'empty where of a delete' => ['DELETE FROM post WHERE LIMIT 5', 'its WHERE clause is empty', ['post']];
+
+        yield 'several deletes' => ['DELETE FROM post WHERE id = ?; DELETE FROM author', 'it holds several statements', ['post', 'author']];
+
+        yield 'tables of a list' => ['DELETE p, a FROM post p, author a WHERE a.id = p.author_id', 'it deletes from several tables', ['p', 'a', 'author', 'post']];
+    }
+
     public function testCommentsQuotedNamesAndReturning(): void
     {
         $statement = SqlStatement::parse("/* c */ -- x\n UPDATE ONLY \"Post\" SET \"Title\" = $1::text WHERE id = ? RETURNING *", false);
