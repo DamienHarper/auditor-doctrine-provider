@@ -111,14 +111,16 @@ tables and creates the tables of the chain heads, the checkpoints and the verifi
 
 ## ⬆️ Upgrading to 2.4
 
-2.4 needs no schema change.
+2.4 needs `damienharper/auditor` 5.4 and no schema change.
 
-- **Symfony 7.4 (LTS)** is supported, with `damienharper/auditor` 5.4 or later.
+- **Symfony 7.4 (LTS)** is supported.
 - **Migration from auditor 3.x**: `audit:schema:migrate` converts its tables directly, which have no `extra_data` column.
 - **Attributes of a previous version**: `audit:schema:migrate` refuses to start while an entity still has the ones of
   auditor 3.x or of 1.x, which PHP ignores, and `audit:schema:update` warns about them. If the warning appears after this
   update, the entities it names are not audited as you expect: see
   [`audit:schema:migrate`](../commands.md#before-it-migrates).
+- `blame_origin` and `BlameOriginFilter` take `BlameOrigin::Agent`: the changes made by the tools of AI agents, written
+  in a `BlameContext::agent()` context.
 
 ## 📋 Version Support
 

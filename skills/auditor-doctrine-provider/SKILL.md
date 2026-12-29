@@ -22,7 +22,7 @@ configuration. Read the bundle docs; this skill then still applies to attributes
 
 | Provider | auditor (core) | PHP | doctrine/dbal | doctrine/orm | Symfony components |
 |---|---|---|---|---|---|
-| 2.x (current) | ^5.3 | >= 8.4 | ^4.6 | ^3.7 | ^7.4 (since 2.4) or ^8.1 (`symfony/cache`, `symfony/lock`) |
+| 2.x (current) | ^5.4 | >= 8.4 | ^4.6 | ^3.7 | ^7.4 (since 2.4) or ^8.1 (`symfony/cache`, `symfony/lock`) |
 | 1.x (bug and security fixes) | ^4.1 | >= 8.4 | ^4.3 | ^3.2 | ^8.1 (`symfony/cache`, `symfony/lock`) |
 
 2.x writes **schema v2** audit tables; tables created by 1.x must be migrated (see "Migrating from 1.x").
@@ -251,7 +251,7 @@ $query = $reader->createQuery(Post::class, [
     'blame_id' => '7',            // 'user_id' is an alias
     'transaction_id' => null,
     'changed_field' => 'title',   // string|list, needs native JSON + v2 table
-    'blame_origin' => null,       // 'http'|'console'|'messenger'|'system'
+    'blame_origin' => null,       // 'http'|'console'|'messenger'|'agent'|'system'
     'page' => 1, 'page_size' => 50, // page_size null = no limit
 ]);
 $query->addFilter(new DateRangeFilter(Query::CREATED_AT, new \DateTimeImmutable('-30 days'), null));
