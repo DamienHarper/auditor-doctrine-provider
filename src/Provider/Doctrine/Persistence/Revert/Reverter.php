@@ -290,7 +290,7 @@ final readonly class Reverter implements ReverterInterface
 
         $entityManager = reset($entityManagers);
 
-        return new EntityManager($entityManager->getConnection(), $entityManager->getConfiguration(), $entityManager->getEventManager());
+        return new EntityManager($entityManager->getConnection(), $entityManager->getConfiguration(), new RevertEventManager($entityManager->getEventManager()));
     }
 
     /**
@@ -323,12 +323,22 @@ final readonly class Reverter implements ReverterInterface
 
         $deletions = array_values(array_filter($plan->operations, static fn (RevertOperation $operation): bool => OperationKind::Delete === $operation->kind));
         // the flush finds the order of the deletions, unless entities refer to each other
-        $emptied = new OperationSorter($store)->deletions(
+        [, $emptied, $locked] = new OperationSorter($store)->deletions(
             $deletions,
             static fn (Reference $object, string $name): bool => self::isEmptiable($entityManager->getClassMetadata($object->class), $name),
             static fn (Reference $object, string $name): bool => 'set null' === mb_strtolower((string) self::joinColumn($entityManager->getClassMetadata($object->class), $name)?->onDelete),
-        )[1];
-        $plan = new RevertPlan($plan->transactionIds, [...$emptied, ...$plan->operations], [], $plan->notices);
+        );
+        $plan = new RevertPlan($plan->transactionIds, [...$emptied, ...$plan->operations], array_map(
+            static fn (array $reference): Obstacle => new Obstacle(ObstacleKind::Referenced, $reference[0]->object, \sprintf('%s (%s): it is deleted with an object that refers to it too, and this reference cannot be emptied.', $reference[0]->object, $reference[1]), $reference[1]),
+            $locked,
+        ), $plan->notices);
+        if ([] !== $plan->obstacles) {
+            return $plan;
+        }
+
+        $eventManager = $entityManager->getEventManager();
+        \assert($eventManager instanceof RevertEventManager);
+        $eventManager->isCheck = [] !== $emptied && !$flush instanceof \Closure;
 
         $notices = [];
         $created = [];
@@ -412,7 +422,7 @@ final readonly class Reverter implements ReverterInterface
     }
 
     /**
-     * Whether the property of an association takes null, once written.
+     * Whether the property of an association can be written again (Doctrine empties the ones that refuse null).
      *
      * @param ClassMetadata<object> $meta
      */
@@ -420,7 +430,7 @@ final readonly class Reverter implements ReverterInterface
     {
         $property = $meta->getPropertyAccessor($name)?->getUnderlyingReflector();
 
-        return $property instanceof \ReflectionProperty && !$property->isReadOnly() && false !== $property->getType()?->allowsNull();
+        return $property instanceof \ReflectionProperty && !$property->isReadOnly();
     }
 
     /**

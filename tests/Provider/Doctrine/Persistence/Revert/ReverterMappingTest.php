@@ -22,6 +22,8 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Animal
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\Joined\Cat;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Car;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Inheritance\SingleTable\Vehicle;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Box;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\BoxItem;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Card;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\Cart;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Revert\CartLine;
@@ -517,7 +519,36 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame([1, 2], [$this->entityManager()->getRepository(Cart::class)->count(), $this->entityManager()->getRepository(CartLine::class)->count()]);
     }
 
-    public function testAPlanThatIsRefusedTellsNothingToTheListeners(): void
+    /**
+     * None of the references can be emptied, or only the one that the property refuses to empty.
+     *
+     * @param list<string> $obstacles
+     */
+    #[TestWith([true, ['item']])]
+    #[TestWith([false, []])]
+    public function testABoxThatNeedsItsItem(bool $isReadOnly, array $obstacles): void
+    {
+        $box = new Box();
+        $box->item = new BoxItem($isReadOnly ? $box : null);
+        if (!$isReadOnly) {
+            $box->item->holder = $box;
+        }
+
+        $transaction = $this->flush(function () use ($box): void {
+            $this->entityManager()->persist($box->item);
+            $this->entityManager()->persist($box);
+        }, Box::class);
+
+        $plan = new Reverter($this->provider)->plan($transaction);
+
+        $this->assertSame($obstacles, array_column($plan->obstacles, 'field'));
+        if ([] === $obstacles) {
+            new Reverter($this->provider)->revert($transaction);
+            $this->assertSame(0, $this->entityManager()->getRepository(Box::class)->count());
+        }
+    }
+
+    public function testTheListenersOfAPlanWrittenByTwoFlushes(): void
     {
         $cart = new Cart();
         $cart->last = new CartLine($cart);
@@ -525,13 +556,21 @@ final class ReverterMappingTest extends TestCase
             $this->entityManager()->persist($cart);
             $this->entityManager()->persist($cart->last);
         }, Cart::class);
-        $count = 0;
-        $this->entityManager()->getEventManager()->addEventListener(Events::postFlush, new class($count) {
-            public function __construct(public int &$count) {}
+        $events = [];
+        $this->entityManager()->getEventManager()->addEventListener([Events::preRemove, Events::postFlush], new class($events) {
+            /**
+             * @param list<string> $events
+             */
+            public function __construct(public array &$events) {}
+
+            public function preRemove(): void
+            {
+                $this->events[] = 'remove';
+            }
 
             public function postFlush(): void
             {
-                ++$this->count;
+                $this->events[] = 'flush';
             }
         });
 
@@ -539,11 +578,11 @@ final class ReverterMappingTest extends TestCase
             new Reverter($this->provider)->revert($transaction, fingerprint: 'another one');
             $this->fail('This is not the plan that was confirmed.');
         } catch (RevertException) {
-            $this->assertSame(0, $count);
+            $this->assertSame([], $events);
         }
 
         new Reverter($this->provider)->revert($transaction);
-        $this->assertSame(2, $count);
+        $this->assertSame(['flush', 'remove', 'remove', 'flush'], $events);
     }
 
     /**
@@ -876,6 +915,8 @@ final class ReverterMappingTest extends TestCase
             Card::class => ['enabled' => true],
             Cart::class => ['enabled' => true],
             CartLine::class => ['enabled' => true],
+            Box::class => ['enabled' => true],
+            BoxItem::class => ['enabled' => true],
             Cat::class => ['enabled' => true],
             Vehicle::class => ['enabled' => true],
             Car::class => ['enabled' => true],
