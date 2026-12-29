@@ -221,7 +221,9 @@ final class AuditorConnection extends AbstractConnectionMiddleware
             $this->lastInsertId = null;
         }
 
-        if (!$this->auditorDriver->watchesDirectQueries() || !SqlStatement::mayWrite($sql)) {
+        // the statements run while the entries are written at the commit are those of the provider (audit INSERTs on
+        // tables of no entity, chain heads): not read, a multi-row INSERT of entries is long to cut into tokens
+        if ($this->writesAudit || !$this->auditorDriver->watchesDirectQueries() || !SqlStatement::mayWrite($sql)) {
             return null;
         }
 

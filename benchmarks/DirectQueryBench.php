@@ -4,12 +4,13 @@ declare(strict_types=1);
 
 namespace DH\Auditor\Provider\Doctrine\Benchmarks;
 
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\UnauditableQueryException;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use PhpBench\Attributes as Bench;
 
 /**
- * Benchmarks the `direct_queries` option: UPDATE and DELETE statements run outside of a flush on BENCH_N posts (default
- * 500), and the flush of BENCH_N changed posts, with each mode of the option. The posts are created before each
+ * Benchmarks the `direct_queries` option: UPDATE, DELETE and INSERT statements run outside of a flush on BENCH_N posts
+ * (default 500), and the flushes of BENCH_N changed and new posts, with each mode of the option. The posts are created before each
  * iteration with auditing disabled, outside the measured time.
  *
  *   BENCH_N=500 vendor/bin/phpbench run benchmarks/DirectQueryBench.php --report=aggregate
@@ -102,6 +103,46 @@ class DirectQueryBench
         }
 
         $connection->commit();
+    }
+
+    /**
+     * N single-row INSERT statements run on the connection, in one transaction.
+     */
+    public function benchSingleRowInserts(): void
+    {
+        $connection = $this->em->getConnection();
+        $connection->beginTransaction();
+        for ($i = 0; $i < $this->n; ++$i) {
+            $connection->executeStatement('INSERT INTO post (title, body, created_at) VALUES (?, ?, ?)', ["Inserted {$i}", 'Body', '2020-01-01 00:00:00']);
+        }
+
+        $connection->commit();
+    }
+
+    /**
+     * One INSERT … SELECT copying the N posts (refused on MySQL with innodb_autoinc_lock_mode 2, before it runs).
+     */
+    public function benchInsertSelect(): void
+    {
+        try {
+            $this->em->getConnection()->executeStatement('INSERT INTO post (title, body, created_at) SELECT title, body, created_at FROM post');
+        } catch (UnauditableQueryException) {
+            // MySQL, innodb_autoinc_lock_mode 2: refused before anything is written
+        }
+    }
+
+    /**
+     * A flush of N new posts: the cost of watching the INSERTs of a flush.
+     */
+    public function benchFlushInsert(): void
+    {
+        for ($i = 0; $i < $this->n; ++$i) {
+            $post = new Post();
+            $post->setTitle("New {$i}")->setBody('Body')->setCreatedAt(new \DateTimeImmutable('2020-01-01'));
+            $this->em->persist($post);
+        }
+
+        $this->em->flush();
     }
 
     /**

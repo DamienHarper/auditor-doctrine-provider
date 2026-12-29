@@ -38,13 +38,13 @@ final class Configuration implements ConfigurationInterface
      */
     public const int AUTO_BATCH_SIZE = 500;
 
-    /** `direct_queries`: the UPDATE and DELETE statements run outside of a flush are left alone. */
+    /** `direct_queries`: the UPDATE, DELETE and INSERT statements run outside of a flush are left alone. */
     public const string DIRECT_QUERIES_IGNORE = 'ignore';
 
-    /** `direct_queries`: a warning is logged for each UPDATE or DELETE statement run on an audited table outside of a flush. */
+    /** `direct_queries`: a warning is logged for each UPDATE, DELETE or INSERT on an audited table outside of a flush. */
     public const string DIRECT_QUERIES_WARN = 'warn';
 
-    /** `direct_queries`: the rows an UPDATE or DELETE statement run outside of a flush changes are audited. */
+    /** `direct_queries`: the rows an UPDATE, DELETE or INSERT statement run outside of a flush changes are audited. */
     public const string DIRECT_QUERIES_AUDIT = 'audit';
 
     /** `direct_queries_unsupported`: a statement that cannot be audited is refused before it runs. */
@@ -515,8 +515,8 @@ final class Configuration implements ConfigurationInterface
     }
 
     /**
-     * What is done with the UPDATE and DELETE statements run on the tables of the audited entities outside of a flush
-     * (DQL, query builder of DBAL, SQL run on the connection): left alone ("ignore", the default), reported by a
+     * What is done with the UPDATE, DELETE and INSERT statements run on the tables of the audited entities outside of a
+     * flush (DQL, query builder of DBAL, SQL run on the connection): left alone ("ignore", the default), reported by a
      * warning ("warn"), or audited ("audit").
      *
      * @return self::DIRECT_QUERIES_AUDIT|self::DIRECT_QUERIES_IGNORE|self::DIRECT_QUERIES_WARN
@@ -564,7 +564,7 @@ final class Configuration implements ConfigurationInterface
     }
 
     /**
-     * Rows an UPDATE or DELETE statement may change when its changes are audited ("direct_queries": "audit"): a
+     * Rows an UPDATE, DELETE or INSERT statement may change when its changes are audited ("direct_queries": "audit"): a
      * statement that changes more cannot be audited (see getDirectQueriesUnsupported()).
      */
     public function getDirectQueriesMaxRows(): int
@@ -573,8 +573,8 @@ final class Configuration implements ConfigurationInterface
     }
 
     /**
-     * What is done with an UPDATE or DELETE statement that cannot be audited ("direct_queries": "audit"): refused
-     * before it runs ("throw", the default), or run without audit and reported by a warning ("log").
+     * What is done with an UPDATE, DELETE or INSERT statement that cannot be audited ("direct_queries": "audit"):
+     * refused before it runs ("throw", the default), or run without audit and reported by a warning ("log").
      *
      * @return self::DIRECT_QUERIES_UNSUPPORTED_*
      */
@@ -1099,8 +1099,8 @@ final class Configuration implements ConfigurationInterface
             ->setInfo('integrity_timestamp_untrusted_certificates', 'PEM files of intermediate certificates the timestamps do not include (see [Integrity](integrity.md#-timestamps))')
             ->setInfo('batch_size', "Rows buffered in a transaction before they are written with multi-row `INSERT` statements (0 or more), 0 for one `INSERT` per entry, `'auto'` for 500 unless something can read the `id` of an entry (see [Batch INSERT](#-batch-insert))")
             ->setInfo('skip_disabled_entities', 'No audit table for the entities disabled by their configuration (see [Skipping Disabled Entities](#-skipping-disabled-entities))')
-            ->setInfo('direct_queries', "What is done with the `UPDATE` and `DELETE` statements run outside of a flush on the tables of the audited entities: `'ignore'`, `'warn'` (a warning is logged) or `'audit'` (their changes are audited) (see [Direct Queries](direct-queries.md))")
-            ->setInfo('direct_queries_max_rows', "Rows a direct `UPDATE` or `DELETE` statement may change with `direct_queries: 'audit'` (1 or more) (see [Direct Queries](direct-queries.md#-limits-of-the-audit))")
+            ->setInfo('direct_queries', "What is done with the `UPDATE`, `DELETE` and `INSERT` statements run outside of a flush on the tables of the audited entities: `'ignore'`, `'warn'` (a warning is logged) or `'audit'` (their changes are audited) (see [Direct Queries](direct-queries.md))")
+            ->setInfo('direct_queries_max_rows', "Rows a direct `UPDATE`, `DELETE` or `INSERT` statement may change with `direct_queries: 'audit'` (1 or more) (see [Direct Queries](direct-queries.md#-limits-of-the-audit))")
             ->setInfo('direct_queries_unsupported', "What is done with a direct statement that cannot be audited, with `direct_queries: 'audit'`: `'throw'` (refused before it runs) or `'log'` (run without audit, a warning is logged when it changed rows) (see [Direct Queries](direct-queries.md#-statements-that-cannot-be-audited))")
             ->setInfo('compression', 'Stores the `diffs` and `extra_data` columns compressed, MariaDB only (see [Compression](#-compression))')
             ->setInfo('ignored_columns_resolver', 'Callable returning the properties to ignore for an entity object (see [Ignoring Properties per Object](#ignoring-properties-per-object))')

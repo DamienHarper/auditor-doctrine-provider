@@ -1,10 +1,10 @@
 ---
-description: "UPDATE and DELETE statements run outside of a flush (DQL, DBAL, raw SQL) on the tables of the audited entities: how the provider reports or audits them, the direct_queries options, their limits and their measured cost."
+description: "UPDATE, DELETE and INSERT statements run outside of a flush (DQL, DBAL, raw SQL) on the tables of the audited entities: how the provider reports or audits them, the direct_queries options, their limits and their measured cost."
 ---
 
 # Direct queries
 
-> **Report or audit the `UPDATE` and `DELETE` statements that change audited entities behind the back of the unit of work**
+> **Report or audit the `UPDATE`, `DELETE` and `INSERT` statements that change audited entities behind the back of the unit of work**
 
 The provider audits what the unit of work of Doctrine sees: the entities changed, persisted and removed before a
 `flush()`. A statement that changes their rows without the unit of work is not audited:
@@ -17,6 +17,7 @@ $entityManager->createQuery('UPDATE App\Entity\Post p SET p.published = false WH
 
 // the query builder of DBAL, or SQL run on the connection
 $connection->executeStatement('DELETE FROM post WHERE created_at < ?', [$date]);
+$connection->insert('post', ['title' => 'Imported', 'created_at' => '2026-01-01 00:00:00']);
 ```
 
 These are **direct queries**. With the `direct_queries` option, the DBAL middleware of the provider, which already
@@ -28,7 +29,7 @@ sees every statement of the connection, looks for them, and reports each one or 
 |----------------------|--------------------------------------------------------------------|
 | `'ignore'` (default) | nothing: the statements are not looked at                          |
 | `'warn'`             | a `warning` is logged once the statement has run, when it changed rows |
-| `'audit'`            | each row it changes gets an entry, as if a flush had changed it    |
+| `'audit'`            | each row it changes, deletes or inserts gets an entry, as if a flush had changed it |
 
 ```php
 use DH\Auditor\Provider\Doctrine\Configuration;
@@ -42,7 +43,7 @@ $configuration = new Configuration([
 
 | Option                       | Default   | Used with `'audit'`                                                                                          |
 |------------------------------|-----------|--------------------------------------------------------------------------------------------------------------|
-| `direct_queries_max_rows`    | `1000`    | rows a statement may change; above, the statement [cannot be audited](#-statements-that-cannot-be-audited)    |
+| `direct_queries_max_rows`    | `1000`    | rows a statement may change, delete or insert; above, the statement [cannot be audited](#-statements-that-cannot-be-audited)    |
 | `direct_queries_unsupported` | `'throw'` | `'throw'`: a statement that cannot be audited is refused before it runs; `'log'`: it runs without audit and a `warning` is logged when it changed rows |
 
 The `AuditorMiddleware` must be configured on the connection (it already must be for anything to be audited), and the
@@ -76,7 +77,7 @@ $configuration = new Configuration([
   first of its tables whose entities do not ignore it.
 - **`direct_queries_max_rows` and `direct_queries_unsupported`** stay options of the provider.
 - **With `'ignore'` for the provider**, the middleware reads the options of the entities at the first statement that
-  may write (an `UPDATE`, `DELETE`, `TRUNCATE` or `WITH` on the connection), and again after `setEntities()`; when
+  may write (an `UPDATE`, `DELETE`, `TRUNCATE`, `INSERT`, `REPLACE` or `WITH` on the connection), and again after `setEntities()`; when
   none sets another mode, it looks no further at the statements (one method call each). An invalid value throws then
   (`InvalidArgumentException`), and when the attribute is read for `#[Auditable]`.
 
@@ -91,7 +92,7 @@ A direct {type} statement on "{table}" changed rows of {entities} outside of a f
 
 | Context key | Value                                                                                 |
 |-------------|---------------------------------------------------------------------------------------|
-| `type`      | `UPDATE` or `DELETE` (a `TRUNCATE` is a `DELETE`)                                     |
+| `type`      | `UPDATE`, `DELETE` (a `TRUNCATE` is a `DELETE`) or `INSERT` (a `REPLACE` is an `INSERT`) |
 | `table`     | the table written to, lowercase, without quotes (with its schema when written so)     |
 | `entities`  | the audited entities stored in that table, comma-separated (subclasses of a single table inheritance included) |
 | `rows`      | the number of rows the statement changed, as the database tells it; `null` for a `TRUNCATE`, which does not tell it (always reported) |
@@ -99,7 +100,8 @@ A direct {type} statement on "{table}" changed rows of {entities} outside of a f
 
 Nothing is logged for a statement that changed no row, nor for a statement that failed. The number of rows is the
 database's: MySQL and MariaDB count the rows whose values changed (an `UPDATE` that writes the same values counts 0,
-and is not reported), PostgreSQL and SQLite the rows the condition selected.
+and is not reported), PostgreSQL and SQLite the rows the condition selected; for an `INSERT`, the rows inserted (MySQL
+counts 2 for a row that `ON DUPLICATE KEY UPDATE` changes).
 
 Use it to find the code that changes audited data without the unit of work, before deciding whether to rewrite it
 with `persist()` and `flush()`, to audit it (`'audit'`), or to accept that it is not audited.
@@ -156,6 +158,33 @@ of a changed association (as a flush does at `onFlush`); the labels when the tra
 deleted in between (by another direct `DELETE` of the transaction) cannot be loaded, and its label falls back to
 `__toString()`, then to `Class#id` (a `__toString()` that reads it is caught too).
 
+### ➕ `INSERT` statements
+
+`INSERT … VALUES`, `INSERT … SELECT` and `INSERT … DEFAULT VALUES` give an `insert` entry per row inserted, built as
+for a flush (every field from `null` to its value, the identifier left out of the changes when the database generates
+it, roots, labels, masks; the class of a row of a single table inheritance read from its discriminator), marked
+`"direct": true`. Nothing is read before the statement; the rows are read:
+
+- **on PostgreSQL, SQLite 3.35+ and MariaDB 10.5+**, by a `RETURNING *` clause that the auditor adds to the statement.
+  It reads every row itself; the caller gets a result with no row, whose `rowCount()` is the number of rows inserted,
+  as for the statement without the clause (`executeStatement()` returns it). Rows skipped on a conflict
+  (`ON CONFLICT DO NOTHING`, SQLite `INSERT OR IGNORE`, MariaDB `INSERT IGNORE`) are not returned, and get no entry;
+- **on MySQL** (no `INSERT … RETURNING`), again after the statement, by the identifiers the database generated:
+  `lastInsertId()` (the first row) and `rowCount()`, apart by `auto_increment_increment`, with `FOR UPDATE`. This
+  holds for an entity whose identifier is generated by the database (`IDENTITY`), for a statement that does not set
+  it, and for identifiers known to be consecutive: one row, or several with `innodb_autoinc_lock_mode` 0 or 1 (read
+  once per connection). The others are refused, see below. A number of rows read back other than the count of the
+  database refuses the statement once it has run.
+
+**`lastInsertId()`.** The reads of the auditor (MySQL) and the audit `INSERT`s written when the transaction is committed
+change the last identifier of the connection. After a direct `INSERT` audited, `Connection::lastInsertId()` returns
+the identifier of the last row of that statement (when the database generated it) until the application runs another
+`INSERT` on the connection: the audit `INSERT`s of the commit do not count.
+
+**`direct_queries_max_rows`.** The rows of an `INSERT … VALUES` are counted before it runs (refused before it runs);
+those of an `INSERT … SELECT`, once it has run (refused then: the transaction is rolled back, or marked rollback-only,
+as for [more rows changed than read](#-auditing-the-changes)).
+
 ## 🚫 Statements that cannot be audited
 
 These statements are refused before they run (`UnauditableQueryException`, nothing is written) with
@@ -183,7 +212,20 @@ The statements concerned:
 - on SQLite, a statement with a `RETURNING` clause outside of a transaction: SQLite cannot commit the transaction it
   would run in while its rows are left to read. Run it inside a transaction;
 - a statement that changed more rows than were read (see [auditing the changes](#-auditing-the-changes)): refused once
-  it has run.
+  it has run;
+- the `INSERT`s that change or delete other rows than those they insert: `REPLACE`, SQLite `INSERT OR REPLACE`, the
+  upserts (MySQL `ON DUPLICATE KEY UPDATE`, `ON CONFLICT … DO UPDATE`), and SQLite `INSERT OR FAIL` (it keeps the
+  rows inserted before an error);
+- an `INSERT` with a `RETURNING` clause of its own, which cannot hold the rows the auditor reads too;
+- an `INSERT` of more rows than `direct_queries_max_rows` (an `INSERT … SELECT` once it has run), or whose rows could
+  not all be read back (MySQL);
+- `INSERT … SET` (MySQL), and an `INSERT` whose list of columns or values cannot be read;
+- on MySQL (MariaDB older than 10.5 too), an `INSERT` whose rows cannot be read back: one that sets the identifier (a
+  list of columns that names it, or none), an entity whose identifier is not generated by the database (UUID, ULID,
+  natural key), `INSERT IGNORE` (the rows it skips can take identifiers), several rows (an `INSERT … SELECT`, or a
+  multi-row `VALUES`) while `innodb_autoinc_lock_mode` is 2, the default of MySQL 8: their identifiers are not
+  guaranteed to be consecutive;
+- on SQLite older than 3.35 (no `RETURNING`), every `INSERT`.
 
 To run such a statement on purpose, disable auditing for its entities first
 (`$provider->getConfiguration()->disableAuditFor(Post::class)`, or `Auditor::disableAuditing()`), and enable it back
@@ -226,8 +268,8 @@ $auditor->getEventDispatcher()->addListener(DirectQueryEvent::class, static func
 
 A statement is reported when all of these hold:
 
-1. it is an `UPDATE`, a `DELETE` or a `TRUNCATE`, or a statement starting with a CTE (`WITH …`) that holds an `UPDATE`
-   or a `DELETE`;
+1. it is an `UPDATE`, a `DELETE`, a `TRUNCATE`, an `INSERT` or a `REPLACE`, or a statement starting with a CTE
+   (`WITH …`) that holds an `UPDATE`, a `DELETE` or an `INSERT`;
 2. it is run through the DBAL connection of an auditing entity manager (`executeStatement()`, `executeQuery()`,
    a prepared statement, a DQL `UPDATE` or `DELETE` query, the query builder of DBAL);
 3. it writes to the table of an audited entity: the table of the entity, the table of its root for a single table
@@ -244,8 +286,8 @@ not recognized), `DATABASE()` on MySQL and MariaDB, read at the first such state
 `$provider->reset()` (a `USE` or a `SET search_path` run later is not seen).
 
 A statement run by a flush is told apart by the call stack: the entity persisters of the ORM (namespace
-`Doctrine\ORM\Persisters\Entity`) run the `UPDATE` of the changed entities and the `DELETE` of the removed ones, which
-the unit of work audits, and `ManyToManyPersister` the statements on the join tables. A DQL query never runs there.
+`Doctrine\ORM\Persisters\Entity`) run the `INSERT` of the new entities, the `UPDATE` of the changed ones and the
+`DELETE` of the removed ones, which the unit of work audits, and `ManyToManyPersister` the statements on the join tables. A DQL query never runs there.
 
 One statement of a flush is reported: the `DELETE … WHERE <foreign key> = ?` that the ORM runs when a collection with
 `orphanRemoval` is replaced by another one (`$bundle->setItems(new ArrayCollection())`). It deletes the elements of the
@@ -256,8 +298,8 @@ former collection without removing them from the unit of work, so they get no `r
 - **Statements not run through the connection are not seen**: SQL run on another connection (one without the
   middleware, or of an entity manager that does not audit), by a database client, a stored procedure (`CALL`), a
   trigger, or a foreign key `ON DELETE CASCADE` / `ON UPDATE CASCADE`.
-- **`INSERT` statements are not looked at**, nor `REPLACE`, upserts (`INSERT … ON DUPLICATE KEY UPDATE`,
-  `INSERT … ON CONFLICT`) and `MERGE`.
+- **`MERGE`, `LOAD DATA`, `COPY` and the other bulk loads are not looked at**; `REPLACE` and the upserts are reported,
+  and refused with `'audit'`.
 - **The join tables of many-to-many associations are not watched**: a direct statement on them is not reported.
 - **DQL run during a flush is reported**: a listener that runs a DQL `UPDATE` in `onFlush` or `postFlush` (Gedmo
   Sortable and Tree do) is not a persister of the ORM, so its statements are direct queries.
@@ -278,6 +320,15 @@ former collection without removing them from the unit of work, so they get no `r
 
 ## ⚠️ Limits of the audit
 
+- **Several rows inserted on MySQL** are refused with the default `innodb_autoinc_lock_mode` of MySQL 8 (2): only a
+  single-row `INSERT` can be read back there. MariaDB 10.5+, PostgreSQL and SQLite have no such limit.
+- **The result of an `INSERT` audited with `RETURNING`** has no row and no column (`columnCount()` is 0), as the
+  statement without the clause. A statement prepared while its table is audited runs with the clause at each
+  execution, whatever the option becomes until it is prepared again.
+- **`lastInsertId()` after a direct `INSERT`** is kept until the next `INSERT` run on the connection: a statement
+  prepared before the direct `INSERT` and executed after it does not reset it (the flushes of the ORM prepare their
+  statements at each flush). On PostgreSQL and MariaDB, the value kept is the identifier of the last row returned,
+  when the database generated it; on PostgreSQL, a trigger that takes a value from another sequence is not seen.
 - **Rows changed by another transaction between the read and the statement.** The rows read first are locked
   (`FOR UPDATE`), but a row that starts matching the condition in between (inserted, or changed, by a transaction
   committed meanwhile) can be changed by the statement: under `READ COMMITTED` (the default of PostgreSQL), the
@@ -315,37 +366,53 @@ With `'ignore'` (the default) for the provider and every entity, only the first 
 at (the options of the entities are read then), and nothing afterwards. Otherwise, even when a single entity sets
 another mode, every statement of the connection pays the first two steps below, and every direct query the third:
 
-- every statement prepared or run on the connection costs a test of its first letter (after its comments);
-- an `UPDATE` or a `DELETE` costs a look at the call stack (30 frames at most), which tells the statements of a
-  flush; nothing more is done for them;
-- a direct query is cut into tokens (once per SQL string, the last 100 are kept), then its table is looked up among
-  the tables of the audited entities, computed once per connection and set of audited entities;
-- with `'audit'`, a direct query on an audited table costs one `SELECT` (two for an `UPDATE`), plus the entries, as
-  for a flush.
+- every statement prepared or run on the connection costs a test of its first letter (after its comments); the
+  statements the provider runs to write the entries at the commit are not looked at;
+- an `UPDATE`, a `DELETE`, a `TRUNCATE` or an `INSERT` is cut into tokens (once per SQL string, the last 100 are
+  kept) and its table is looked up among the tables of the audited entities (computed once per connection and set of
+  audited entities); on the table of an entity that does not ignore them, a look at the call stack (30 frames at
+  most) then tells the statements of a flush, for which nothing more is done. About 4 µs per statement on SQLite;
+- with `'audit'`, a direct query on an audited table costs one `SELECT` (two for an `UPDATE`; none for an `INSERT`
+  on PostgreSQL, SQLite and MariaDB, whose rows come back through the `RETURNING *` added to it; one on MySQL), plus
+  the entries, as for a flush.
 
 Measured with `benchmarks/DirectQueryBench.php` (`composer bench:direct-queries`), 500 posts, `batch_size: 'auto'`,
-PHP 8.4, median of 5 iterations, in a cloud container (MySQL 8.4 and PostgreSQL 17 in Docker on the same host, a noisy
-machine: ±10 to 20 %):
+PHP 8.4, median of 5 iterations, in a cloud container (MySQL 8.4, `innodb_autoinc_lock_mode` 2, and PostgreSQL 17 in
+Docker on the same host, a noisy machine: ±5 to 15 %):
 
-| Scenario (500 rows)                              | Mode     | SQLite (memory) | MySQL 8.4 | PostgreSQL 17 |
-|--------------------------------------------------|----------|----------------:|----------:|--------------:|
-| one DQL `UPDATE` of the 500 posts                | `ignore` |          10.9 ms |   14.0 ms |       11.6 ms |
-|                                                  | `warn`   |          10.8 ms |   13.4 ms |       11.3 ms |
-|                                                  | `audit`  |          26.9 ms |   59.8 ms |       55.5 ms |
-| one DQL `DELETE` of the 500 posts                | `ignore` |           7.6 ms |   12.3 ms |       34.9 ms |
-|                                                  | `warn`   |           7.7 ms |   12.2 ms |       33.8 ms |
-|                                                  | `audit`  |          20.9 ms |   43.1 ms |       76.0 ms |
-| 500 single-row `UPDATE` statements, one transaction | `ignore` |        2.2 ms |   90.4 ms |       93.8 ms |
-|                                                  | `warn`   |           5.7 ms |  106.4 ms |      137.9 ms |
-|                                                  | `audit`  |          74.7 ms |  359.9 ms |      489.7 ms |
-| a flush of the 500 posts changed                 | `ignore` |          21.5 ms |  119.1 ms |      143.3 ms |
-|                                                  | `warn`   |          23.6 ms |  137.2 ms |      142.2 ms |
-|                                                  | `audit`  |          22.6 ms |  133.4 ms |      168.5 ms |
+| Scenario (500 rows)                                  | Mode     | SQLite (memory) | MySQL 8.4 | PostgreSQL 17 |
+|------------------------------------------------------|----------|----------------:|----------:|--------------:|
+| one DQL `UPDATE` of the 500 posts                    | `ignore` |          5.7 ms |   10.2 ms |        8.8 ms |
+|                                                      | `warn`   |          6.0 ms |   11.0 ms |        9.0 ms |
+|                                                      | `audit`  |         21.2 ms |  129.8 ms |      149.7 ms |
+| one DQL `DELETE` of the 500 posts                    | `ignore` |          5.4 ms |    8.9 ms |       24.4 ms |
+|                                                      | `warn`   |          5.6 ms |    9.1 ms |       24.5 ms |
+|                                                      | `audit`  |         16.6 ms |  122.5 ms |      144.8 ms |
+| 500 single-row `UPDATE` statements, one transaction  | `ignore` |          1.9 ms |   76.4 ms |       79.0 ms |
+|                                                      | `warn`   |          5.3 ms |   92.7 ms |       86.5 ms |
+|                                                      | `audit`  |         41.8 ms |  411.5 ms |      421.3 ms |
+| 500 single-row `INSERT` statements, one transaction  | `ignore` |          2.9 ms |   69.9 ms |       74.6 ms |
+|                                                      | `warn`   |          6.4 ms |   74.9 ms |       81.8 ms |
+|                                                      | `audit`  |         38.8 ms |  340.9 ms |      237.9 ms |
+| one `INSERT … SELECT` copying the 500 posts          | `ignore` |          0.4 ms |    3.8 ms |        2.2 ms |
+|                                                      | `warn`   |          0.5 ms |    4.0 ms |        2.3 ms |
+|                                                      | `audit`  |         17.2 ms |  refused¹ |      129.7 ms |
+| a flush of 500 new posts                             | `ignore` |         31.5 ms |  199.4 ms |      259.0 ms |
+|                                                      | `warn`   |         34.9 ms |  210.9 ms |      267.7 ms |
+|                                                      | `audit`  |         35.8 ms |  227.7 ms |      276.1 ms |
+| a flush of the 500 posts changed                     | `ignore` |         17.9 ms |  184.9 ms |      199.7 ms |
+|                                                      | `warn`   |         19.9 ms |  219.5 ms |      207.3 ms |
+|                                                      | `audit`  |         20.1 ms |  200.6 ms |      202.0 ms |
 
-- **Auditing a bulk statement** costs about 0.03 ms per row on SQLite and 0.1 ms per row on MySQL and PostgreSQL:
-  the two reads and the multi-row `INSERT` of the entries. With `batch_size: 0` (one `INSERT` per entry), the same
-  `UPDATE` took 154 ms on MySQL and 206 ms on PostgreSQL.
-- **A single-row statement** costs 0.15 ms more on SQLite, 0.5 to 0.8 ms more on MySQL and PostgreSQL: three round
-  trips to the database (two reads, one `INSERT`) instead of one.
-- **`'warn'`** costs about 6 µs per statement on SQLite; on the servers, the differences are within the noise.
-- **The flushes** are not slower within the noise of these runs: their statements cost a look at the call stack each.
+¹ Several rows with `innodb_autoinc_lock_mode` 2 (the default of MySQL 8): refused before it runs, see
+[`INSERT` statements](#-insert-statements).
+
+- **Auditing a bulk statement** costs about 0.03 ms per row on SQLite and 0.25 ms per row on MySQL and PostgreSQL:
+  the reads and the multi-row `INSERT` of the entries.
+- **A single-row statement** costs 0.08 ms more on SQLite, 0.3 to 0.7 ms more on MySQL and PostgreSQL: the round
+  trips of its reads and of the `INSERT` of its entry. A single-row `INSERT` costs least on PostgreSQL, where its row
+  comes back with it.
+- **`'warn'`** costs about 7 µs per statement on SQLite; on the servers, 10 to 30 µs, close to the noise.
+- **The flushes** cost the look-up of each of their statements: the ORM prepares the `INSERT` of each new entity on
+  its own, so a flush of new entities costs about 4 µs more per entity (+10 % on SQLite, in memory; +4 to 14 % on
+  the servers, mostly within the noise). The `UPDATE`s of a flush cost the same, within the noise of these runs.
