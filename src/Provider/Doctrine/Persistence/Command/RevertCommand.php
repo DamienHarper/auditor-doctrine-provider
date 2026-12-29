@@ -165,7 +165,7 @@ final class RevertCommand extends Command
             ));
         }
 
-        foreach (['Obstacles' => $plan->obstacles, 'Not put back' => $plan->notices] as $title => $messages) {
+        foreach (['Obstacles' => $plan->obstacles, 'Notices' => $plan->notices] as $title => $messages) {
             if ([] !== $messages) {
                 $io->section($title);
                 $io->listing(array_map(static fn (Obstacle $obstacle): string => OutputFormatter::escape($obstacle->message), $messages));

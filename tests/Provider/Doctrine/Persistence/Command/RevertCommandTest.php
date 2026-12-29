@@ -81,7 +81,7 @@ final class RevertCommandTest extends TestCase
 
         $tester = $this->execute(['transactions' => [$transaction], '--no-confirm' => true, '--conflict' => 'skip']);
         $tester->assertCommandIsSuccessful();
-        $this->assertStringContainsString('Not put back', $tester->getDisplay());
+        $this->assertStringContainsString('Notices', $tester->getDisplay());
         $this->assertSame('Carl', $this->fullname());
 
         $this->execute(['transactions' => [$transaction], '--no-confirm' => true, '--conflict' => 'overwrite'])->assertCommandIsSuccessful();
