@@ -286,7 +286,7 @@ final class DirectQueryAuditor
 
         $selected = [];
         while (false !== ($row = $result->fetchAssociative())) {
-            $row = array_change_key_case($row, CASE_LOWER);
+            $row = self::readStreams($row);
             $selected[$rows->key($row)] = $row;
             if (\count($selected) >= $limit) {
                 break;
@@ -309,7 +309,8 @@ final class DirectQueryAuditor
     {
         $connection = $write->connection;
         $table = $write->statement->tableSql;
-        $identifier = $connection->quoteSingleIdentifier($rows->identifierColumn());
+        // quoted by the quote strategy when the mapping quotes it, as the table
+        $identifier = $rows->identifierColumn();
         $selected = [];
         foreach (array_chunk($keys, self::CHUNK_SIZE) as $chunk) {
             $result = $connection->executeQuery(
@@ -318,7 +319,7 @@ final class DirectQueryAuditor
                 [ArrayParameterType::STRING],
             );
             while (false !== ($row = $result->fetchAssociative())) {
-                $row = array_change_key_case($row, CASE_LOWER);
+                $row = self::readStreams($row);
                 $selected[$rows->key($row)] = $row;
             }
 
@@ -326,6 +327,25 @@ final class DirectQueryAuditor
         }
 
         return $selected;
+    }
+
+    /**
+     * A row with lowercase keys, its binary columns read as strings: pdo_pgsql returns them as streams, which
+     * would compare as different and could be read once only.
+     *
+     * @param array<string, mixed> $row
+     *
+     * @return array<string, mixed>
+     */
+    private static function readStreams(array $row): array
+    {
+        foreach ($row as $column => $value) {
+            if (\is_resource($value)) {
+                $row[$column] = stream_get_contents($value);
+            }
+        }
+
+        return array_change_key_case($row, CASE_LOWER);
     }
 
     /**
@@ -365,6 +385,10 @@ final class DirectQueryAuditor
 
         if ($meta->isIdentifierComposite) {
             return 'the entity has a composite identifier';
+        }
+
+        if ($meta->hasAssociation($meta->getSingleIdentifierFieldName())) {
+            return 'the identifier of the entity is an association (derived identity)';
         }
 
         $identifier = mb_strtolower($meta->getSingleIdentifierColumnName());

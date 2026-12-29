@@ -111,6 +111,18 @@ final class SqlStatementTest extends TestCase
         $this->assertNull($statement->tail, 'RETURNING is left out.');
     }
 
+    public function testTheParametersOfReturningAreLeftOut(): void
+    {
+        $statement = SqlStatement::parse('UPDATE post SET title = ? WHERE id = ? RETURNING id, ? AS tag', false);
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame([2], $statement->whereParameters);
+
+        $statement = SqlStatement::parse('UPDATE post SET title = :title WHERE id = :id ORDER BY id LIMIT :max RETURNING :tag', false);
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertSame(['id', 'max'], $statement->whereParameters);
+        $this->assertSame('ORDER BY id LIMIT :max', $statement->tail);
+    }
+
     public function testBackslashEscapes(): void
     {
         // MySQL: the quote after the backslash does not end the literal, so the "?" is inside it

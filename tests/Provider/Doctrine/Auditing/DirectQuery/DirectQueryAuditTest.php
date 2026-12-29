@@ -10,9 +10,11 @@ use DH\Auditor\Provider\Doctrine\Persistence\Integrity\IntegrityManager;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\EntityNotFoundException;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
@@ -35,6 +37,9 @@ final class DirectQueryAuditTest extends TestCase
 
     /** @var null|array<string, int> last id of each audit table after the seeding */
     private ?array $seeded = null;
+
+    /** @var list<string> root paths of Post */
+    private array $postRoots = [];
 
     public function testADqlUpdateIsAudited(): void
     {
@@ -99,6 +104,35 @@ final class DirectQueryAuditTest extends TestCase
         $this->assertSame(1, (int) $author['old']['id']);
         $this->assertSame(2, (int) $author['new']['id']);
         $this->assertSame('Chuck Norris', $author['new']['label']);
+    }
+
+    public function testAChangedRootIndexesTheEntryUnderBothRoots(): void
+    {
+        $this->postRoots = ['author'];
+        $this->rebuild([]);
+        $connection = $this->connection();
+        $connection->executeStatement('DELETE FROM audit_root');
+
+        $connection->executeStatement('UPDATE post SET author_id = ? WHERE id = 1', [2]);
+
+        $roots = array_map(intval(...), $connection->fetchFirstColumn("SELECT root_id FROM audit_root WHERE audit_table = 'post_audit' ORDER BY root_id"));
+        $this->assertSame([1, 2], $roots, 'The former author keeps the entry in its history.');
+    }
+
+    public function testALabelResolverThatFindsNoRowFallsBack(): void
+    {
+        $this->rebuild(['entity_label_resolver' => static function (object $entity): ?string {
+            if ($entity instanceof Author) {
+                throw EntityNotFoundException::fromClassNameAndIdentifier(Author::class, ['1']);
+            }
+
+            return null;
+        }]);
+
+        $this->connection()->executeStatement('UPDATE post SET author_id = ? WHERE id = 1', [2]);
+
+        $author = $this->newEntries('post_audit')[0]['diffs']['changes']['author'];
+        $this->assertSame('John Doe', $author['old']['label'], 'The string representation of the entity is used, the commit does not fail.');
     }
 
     public function testTheEntriesOfARolledBackTransactionAreNotWritten(): void
@@ -226,6 +260,16 @@ final class DirectQueryAuditTest extends TestCase
         $this->provider->getConfiguration()->enableAuditFor(Post::class);
 
         $this->assertSame([], $this->newEntries('post_audit'));
+    }
+
+    private function configureEntities(): void
+    {
+        $this->provider->getConfiguration()->setEntities([
+            Author::class => ['enabled' => true],
+            Post::class => ['enabled' => true, 'roots' => $this->postRoots],
+            Comment::class => ['enabled' => true],
+            Tag::class => ['enabled' => true],
+        ]);
     }
 
     private function createAndInitDoctrineProvider(): void

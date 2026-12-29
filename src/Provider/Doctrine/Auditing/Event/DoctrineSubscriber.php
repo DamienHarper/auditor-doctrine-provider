@@ -7,10 +7,12 @@ namespace DH\Auditor\Provider\Doctrine\Auditing\Event;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorDriver;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\Savepoint;
 use DH\Auditor\Provider\Doctrine\Auditing\Integrity\ChainHeads;
+use DH\Auditor\Provider\Doctrine\Auditing\Root\RootResolver;
 use DH\Auditor\Provider\Doctrine\Auditing\Transaction\AuditTrait;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Model\Transaction;
+use DH\Auditor\Provider\Doctrine\Persistence\Helper\DoctrineHelper;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver;
@@ -28,6 +30,8 @@ final class DoctrineSubscriber implements ResetInterface
 
     /** @var Transaction[] */
     private array $transactions = [];
+
+    private ?RootResolver $rootResolver = null;
 
     /**
      * Flusher registered for each entity manager's transaction model, until it runs or is dropped.
@@ -128,6 +132,17 @@ final class DoctrineSubscriber implements ResetInterface
         foreach ($removals as [$entity, $id]) {
             $direct->remove($entity, $id);
             $direct->rememberRemovedId($entity, $id);
+        }
+
+        // the roots are resolved now, with the former values of the changed associations, as at the onFlush of a flush
+        $configuration = $this->provider->getConfiguration();
+        if ($configuration instanceof Configuration && $configuration->hasRoots()) {
+            $this->rootResolver ??= new RootResolver($this->provider);
+            foreach ([...$updates, ...array_map(static fn (array $removal): array => [$removal[0], []], $removals)] as [$entity, $changeset]) {
+                if ($configuration->hasRoots(DoctrineHelper::getRealClassName($entity))) {
+                    $direct->addRoots($entity, $this->rootResolver->resolve($entityManager, $entity, $changeset));
+                }
+            }
         }
 
         $this->confirmedTransactions[$entityManagerId][] = [$direct, $driver?->getCurrentSavepoint()];

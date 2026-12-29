@@ -101,7 +101,10 @@ entity (the class its discriminator names in a single table inheritance), never 
 with the columns of the row converted by the types of the mapping. Its owning to-one associations are references of
 the entity manager (a label read through them loads the target), its to-many associations are empty collections, and
 its properties without mapping keep their default. A label resolver, a `__toString()` or a root resolver that reads a
-collection or an unmapped property sees that.
+collection or an unmapped property sees that. The roots are resolved when the statement runs, with the former target
+of a changed association (as a flush does at `onFlush`); the labels when the transaction is committed: a target
+deleted in between (by another direct `DELETE` of the transaction) cannot be loaded, and its label falls back to
+`__toString()`, then to `Class#id` (a `__toString()` that reads it is caught too).
 
 ## 🚫 Statements that cannot be audited
 
@@ -112,7 +115,7 @@ These statements are refused before they run (`UnauditableQueryException`, nothi
   number plus one);
 - a statement on the tables of a class table inheritance (`JOINED`), whose rows span several tables (a DQL `UPDATE` or
   `DELETE` of such an entity is one of them: the ORM runs it through a temporary table);
-- a statement on an entity with a composite identifier;
+- a statement on an entity with a composite identifier, or whose identifier is an association (derived identity);
 - an `UPDATE` that changes the identifier or the discriminator of the rows;
 - the statements that are not read further: several tables (MySQL multi-table `UPDATE` and `DELETE`), `UPDATE … FROM`,
   `DELETE … USING`, a CTE (`WITH …`), several statements in one string, `TRUNCATE`, a row assignment

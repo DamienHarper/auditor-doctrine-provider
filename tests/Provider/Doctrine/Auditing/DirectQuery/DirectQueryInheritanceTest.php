@@ -33,7 +33,7 @@ final class DirectQueryInheritanceTest extends TestCase
     {
         $entityManager = $this->entityManager();
         foreach ([new Car(), new Bike(), new Vehicle()] as $vehicle) {
-            $entityManager->persist($vehicle->setLabel($vehicle::class)->setWheels(1));
+            $entityManager->persist($vehicle->setLabel(new \ReflectionClass($vehicle)->getShortName())->setWheels(1));
         }
 
         $entityManager->flush();

@@ -303,9 +303,9 @@ final readonly class SqlStatement
         }
 
         $tail = null;
+        $tailEnd = $end;
         if (null !== $tailIndex) {
             // RETURNING changes nothing to the rows: only ORDER BY and LIMIT are kept
-            $tailEnd = $end;
             for ($i = $tailIndex; $i < $end; ++$i) {
                 if ('RETURNING' === self::word($tokens[$i]) && 0 === $tokens[$i][3]) {
                     $tailEnd = $i;
@@ -319,7 +319,8 @@ final readonly class SqlStatement
             }
         }
 
-        // parameters of the condition and of the tail, in the order of the statement
+        // parameters of the condition and of the tail, in the order of the statement (not those of RETURNING)
+        $end = $tailEnd;
         $parameters = [];
         $position = 0;
         $from = $whereIndex ?? $tailIndex ?? $end;
