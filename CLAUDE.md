@@ -108,12 +108,12 @@ updated by hand.
 
 ### How auditing works
 
-`DoctrineProvider` (`src/Provider/Doctrine/DoctrineProvider.php`) extends the core `AbstractProvider` and registers, on each auditing entity manager, `DoctrineSubscriber` (`onFlush`, `postFlush`, and Gedmo's `postSoftDelete` when Gedmo is installed) plus two schema listeners. One subscriber (`getDoctrineSubscriber()`) is shared by all the auditing entity managers: its state is keyed by `spl_object_id()` of the entity manager and cleared by `reset()`. After `disableListenerAttachment()`, `registerAuditingService()` attaches nothing and the caller declares the listeners (the bundle does it, as lazy Doctrine listeners, so that flushes made before the provider is built are audited).
+`DoctrineProvider` (`src/Provider/Doctrine/DoctrineProvider.php`) extends the core `AbstractProvider` and registers, on each auditing entity manager, `DoctrineSubscriber` (`preFlush`, `onFlush`, `postFlush`, and Gedmo's `postSoftDelete` when Gedmo is installed) plus two schema listeners. One subscriber (`getDoctrineSubscriber()`) is shared by all the auditing entity managers: its state is keyed by `spl_object_id()` of the entity manager and cleared by `reset()`. After `disableListenerAttachment()`, `registerAuditingService()` attaches nothing and the caller declares the listeners (the bundle does it, as lazy Doctrine listeners, so that flushes made before the provider is built are audited).
 
 1. `onFlush`: `TransactionManager::populate()` → `TransactionHydrator` turns the UnitOfWork changesets into insert / update / remove / associate / dissociate entries on the entity manager's `Transaction` model.
 2. On the first flush of a database transaction, the subscriber registers a flusher with `AuditorDriver::addFlusher()`.
 3. `AuditorConnection::commit()` runs the flushers before the real COMMIT: `TransactionManager::process()` → `TransactionProcessor` builds the audit rows (`schema_version` 2, blame computed once per flush) and dispatches a `LifecycleEvent` per entry, persisted by `DoctrineProvider::persist()`. Audits are therefore written in the same database transaction.
-4. If a flusher throws, the connection rolls back; `rollBack()` clears the flushers.
+4. If a flusher throws, the connection rolls back; `rollBack()` clears the flushers. A flush that fails before its transaction begins gets no rollback: the next `preFlush` drops its entries (outside of a transaction, and not for a flush called by a listener of another one, whose entries are kept), as `reset()` does.
 
 The DBAL `AuditorMiddleware` must be configured on the connection, otherwise nothing is written (the test `ConnectionTrait` does it).
 
@@ -127,7 +127,7 @@ The DBAL `AuditorMiddleware` must be configured on the connection, otherwise not
 |---|---|---|
 | `DoctrineProvider` | `DoctrineProvider.php` | Registers listeners, persists audit rows, auditable checks |
 | `Configuration` | `Configuration.php` | Entities, table prefix/suffix, ignored columns, storage mapper, viewer |
-| `DoctrineSubscriber` | `Auditing/Event/DoctrineSubscriber.php` | `onFlush` / `postFlush` entry point |
+| `DoctrineSubscriber` | `Auditing/Event/DoctrineSubscriber.php` | `preFlush` / `onFlush` / `postFlush` entry point |
 | `TransactionHydrator` / `TransactionProcessor` | `Auditing/Transaction/` | Changesets → entries → audit rows |
 | `AuditorMiddleware` / `AuditorDriver` / `AuditorConnection` | `Auditing/DBAL/Middleware/` | Write the audits at commit |
 | `AttributeLoader` | `Auditing/Attribute/AttributeLoader.php` | Reads `#[Auditable]`, `#[Ignore]`, `#[Security]`, `#[DiffLabel]`, `#[Mask]` (not on identifiers nor collections; applied by `AuditTrait` through the core `Masker`, keyed with `mask_secret`) |

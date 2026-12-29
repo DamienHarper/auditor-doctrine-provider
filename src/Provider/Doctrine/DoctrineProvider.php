@@ -189,7 +189,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         // A single subscriber for every entity manager: its state is kept per entity manager, and entity managers
         // sharing an event manager do not get it twice
         $doctrineSubscriber = $this->getDoctrineSubscriber();
-        $evm->addEventListener([Events::onFlush, Events::postFlush], $doctrineSubscriber);
+        $evm->addEventListener([Events::preFlush, Events::onFlush, Events::postFlush], $doctrineSubscriber);
 
         // Register soft delete listener if Gedmo SoftDeleteable is available
         if (class_exists(SoftDeleteableListener::class)) {
@@ -201,8 +201,8 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
 
     /**
      * Leaves the Doctrine listeners to the caller: registerAuditingService() no longer attaches them to the event
-     * manager of the entity manager, and the caller attaches getDoctrineSubscriber() (onFlush, postFlush and Gedmo's
-     * postSoftDelete) and CreateSchemaListener (postGenerateSchemaTable) itself.
+     * manager of the entity manager, and the caller attaches getDoctrineSubscriber() (preFlush, onFlush, postFlush and
+     * Gedmo's postSoftDelete) and CreateSchemaListener (postGenerateSchemaTable) itself.
      *
      * A dependency injection container uses it to declare them as lazy listeners of the event managers: they are
      * registered with an event manager when it is created and build the provider on the first flush, so the flushes
@@ -221,8 +221,8 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
     }
 
     /**
-     * The subscriber that audits the flushes of the auditing entity managers (onFlush, postFlush and Gedmo's
-     * postSoftDelete), shared by all of them and reset by reset().
+     * The subscriber that audits the flushes of the auditing entity managers (preFlush, onFlush, postFlush and
+     * Gedmo's postSoftDelete), shared by all of them and reset by reset().
      */
     public function getDoctrineSubscriber(): DoctrineSubscriber
     {
