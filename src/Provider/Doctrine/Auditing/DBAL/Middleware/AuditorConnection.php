@@ -180,7 +180,14 @@ final class AuditorConnection extends AbstractConnectionMiddleware
         }
 
         $auditor = $this->auditorDriver->getDirectQueryAuditor();
-        if (!$auditor instanceof DirectQueryAuditor || !$auditor->isEnabled()) {
+        if (!$auditor instanceof DirectQueryAuditor) {
+            return null;
+        }
+
+        // "ignore" for the provider and every entity: nothing more is looked at
+        if (!$auditor->isEnabled()) {
+            $this->auditorDriver->watchDirectQueries(null);
+
             return null;
         }
 

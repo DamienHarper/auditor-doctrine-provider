@@ -46,6 +46,9 @@ final class DirectQueryAuditTest extends TestCase
     /** @var list<string> root paths of Post */
     private array $postRoots = [];
 
+    /** @var array<class-string, string> "direct_queries" option of the entities */
+    private array $entityModes = [];
+
     public function testADqlUpdateIsAudited(): void
     {
         $this->entityManager()->createQuery('UPDATE '.Post::class.' p SET p.title = :title WHERE p.id = :id')
@@ -242,6 +245,55 @@ final class DirectQueryAuditTest extends TestCase
         $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
     }
 
+    /**
+     * The option of an entity overrides that of the provider: only the statement on its table is audited.
+     */
+    public function testAnEntityAuditedWhileTheProviderIgnores(): void
+    {
+        $this->entityModes = [Post::class => Configuration::DIRECT_QUERIES_AUDIT];
+        $this->rebuild(['direct_queries' => Configuration::DIRECT_QUERIES_IGNORE]);
+
+        $this->connection()->executeStatement("UPDATE author SET fullname = 'x' WHERE id = 1");
+        $this->connection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 1");
+        $this->connection()->executeStatement("UPDATE author SET fullname = 'y' WHERE id = 1");
+
+        $this->assertCount(1, $this->newEntries('post_audit'));
+        $this->assertSame([], $this->newEntries('author_audit'));
+        $this->assertSame([], $this->logs);
+    }
+
+    public function testAnEntityIgnoredOrWarnedWhileTheProviderAudits(): void
+    {
+        $this->entityModes = [Author::class => Configuration::DIRECT_QUERIES_WARN, Comment::class => Configuration::DIRECT_QUERIES_IGNORE];
+        $this->rebuild([]);
+        $comment = $this->connection()->quoteSingleIdentifier('comment');
+
+        $this->connection()->executeStatement("UPDATE author SET fullname = 'x' WHERE id = 1");
+        $this->connection()->executeStatement('DELETE FROM '.$comment.' WHERE id = 1');
+        $this->connection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 1");
+
+        $this->assertSame([], $this->newEntries('author_audit'));
+        $this->assertSame([], $this->newEntries('comment_audit'));
+        $this->assertCount(1, $this->newEntries('post_audit'));
+        $this->assertSame(['author'], array_map(static fn (array $log): mixed => $log[1]['table'], $this->logs), 'Only the statement on the table of the warned entity is reported.');
+    }
+
+    /**
+     * A statement on several tables is refused for the first one that is not ignored.
+     */
+    public function testAStatementOnSeveralTablesWhoseFirstIsIgnored(): void
+    {
+        $this->entityModes = [Author::class => Configuration::DIRECT_QUERIES_IGNORE];
+        $this->rebuild([]);
+
+        try {
+            $this->connection()->executeStatement('DELETE FROM author WHERE id = 999; DELETE FROM post WHERE id = 999');
+            $this->fail('The statement is refused.');
+        } catch (UnauditableQueryException $exception) {
+            $this->assertSame('post', $exception->table);
+        }
+    }
+
     public function testAStatementOverTheLimitIsRefused(): void
     {
         $this->rebuild(['direct_queries_max_rows' => 2]);
@@ -402,19 +454,24 @@ final class DirectQueryAuditTest extends TestCase
 
     private function configureEntities(): void
     {
-        $this->provider->getConfiguration()->setEntities([
+        $entities = [
             Author::class => ['enabled' => true],
             Post::class => ['enabled' => true, 'roots' => $this->postRoots],
             Comment::class => ['enabled' => true],
             Tag::class => ['enabled' => true],
-        ]);
+        ];
+        foreach ($this->entityModes as $entity => $mode) {
+            $entities[$entity]['direct_queries'] = $mode;
+        }
+
+        $this->provider->getConfiguration()->setEntities($entities);
     }
 
     private function createAndInitDoctrineProvider(): void
     {
-        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration([
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration($this->options + [
             'direct_queries' => Configuration::DIRECT_QUERIES_AUDIT,
-        ] + $this->options));
+        ]));
 
         $this->provider->setLogger(new class($this->logs) extends AbstractLogger {
             /**
@@ -460,7 +517,7 @@ final class DirectQueryAuditTest extends TestCase
     private function entityManager(): EntityManagerInterface
     {
         $entityManager = $this->provider->getAuditingServiceForEntity(Post::class)->getEntityManager();
-        foreach (['post_audit', 'comment_audit'] as $auditTable) {
+        foreach (['post_audit', 'comment_audit', 'author_audit'] as $auditTable) {
             $this->seeded[$auditTable] ??= (int) $entityManager->getConnection()->fetchOne('SELECT MAX(id) FROM '.$auditTable);
         }
 

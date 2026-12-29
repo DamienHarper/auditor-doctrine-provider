@@ -7,6 +7,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
 use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\SqlStatement;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -256,6 +257,37 @@ final class SqlStatementTest extends TestCase
             SqlStatement::redact("UPDATE post SET title = 'secret', body = 'it''s' /* token */, views = 1.5 WHERE id = ? AND x = :x", false),
         );
         $this->assertSame('UPDATE t1 SET a = ?', SqlStatement::redact("UPDATE t1 SET a = 'it\\'s'", true), 'Names keep their digits.');
+    }
+
+    #[TestWith(['UPDATE t SET a = "hunter2", `b` = 0x1F WHERE id = 1e5', true, 'UPDATE t SET a = ?, `b` = ? WHERE id = ?'], 'MySQL')]
+    #[TestWith(['UPDATE "t" SET a = $$it\'s; secret$$, b = $x$a$$b$x$ WHERE id = $1', false, 'UPDATE "t" SET a = ?, b = ? WHERE id = $?'], 'dollar quotes')]
+    #[TestWith(["UPDATE t SET a = E'it\\'s secret', b = e'x''y' WHERE c = .5", false, 'UPDATE t SET a = ?, b = ? WHERE c = ?'], 'escaped strings of PostgreSQL')]
+    #[TestWith(["UPDATE t SET a = X'1F', b2 = -1.5E-3, c = 0b11 LIMIT 10", false, 'UPDATE t SET a = X?, b2 = -?, c = ? LIMIT ?'], 'numbers')]
+    public function testRedactTheLiteralsOfEachDatabase(string $sql, bool $backslashEscapes, string $expected): void
+    {
+        $this->assertSame($expected, SqlStatement::redact($sql, $backslashEscapes));
+    }
+
+    public function testAStringThatHoldsAKeywordIsNotRead(): void
+    {
+        $statement = SqlStatement::parse("UPDATE t SET a = E'\\' WHERE ', b = $\$ WHERE '$\$ WHERE id = ?", false);
+
+        $this->assertSame('id = ?', $statement?->where);
+        $this->assertSame(['a', 'b'], $statement->assignedColumns);
+    }
+
+    public function testBytesThatAreNotUtf8(): void
+    {
+        $statement = SqlStatement::parse("UPDATE posts SET title = 'caf\xE9' WHERE id = 1", true);
+        $this->assertSame('posts', $statement?->table);
+        $this->assertSame('id = 1', $statement->where);
+
+        $this->assertSame('café', SqlStatement::parse('DELETE FROM Café', true)?->table);
+    }
+
+    public function testANameThatStartsWithADigit(): void
+    {
+        $this->assertSame('2fa_codes', SqlStatement::parse('DELETE FROM 2fa_codes', true)?->table);
     }
 
     public function testNormalize(): void

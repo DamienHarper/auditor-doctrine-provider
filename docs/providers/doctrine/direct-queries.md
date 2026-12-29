@@ -48,6 +48,40 @@ $configuration = new Configuration([
 The `AuditorMiddleware` must be configured on the connection (it already must be for anything to be audited), and the
 connection must be the one of an auditing entity manager.
 
+### 🎯 Per entity
+
+An entity can set its own mode, whatever the option of the provider: its `direct_queries` option, or the
+`directQueries` argument of `#[Auditable]` (auditor 5.4). The configured option takes precedence over the attribute;
+`null` (the default of both) leaves the choice to the provider option. Auditing the direct queries of one entity
+only, the one that a bulk statement changes, costs nothing to the others:
+
+```php
+#[Auditable(directQueries: 'audit')]
+class Price {}
+```
+
+```php
+$configuration = new Configuration([
+    'direct_queries' => 'ignore',      // the default
+    'entities' => [
+        Price::class => ['direct_queries' => 'audit'],
+        Stat::class => ['direct_queries' => 'ignore'],   // with 'audit' or 'warn' for the provider
+    ],
+]);
+```
+
+- **A table shared by several entities** (a single table inheritance) takes the strongest mode of its audited entities
+  (`'audit'`, then `'warn'`, then `'ignore'`): a statement on the table is audited when one of them is.
+- **A statement on several tables** (refused, see [below](#-statements-that-cannot-be-audited)) is looked at for the
+  first of its tables whose entities do not ignore it.
+- **`direct_queries_max_rows` and `direct_queries_unsupported`** stay options of the provider.
+- **With `'ignore'` for the provider**, the middleware looks at the first statement that may write (an `UPDATE`,
+  `DELETE`, `TRUNCATE` or `WITH` on the connection), which reads the options of the entities; when none sets another
+  mode, it stops looking at anything. An invalid value throws then (`InvalidArgumentException`), and when the
+  attribute is read for `#[Auditable]`. Once the middleware has stopped looking, an option set at runtime
+  (`setEntities()`) is seen only when the provider is built again (registered again, as in the next request of a
+  container).
+
 ## 📣 The warning
 
 The warning goes to the logger of the provider (`DoctrineProvider::setLogger()`, the `auditor` channel in a Symfony
@@ -250,7 +284,9 @@ former collection without removing them from the unit of work, so they get no `r
 
 ## ⏱️ Cost
 
-With `'ignore'` (the default), nothing is looked at. Otherwise:
+With `'ignore'` (the default) for the provider and every entity, only the first statement that may write is looked
+at (the options of the entities are read then), and nothing afterwards. Otherwise, even when a single entity sets
+another mode, every statement of the connection pays the first two steps below, and every direct query the third:
 
 - every statement prepared or run on the connection costs a test of its first letter (after its comments);
 - an `UPDATE` or a `DELETE` costs a look at the call stack (30 frames at most), which tells the statements of a

@@ -51,6 +51,8 @@ final readonly class SqlStatement
 
     private const int PUNCTUATION = 6;
 
+    private const int NUMBER = 7;
+
     /**
      * @param self::DELETE|self::UPDATE $kind
      * @param null|string               $table           table written to, lowercase, without quotes, with its schema;
@@ -125,7 +127,9 @@ final readonly class SqlStatement
         foreach (self::tokenize($sql, $backslashEscapes) as [$type, $text, $start]) {
             $gap = mb_substr($sql, $end, $start - $end, '8bit');
             $redacted .= '' === mb_trim($gap) ? $gap : ' ';
-            $redacted .= self::STRING === $type || 1 === preg_match('~^\d[\d.]*$|^\.\d~', $text) ? '?' : $text;
+            // MySQL and MariaDB read "…" as a string, unless their SQL mode has ANSI_QUOTES
+            $isLiteral = self::STRING === $type || self::NUMBER === $type || ($backslashEscapes && self::NAME === $type && '"' === $text[0]);
+            $redacted .= $isLiteral ? '?' : $text;
             $end = $start + mb_strlen($text, '8bit');
         }
 
@@ -520,13 +524,18 @@ final readonly class SqlStatement
      */
     private static function tokenize(string $sql, bool $backslashEscapes): array
     {
-        $string = $backslashEscapes ? "'(?:[^'\\\\]|\\\\.|'')*+'" : "'(?:[^']|'')*+'";
+        // PostgreSQL has other strings: E'it\'s' and $tag$it's$tag$
+        $string = $backslashEscapes
+            ? "'(?:[^'\\\\]|\\\\.|'')*+'"
+            : "[eE]'(?:[^'\\\\]|\\\\.|'')*+'|'(?:[^']|'')*+'|\\$(?<tag>[A-Za-z_]\\w*+|)\\$.*?\\$\\k<tag>\\$";
         $quoted = $backslashEscapes ? '"(?:[^"\\\]|\\\.|"")*+"' : '"(?:[^"]|"")*+"';
         $comment = '--[^\r\n]*+|/\*.*?\*/'.($backslashEscapes ? '|#[^\r\n]*+' : '');
-        // a string or a name left open at the end of the statement is read to the end, as the database would refuse it
+        // a string or a name left open at the end of the statement is read to the end, as the database would refuse it;
+        // read byte by byte: a literal may hold binary data, or text that is not UTF-8
         $pattern = '~\G(?:(?<space>\s++)|(?<comment>'.$comment.')|(?<string>'.$string."|'.*+)"
             .'|(?<name>'.$quoted.'|`(?:[^`]|``)*+`|\[[^\]]*+\]|"[^"]*+$|`[^`]*+$)'
-            .'|(?<positional>\?\?|\?)|(?<named>::|:[A-Za-z_]\w*+)|(?<word>[A-Za-z_][\w$]*+)|(?<other>[\d.]+|.))~su';
+            .'|(?<number>(?:0[xX][0-9A-Fa-f_]++|0[bB][01_]++|(?:\d[\d_]*+(?:\.\d*+)?|\.\d++)(?:[eE][+-]?\d++)?)(?![\w$\x80-\xff]))'
+            .'|(?<positional>\?\?|\?)|(?<named>::|:[A-Za-z_]\w*+)|(?<word>[\w\x80-\xff][\w$\x80-\xff]*+)|(?<other>.))~s';
 
         $tokens = [];
         $offset = 0;
@@ -543,6 +552,7 @@ final readonly class SqlStatement
             $type = match (true) {
                 null !== $matches['string'] => self::STRING,
                 null !== $matches['name'] => self::NAME,
+                null !== $matches['number'] => self::NUMBER,
                 null !== $matches['positional'] => '?' === $text ? self::POSITIONAL : self::PUNCTUATION,
                 null !== $matches['named'] => '::' === $text ? self::PUNCTUATION : self::NAMED,
                 null !== $matches['word'] => self::WORD,

@@ -125,6 +125,9 @@ final class Configuration implements ConfigurationInterface
      */
     private ?array $chainedAuditTables = null;
 
+    /** Whether a direct query may be looked at (see watchesDirectQueries()), once known. */
+    private ?bool $watchesDirectQueries = null;
+
     /**
      * Entities disabled by their configuration (before any runtime change), when "skip_disabled_entities" is on.
      *
@@ -251,6 +254,7 @@ final class Configuration implements ConfigurationInterface
         $this->initialized = false;
         $this->skippedEntities = null;
         $this->chainedAuditTables = null;
+        $this->watchesDirectQueries = null;
         $this->pendingEnabled = [];
 
         return $this;
@@ -520,6 +524,43 @@ final class Configuration implements ConfigurationInterface
     public function getDirectQueries(): string
     {
         return $this->directQueries;
+    }
+
+    /**
+     * What is done with the direct queries on the table of an entity: its "direct_queries" option
+     * (#[Auditable(directQueries: …)] or the entity configuration) when set, the "direct_queries" option of the
+     * provider otherwise.
+     *
+     * @return self::DIRECT_QUERIES_AUDIT|self::DIRECT_QUERIES_IGNORE|self::DIRECT_QUERIES_WARN
+     *
+     * @throws InvalidArgumentException when the option of the entity is not one of the modes nor null
+     */
+    public function getDirectQueriesFor(string $entity): string
+    {
+        $options = $this->getEntities()[$entity] ?? null;
+        $mode = \is_array($options) ? ($options['direct_queries'] ?? null) : null;
+
+        return match ($mode) {
+            null => $this->directQueries,
+            self::DIRECT_QUERIES_IGNORE, self::DIRECT_QUERIES_WARN, self::DIRECT_QUERIES_AUDIT => $mode,
+            default => throw new InvalidArgumentException(\sprintf('Entity "%s": "direct_queries" must be "ignore", "warn", "audit" or null, %s given.', $entity, get_debug_type($mode))),
+        };
+    }
+
+    /**
+     * Whether a direct query may be looked at: the "direct_queries" option of the provider or of an entity is not
+     * "ignore". Read once per set of entities.
+     */
+    public function watchesDirectQueries(): bool
+    {
+        if (self::DIRECT_QUERIES_IGNORE !== $this->directQueries) {
+            return true;
+        }
+
+        // loads the entities first: the attributes set them again, which forgets what was read of them
+        $entities = array_keys($this->getEntities());
+
+        return $this->watchesDirectQueries ??= array_any($entities, fn (int|string $entity): bool => self::DIRECT_QUERIES_IGNORE !== $this->getDirectQueriesFor((string) $entity));
     }
 
     /**

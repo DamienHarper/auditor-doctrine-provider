@@ -102,6 +102,7 @@ final readonly class AttributeLoader
             'max_age' => $auditableAttribute->maxAge,
             'max_entries' => $auditableAttribute->maxEntries,
             'integrity' => $auditableAttribute->integrity,
+            'direct_queries' => $auditableAttribute->directQueries,
         ];
     }
 

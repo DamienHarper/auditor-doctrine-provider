@@ -265,6 +265,7 @@ $configuration = new Configuration([
 | `max_entries`     | `?int`     | `null`  | Retention: number of most recent entries kept by `audit:clean` |
 | `roots`           | `list<string>` | `[]` | Audit root paths, merged with `#[AuditRoot]` (see [Histories](../../querying/history.md)) |
 | `integrity`       | `?bool`    | `null`  | Chains the entries of this entity, or not, whatever the `integrity` option of the provider (see [Integrity](integrity.md)) |
+| `direct_queries`  | `?string`  | `null`  | `'ignore'`, `'warn'` or `'audit'` for the direct queries on the table of this entity, whatever the `direct_queries` option of the provider (see [Direct Queries](direct-queries.md#-per-entity)) |
 
 `max_age` and `max_entries` take precedence over the `#[Auditable(maxAge: ..., maxEntries: ...)]` values, key by key:
 setting only `max_age` keeps the attribute `maxEntries`, and an explicit `null` disables the attribute value.
@@ -280,6 +281,7 @@ For an entity marked `#[Auditable]`, the configured options combine with the att
   in the configuration.
 - `integrity: true` or `false` takes precedence over `#[Auditable(integrity: ...)]`; `null` keeps the attribute value,
   then the `integrity` option of the provider.
+- `direct_queries` takes precedence over `#[Auditable(directQueries: ...)]` the same way.
 
 ## 👁️ Viewer Configuration
 

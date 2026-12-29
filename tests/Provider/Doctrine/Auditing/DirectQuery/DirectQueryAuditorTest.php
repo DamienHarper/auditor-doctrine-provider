@@ -19,6 +19,7 @@ use Doctrine\DBAL\Configuration as DbalConfiguration;
 use Doctrine\DBAL\Driver;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\Small;
@@ -87,6 +88,22 @@ final class DirectQueryAuditorTest extends TestCase
         }
 
         $this->assertSame([], $this->logs);
+    }
+
+    /**
+     * SQLite counts no row for a statement with a RETURNING clause: the number is unknown, and the statement reported.
+     */
+    public function testAStatementWithAReturningClause(): void
+    {
+        $connection = $this->entityManager()->getConnection();
+        $platform = $connection->getDatabasePlatform();
+        if ($platform instanceof AbstractMySQLPlatform) {
+            $this->markTestSkipped('No UPDATE … RETURNING on MySQL and MariaDB.');
+        }
+
+        $connection->executeQuery("UPDATE post SET title = 'x' WHERE id = 1 RETURNING id")->fetchAllAssociative();
+
+        $this->assertSame([$platform instanceof SQLitePlatform ? null : 1], array_map(static fn (array $log): mixed => $log[2]['rows'], $this->logs));
     }
 
     /**

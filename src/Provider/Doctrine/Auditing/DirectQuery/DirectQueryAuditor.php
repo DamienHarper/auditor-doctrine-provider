@@ -70,7 +70,7 @@ final class DirectQueryAuditor
      */
     public function isEnabled(): bool
     {
-        return Configuration::DIRECT_QUERIES_IGNORE !== $this->configuration()->getDirectQueries();
+        return $this->configuration()->watchesDirectQueries();
     }
 
     /**
@@ -98,6 +98,11 @@ final class DirectQueryAuditor
             }
 
             [$entityManager, $classes] = $tables[$table];
+            // a statement on several tables is looked at for the first one whose entities do not ignore it
+            $entities = array_values(array_filter(array_map(static fn (ClassMetadata $meta): string => $meta->getName(), $classes), $this->provider->isAudited(...)));
+            if ([] === $entities || Configuration::DIRECT_QUERIES_IGNORE === $this->modeOf($entities)) {
+                continue;
+            }
 
             return new DirectWrite($statement, $sql, $connection, $table, $entityManager, $classes, $statement->unsupported, $driverConnection->getAuditorDriver());
         }
@@ -119,7 +124,7 @@ final class DirectQueryAuditor
     public function run(DirectWrite $write, \Closure $execute, array $parameters = [], array $types = []): mixed
     {
         $entities = array_values(array_filter($write->entityNames(), $this->provider->isAudited(...)));
-        $mode = $this->configuration()->getDirectQueries();
+        $mode = $this->modeOf($entities);
         if ([] === $entities || Configuration::DIRECT_QUERIES_IGNORE === $mode) {
             return $execute();
         }
@@ -153,6 +158,24 @@ final class DirectQueryAuditor
         $this->tables = new \WeakMap();
         $this->statements = [];
         $this->redacted = [];
+    }
+
+    /**
+     * The mode of the entities stored in a table (a single table inheritance): the strongest of their
+     * "direct_queries" options, so that a statement is audited when one of them is.
+     *
+     * @param list<class-string> $entities
+     */
+    private function modeOf(array $entities): string
+    {
+        $modes = array_map($this->configuration()->getDirectQueriesFor(...), $entities);
+        foreach ([Configuration::DIRECT_QUERIES_AUDIT, Configuration::DIRECT_QUERIES_WARN] as $mode) {
+            if (\in_array($mode, $modes, true)) {
+                return $mode;
+            }
+        }
+
+        return Configuration::DIRECT_QUERIES_IGNORE;
     }
 
     /**
@@ -484,6 +507,11 @@ final class DirectQueryAuditor
     private function changedRows(DirectWrite $write, mixed $result): ?int
     {
         if (1 === preg_match('~^(?:\s++|/\*.*?\*/|--[^\n]*+\n)*+TRUNCATE\b~is', $write->sql)) {
+            return null;
+        }
+
+        // SQLite counts no row for a statement with a RETURNING clause
+        if ($write->connection->getDatabasePlatform() instanceof SQLitePlatform && 1 === preg_match('~\bRETURNING\b~i', $write->sql)) {
             return null;
         }
 

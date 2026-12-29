@@ -530,6 +530,14 @@ final class DoctrineProviderTest extends TestCase
         $this->assertSame(1_000, $options['max_entries']);
     }
 
+    public function testConfiguredDirectQueriesOverrideTheAttribute(): void
+    {
+        // RetentionEntity carries #[Auditable(directQueries: 'audit')]
+        $this->assertSame('audit', $this->loadAttributeEntityWith(['enabled' => true])['direct_queries']);
+        $this->assertSame('audit', $this->loadAttributeEntityWith(['enabled' => true, 'direct_queries' => null])['direct_queries'], 'null leaves the choice to the attribute.');
+        $this->assertSame('ignore', $this->loadAttributeEntityWith(['enabled' => true, 'direct_queries' => 'ignore'])['direct_queries']);
+    }
+
     public function testConfiguredRolesApplyToAnAuditableEntityWithoutSecurityAttribute(): void
     {
         // RetentionEntity carries #[Auditable] but no #[Security]

@@ -10,7 +10,7 @@ use Doctrine\ORM\Mapping as ORM;
 
 #[ORM\Entity]
 #[ORM\Table(name: 'retention_entity')]
-#[Auditable(maxAge: 'P7Y', maxEntries: 1_000)]
+#[Auditable(maxAge: 'P7Y', maxEntries: 1_000, directQueries: 'audit')]
 class RetentionEntity
 {
     public string $name = '';
