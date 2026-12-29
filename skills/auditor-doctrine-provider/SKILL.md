@@ -104,7 +104,8 @@ Entity options: `enabled`, `ignored_columns`, `audited_columns` (allowlist), `ro
 `max_age` (ISO 8601 duration) / `max_entries` (retention for `audit:clean`), `roots`, `integrity` (`?bool`, wins over
 `#[Auditable(integrity:)]` and the provider option; entities sharing an audit table must agree).
 Runtime: `$provider->getConfiguration()->enableAuditFor(Post::class)` / `disableAuditFor()`.
-Checks: `$provider->isAuditable($e)`, `isAudited($e)`, `isAuditedField($e, 'title')`.
+Checks: `$provider->isAuditable($e)`, `isAudited($e)`, `isAuditedField($e, 'title')`; `getNotAuditedReason($e, 'title')` says why not
+(`NotAuditedReason`, null when audited). Nothing is audited? Run `audit:doctor` first.
 
 ## Entity attributes (from the core, `DH\Auditor\Attribute`)
 
@@ -178,6 +179,7 @@ not drop its audit table.
 
 | Command | Class | Purpose |
 |---|---|---|
+| `audit:doctor` | `DoctorCommand` | Explain why changes are not audited (`[entity]`: field by field); exit 1 on an error |
 | `audit:schema:update` | `UpdateSchemaCommand` | Create/update audit tables; refuses while a v1 table exists |
 | `audit:schema:migrate` | `MigrateSchemaCommand` | Migrate v1 tables to v2 |
 | `audit:clean` | `CleanAuditLogsCommand` | Delete entries older than `keep` (default `P12M`), `--date`, `-x`/`-i`, `--dry-run`, `--no-confirm` |
