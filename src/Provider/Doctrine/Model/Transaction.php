@@ -35,10 +35,13 @@ final class Transaction extends BaseTransaction
     /**
      * @param ?string $transactionId identifier shared with another transaction model written in the same database
      *                               transaction, generated when null
+     * @param ?self   $outer         transaction model that keeps the identifiers of the entities deleted by all the
+     *                               flushes of that database transaction
      */
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
         private readonly ?string $transactionId = null,
+        private readonly ?self $outer = null,
     ) {
         $this->removedIds = new \WeakMap();
         $this->roots = new \WeakMap();
@@ -94,6 +97,14 @@ final class Transaction extends BaseTransaction
     public function getRemovedId(object $entity): mixed
     {
         return $this->removedIds[$entity] ?? null;
+    }
+
+    /**
+     * Returns the identifier captured for an entity deleted by any flush of the same database transaction, or null.
+     */
+    public function getFormerId(object $entity): mixed
+    {
+        return $this->getRemovedId($entity) ?? $this->outer?->getRemovedId($entity);
     }
 
     /**

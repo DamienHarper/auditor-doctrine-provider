@@ -33,6 +33,7 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Exception\ORMException;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
+use Doctrine\ORM\ORMInvalidArgumentException;
 
 /**
  * Reverts whole actions: the entities a transaction created are deleted, the ones it deleted are created again with
@@ -91,7 +92,7 @@ final readonly class Reverter implements ReverterInterface
                 if (!$plan->isEmpty()) {
                     try {
                         $stack->run(BlameContext::revert($transactionIds, $stack->current()), $entityManager->flush(...));
-                    } catch (DBALException|ORMException $exception) {
+                    } catch (DBALException|ORMException|ORMInvalidArgumentException $exception) {
                         throw $exception;
                     } catch (\Exception $exception) {
                         throw self::rejected($entries, $transactionIds, self::REFUSED, $exception);
@@ -409,7 +410,7 @@ final readonly class Reverter implements ReverterInterface
     {
         try {
             $change();
-        } catch (DBALException|ORMException $exception) {
+        } catch (DBALException|ORMException|ORMInvalidArgumentException $exception) {
             throw $exception;
         } catch (\Exception $exception) {
             $obstacles[] = new Obstacle(ObstacleKind::Rejected, $object, \sprintf('%s: %s', self::REFUSED, $exception->getMessage()));

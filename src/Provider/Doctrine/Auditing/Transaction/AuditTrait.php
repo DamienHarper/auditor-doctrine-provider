@@ -220,6 +220,27 @@ trait AuditTrait
     }
 
     /**
+     * The identifier of an entity that the database transaction deleted before its entries are written: Doctrine resets
+     * a generated one, and forgets a composite one. Null when the entity still has its own.
+     */
+    private function removedId(EntityManagerInterface $entityManager, mixed $entity, ?Transaction $transaction): mixed
+    {
+        if (!\is_object($entity) || !$transaction instanceof Transaction) {
+            return null;
+        }
+
+        $id = $transaction->getRemovedId($entity);
+        if (null !== $id) {
+            return $id;
+        }
+
+        // deleted by a later flush, unless it was persisted again since, with another identifier
+        $id = $transaction->getFormerId($entity);
+
+        return null === $id || $entityManager->contains($entity) ? null : $id;
+    }
+
+    /**
      * Type converts the input value and returns it.
      *
      * @throws Exception
@@ -327,7 +348,7 @@ trait AuditTrait
     {
         $meta ??= $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
         $connection = $entityManager->getConnection();
-        $source = $this->summarize($entityManager, $entity, [], $meta);
+        $source = $this->summarize($entityManager, $entity, [], $meta, $this->removedId($entityManager, $entity, $transaction));
         $changes = [];
         $deepDiffs = [];
 
@@ -386,8 +407,8 @@ trait AuditTrait
                 && $meta->hasAssociation($fieldName)
                 && $meta->isSingleValuedAssociation($fieldName)
             ) {
-                $o = $this->summarize($entityManager, $old, knownId: \is_object($old) ? $transaction?->getRemovedId($old) : null);
-                $n = $this->summarize($entityManager, $new, knownId: \is_object($new) ? $transaction?->getRemovedId($new) : null);
+                $o = $this->summarize($entityManager, $old, knownId: $this->removedId($entityManager, $old, $transaction));
+                $n = $this->summarize($entityManager, $new, knownId: $this->removedId($entityManager, $new, $transaction));
             }
 
             if ($o !== $n) {
@@ -494,7 +515,7 @@ trait AuditTrait
                 continue;
             }
 
-            $changes[$fieldName] = ['new' => null, 'old' => $this->maskedValue($masks, $fieldName, $this->summarize($entityManager, $target, [], null, $transaction?->getRemovedId($target)))];
+            $changes[$fieldName] = ['new' => null, 'old' => $this->maskedValue($masks, $fieldName, $this->summarize($entityManager, $target, [], null, $this->removedId($entityManager, $target, $transaction)))];
         }
 
         return [

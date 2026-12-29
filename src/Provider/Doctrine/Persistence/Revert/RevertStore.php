@@ -54,9 +54,6 @@ final class RevertStore implements RevertStoreInterface
     /** @var array<string, true> objects whose row is locked */
     private array $locked = [];
 
-    /** @var array<string, array<string, true>> fields that the entries of an entity do not tell, by class */
-    private array $unreadable = [];
-
     /** @var array<string, list<Entry>> entries read by history(), by class */
     private array $history = [];
 
@@ -82,10 +79,11 @@ final class RevertStore implements RevertStoreInterface
         $meta = $this->metadata($object->class);
         \assert($meta instanceof ClassMetadata);
         $values = [];
+        $unreadable = [];
         // the "ignored_columns_resolver" decides for each entity
         foreach ([...array_keys($meta->fieldMappings), ...array_keys($meta->associationMappings)] as $name) {
             if ($name !== $this->softDeleteField($object->class) && $this->isIgnored($entity, $name)) {
-                $this->unreadable[$object->class][$name] = true;
+                $unreadable[$name] = true;
             }
         }
 
@@ -98,7 +96,7 @@ final class RevertStore implements RevertStoreInterface
                 $value = $this->value($this->entityManager->getConnection(), $type, $property);
                 if (!str_starts_with($type::class, 'Doctrine\DBAL\Types\\') && $value !== $this->value($this->entityManager->getConnection(), $type, $property)) {
                     // a type that never writes a value twice in the same way (encryption with a nonce)
-                    $this->unreadable[$object->class][$name] = true;
+                    $unreadable[$name] = true;
 
                     continue;
                 }
@@ -108,7 +106,7 @@ final class RevertStore implements RevertStoreInterface
         }
 
         foreach ($meta->associationMappings as $name => $mapping) {
-            if ($mapping->isToOneOwningSide() && !isset($this->unreadable[$object->class][$name])) {
+            if ($mapping->isToOneOwningSide()) {
                 $target = DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity);
                 $values[$name] = \is_object($target) ? $this->reference($target) : null;
             }
@@ -116,7 +114,7 @@ final class RevertStore implements RevertStoreInterface
 
         $softDeleteField = $this->softDeleteField($object->class);
 
-        return new ObjectState($values, null !== $softDeleteField && null !== ($values[$softDeleteField] ?? null));
+        return new ObjectState($values, null !== $softDeleteField && null !== ($values[$softDeleteField] ?? null), $unreadable);
     }
 
     public function field(string $class, string $field): ?Field
@@ -128,7 +126,7 @@ final class RevertStore implements RevertStoreInterface
 
         $config = $this->entityConfig($class);
         $isMasked = isset($config['masks'][$field]);
-        $isUnreadable = isset($this->unreadable[$class][$field]) || $field !== $this->softDeleteField($class)
+        $isUnreadable = $field !== $this->softDeleteField($class)
             && (isset($config['ignored_columns'][$field]) || null !== $config['audited_columns'] && !isset($config['audited_columns'][$field]));
         if ($meta->hasField($field) && !isset($meta->embeddedClasses[$field])) {
             $mapping = $meta->getFieldMapping($field);

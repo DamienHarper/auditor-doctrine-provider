@@ -262,6 +262,42 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame($first->id, $this->entityManager()->find(Sheet::class, $uuid)?->product->id);
     }
 
+    public function testAnEntityDeletedByALaterFlushOfTheTransactionIsReferredToAgain(): void
+    {
+        [$first, $second] = [$this->product(), $this->product()];
+        $id = $first->id;
+        $sheet = new Sheet('5f0c2c9e-8a63-4f0e-9d8b-0d2c1b5a7e11', $first);
+        $this->flush(fn () => $this->entityManager()->persist($sheet), Sheet::class);
+        $transaction = $this->flush(fn () => $this->entityManager()->wrapInTransaction(static function (EntityManagerInterface $entityManager) use ($sheet, $first, $second): void {
+            $sheet->product = $second;
+            $entityManager->flush();
+            $entityManager->remove($first);
+        }), Sheet::class);
+
+        new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
+        $this->entityManager()->clear();
+        $this->assertSame($id, $this->entityManager()->find(Sheet::class, $sheet->uuid)?->product->id);
+    }
+
+    /**
+     * The "ignored_columns_resolver" decides for each entity: the other ones are reverted.
+     */
+    public function testAFieldThatIsNotAuditedForOneEntity(): void
+    {
+        [$first, $second] = [$this->product(), $this->product()];
+        $transaction = $this->flush(static function () use ($first, $second): void {
+            $first->price = '15.00';
+            $second->price = '15.00';
+        }, Product::class);
+        $this->provider->getConfiguration()->setIgnoredColumnsResolver(static fn (object $entity): array => $entity instanceof Product && $entity->id === $first->id ? ['price'] : []);
+
+        $plan = new Reverter($this->provider)->plan($transaction);
+        $this->assertSame([[ObstacleKind::UnreadableValue, (string) $first->id]], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->object->id], $plan->obstacles));
+        new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
+        $this->assertEqualsWithDelta(15.0, (float) $this->row($first->id)['price'], 0.001);
+        $this->assertEqualsWithDelta(12.5, (float) $this->row($second->id)['price'], 0.001);
+    }
+
     public function testTheKeyOfAnEntityThatIsNotAuditedIsNoError(): void
     {
         $entityManager = $this->entityManager();

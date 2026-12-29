@@ -88,6 +88,8 @@ They add to the [limits that do not depend on the provider](https://damienharper
   them. Those written on the change of another field (`on: 'change'`) are put back like the others.
 - A JSON document that provider 2.3 or before recorded as replaced by `null` is rebuilt from the previous entries of the
   entity; without its creation or its snapshot, it is not put back.
+- An entity that several flushes of one transaction changed, then deleted, has no identifier in the entries that provider
+  2.3 or before wrote for these changes: the revert does not know them.
 - An entity cannot be deleted while another one, which the action did not create, refers to it or is linked to it, nor
   when that takes another one along (`cascade: ['remove']`, `orphanRemoval`).
 - Doctrine inserts before it deletes: an action that replaced an entity by another one with the same unique value (in

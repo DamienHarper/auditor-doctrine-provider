@@ -161,7 +161,8 @@ final class DoctrineSubscriber implements ResetInterface
         unset($this->pendingTransactions[$entityManagerId]);
 
         $driver = $this->auditorDriver($entityManager);
-        $transaction = new Transaction($entityManager, $this->transaction($entityManager, $driver)->getTransactionId());
+        $outer = $this->transaction($entityManager, $driver);
+        $transaction = new Transaction($entityManager, $outer->getTransactionId(), $outer);
         $transaction->setBlameContext($pending->getBlameContext());
         $this->confirmedTransactions[$entityManagerId][] = [$transaction, $driver?->getCurrentSavepoint()];
 
@@ -189,8 +190,10 @@ final class DoctrineSubscriber implements ResetInterface
             $transaction->dissociate($dto->source, $dto->getTarget(), $dto->getMapping());
         }
 
-        // Identifiers of the entities deleted by this flush, captured before Doctrine reset them.
+        // Identifiers of the entities deleted by this flush, captured before Doctrine reset them. The entries of the
+        // previous flushes are not written yet: they name these entities too.
         $transaction->rememberRemovedIdsOf($pending);
+        $outer->rememberRemovedIdsOf($pending);
     }
 
     public function postSoftDelete(LifecycleEventArgs $args): void

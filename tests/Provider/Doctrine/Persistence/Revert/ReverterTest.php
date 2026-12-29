@@ -27,6 +27,7 @@ use DH\Auditor\User\User;
 use Doctrine\DBAL\Exception as DBALException;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Events;
+use Doctrine\ORM\ORMInvalidArgumentException;
 use Gedmo\SoftDeleteable\SoftDeleteableListener;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -402,6 +403,23 @@ final class ReverterTest extends TestCase
         $transaction = $this->flush(static fn (): Author => $author->setFullname('Bob'));
         $error = $this->exceptionOfTheDatabase();
         $this->listen(Events::onFlush, static fn (): never => throw $error);
+
+        $this->expectExceptionObject($error);
+        new Reverter($this->provider)->revert($transaction);
+    }
+
+    /**
+     * A mistake in the mapping or in a listener, not a choice of the application.
+     */
+    #[TestWith([Events::preRemove])]
+    #[TestWith([Events::onFlush])]
+    public function testAnErrorOfDoctrineIsNotAnObstacle(string $event): void
+    {
+        $transaction = $this->flush(function (): void {
+            $this->author('Ann');
+        });
+        $error = new ORMInvalidArgumentException('A new entity was found through a relationship.');
+        $this->listen($event, static fn (): never => throw $error);
 
         $this->expectExceptionObject($error);
         new Reverter($this->provider)->revert($transaction);
