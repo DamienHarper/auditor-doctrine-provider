@@ -214,11 +214,20 @@ final class DirectQueryAuditorTest extends TestCase
         $this->assertSame([], $this->logs);
     }
 
+    public function testAnInsertIsReported(): void
+    {
+        $this->entityManager()->getConnection()->executeStatement("INSERT INTO tag (title) VALUES ('new'), ('newer')");
+
+        $this->assertCount(1, $this->logs);
+        $this->assertSame('INSERT', $this->logs[0][2]['type']);
+        $this->assertSame(2, $this->logs[0][2]['rows']);
+        $this->assertSame('INSERT INTO tag (title) VALUES (?), (?)', $this->logs[0][2]['sql']);
+    }
+
     public function testOtherStatementsAreNotReported(): void
     {
         $connection = $this->entityManager()->getConnection();
         $connection->executeQuery('SELECT * FROM post');
-        $connection->executeStatement("INSERT INTO tag (title) VALUES ('new')");
 
         // the audit tables are no table of an audited entity
         $connection->executeStatement('DELETE FROM post_audit WHERE id = 0');

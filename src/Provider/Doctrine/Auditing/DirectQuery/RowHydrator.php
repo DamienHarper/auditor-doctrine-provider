@@ -145,6 +145,37 @@ final readonly class RowHydrator
     }
 
     /**
+     * The changeset of the unit of work for a row inserted: every field and owning to-one association, from null to
+     * its value; the identifier left out when the database generates it (IDENTITY), as for a flush.
+     *
+     * @param ClassMetadata<object> $meta
+     * @param array<string, mixed>  $row
+     *
+     * @return array<string, array{null, mixed}>
+     */
+    public function insertion(ClassMetadata $meta, array $row): array
+    {
+        $changeset = [];
+        foreach (array_keys($meta->fieldMappings) as $field) {
+            if ($meta->isIdGeneratorIdentity() && $meta->isIdentifier($field)) {
+                continue;
+            }
+
+            if (\array_key_exists(mb_strtolower($meta->getColumnName($field)), $row)) {
+                $changeset[$field] = [null, $this->fieldValue($meta, $field, $row)];
+            }
+        }
+
+        foreach ($meta->associationMappings as $field => $mapping) {
+            if ($mapping->isToOneOwningSide()) {
+                $changeset[$field] = [null, $this->reference($meta, $field, $row)];
+            }
+        }
+
+        return $changeset;
+    }
+
+    /**
      * @param ClassMetadata<object> $meta
      * @param array<string, mixed>  $row
      */

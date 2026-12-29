@@ -200,9 +200,14 @@ final class TransactionProcessor implements TransactionProcessorInterface
     private function insert(EntityManagerInterface $entityManager, object $entity, array $ch, string $transactionId): void
     {
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
+        $diff = $this->diff($entityManager, $entity, $ch, $meta);
+        if (true === $this->currentTransaction?->isDirect()) {
+            $diff['direct'] = true;
+        }
+
         $this->audit([
             'action' => TransactionType::Insert,
-            'diff' => $this->diff($entityManager, $entity, $ch, $meta),
+            'diff' => $diff,
             'table' => $meta->getTableName(),
             'schema' => $meta->getSchemaName(),
             'id' => $this->id($entityManager, $entity, $meta),

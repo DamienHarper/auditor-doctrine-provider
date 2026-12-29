@@ -11,10 +11,12 @@ use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditorTest;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Driver\Exception as DriverException;
 use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\MariaDB1052Platform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
@@ -53,6 +55,14 @@ final class DirectQueryAuditor
     private \WeakMap $tables;
 
     /**
+     * Per connection of the driver (MySQL, MariaDB without INSERT … RETURNING): `innodb_autoinc_lock_mode` and
+     * `auto_increment_increment`.
+     *
+     * @var \WeakMap<AuditorConnection, array{int, int}>
+     */
+    private \WeakMap $autoIncrements;
+
+    /**
      * Per connection of the driver: the schema (database on MySQL) its unqualified names are in.
      *
      * @var \WeakMap<AuditorConnection, string>
@@ -73,6 +83,7 @@ final class DirectQueryAuditor
     {
         $this->tables = new \WeakMap();
         $this->defaultSchemas = new \WeakMap();
+        $this->autoIncrements = new \WeakMap();
     }
 
     /**
@@ -84,7 +95,8 @@ final class DirectQueryAuditor
     }
 
     /**
-     * The statement when it is an UPDATE, DELETE or TRUNCATE statement on the table of audited entities, null otherwise.
+     * The statement when it is an UPDATE, DELETE, TRUNCATE or INSERT statement on the table of audited entities, null
+     * otherwise.
      */
     public function inspect(AuditorConnection $driverConnection, string $sql): ?DirectWrite
     {
@@ -111,11 +123,19 @@ final class DirectQueryAuditor
             [$entityManager, $classes] = $found;
             // a statement on several tables is looked at for the first one whose entities do not ignore it
             $entities = array_values(array_filter(array_map(static fn (ClassMetadata $meta): string => $meta->getName(), $classes), $this->provider->isAudited(...)));
-            if ([] === $entities || Configuration::DIRECT_QUERIES_IGNORE === $this->modeOf($entities)) {
+            $mode = [] === $entities ? Configuration::DIRECT_QUERIES_IGNORE : $this->modeOf($entities);
+            if (Configuration::DIRECT_QUERIES_IGNORE === $mode) {
                 continue;
             }
 
-            return new DirectWrite($statement, $sql, $connection, $table, $entityManager, $classes, $statement->unsupported, $driverConnection->getAuditorDriver());
+            // the rows of an INSERT are read through a RETURNING clause where the database has one; the statement of
+            // the application, which returns no row, is run with it
+            $runSql = null;
+            if (SqlStatement::INSERT === $statement->kind && Configuration::DIRECT_QUERIES_AUDIT === $mode && null === $statement->unsupported && !$statement->returning && $this->hasInsertReturning($connection)) {
+                $runSql = preg_replace('~;\s*+$~', '', $sql)."\nRETURNING *";
+            }
+
+            return new DirectWrite($statement, $sql, $connection, $table, $entityManager, $classes, $statement->unsupported, $driverConnection->getAuditorDriver(), $runSql, $driverConnection);
         }
 
         return null;
@@ -137,14 +157,14 @@ final class DirectQueryAuditor
         $entities = array_values(array_filter($write->entityNames(), $this->provider->isAudited(...)));
         $mode = $this->modeOf($entities);
         if ([] === $entities || Configuration::DIRECT_QUERIES_IGNORE === $mode) {
-            return $execute();
+            return $this->withoutReturnedRows($write, $execute());
         }
 
         if (Configuration::DIRECT_QUERIES_AUDIT === $mode) {
             return $this->audit($write, $entities, $execute, $parameters, $types);
         }
 
-        $result = $execute();
+        $result = $this->withoutReturnedRows($write, $execute());
         $rows = $this->changedRows($write, $result);
         if (null === $rows || $rows > 0) {
             $this->provider->getLogger()->warning('A direct {type} statement on "{table}" changed rows of {entities} outside of a flush: its changes are not audited.', [
@@ -168,6 +188,7 @@ final class DirectQueryAuditor
     {
         $this->tables = new \WeakMap();
         $this->defaultSchemas = new \WeakMap();
+        $this->autoIncrements = new \WeakMap();
         $this->statements = [];
         $this->redacted = [];
     }
@@ -209,7 +230,7 @@ final class DirectQueryAuditor
         // by an onFlush listener): the changes of the statement join that transaction, a transaction of their own would
         // run the flusher before the flush has written anything
         $isOwnTransaction = !$connection->isTransactionActive() && [] === ($write->driver?->getFlusherList() ?? []);
-        $unsupported = $write->unsupported ?? $this->unsupported($write);
+        $unsupported = $write->unsupported ?? $this->unsupported($write) ?? $this->unsupportedInsert($write);
         // SQLite cannot commit while the rows of a RETURNING clause are left to read: the transaction of the statement
         // would end after the caller has read them, or never
         if (null === $unsupported && $isOwnTransaction && $write->statement->returning && $connection->getDatabasePlatform() instanceof SQLitePlatform) {
@@ -218,7 +239,7 @@ final class DirectQueryAuditor
 
         if (null !== $unsupported) {
             $this->refuse($write, $entities, $unsupported);
-            $result = $execute();
+            $result = $this->withoutReturnedRows($write, $execute());
             $this->reportUnaudited($write, $entities, $unsupported, $result);
             $this->dispatch($write, $entities, DirectQueryOutcome::NotAudited, $unsupported);
 
@@ -239,7 +260,9 @@ final class DirectQueryAuditor
 
         try {
             /** @var array{T, ?string, int} $recorded */
-            $recorded = $this->recordChanges($write, $entities, $run, $parameters, $types);
+            $recorded = SqlStatement::INSERT === $write->statement->kind
+                ? $this->recordInsertions($write, $entities, $run)
+                : $this->recordChanges($write, $entities, $run, $parameters, $types);
             if ($isOwnTransaction) {
                 $connection->commit();
             }
@@ -263,6 +286,204 @@ final class DirectQueryAuditor
         $this->dispatch($write, $entities, null === $reason ? DirectQueryOutcome::Audited : DirectQueryOutcome::NotAudited, $reason, $changes);
 
         return $result;
+    }
+
+    /**
+     * Runs an INSERT and records its rows: those returned by the RETURNING clause of the auditor, or read back by the
+     * identifiers the database generated (MySQL, MariaDB older than 10.5).
+     *
+     * @param list<class-string> $entities
+     * @param \Closure(): mixed  $execute
+     *
+     * @return array{mixed, ?string, int} the result of the statement (rows of the RETURNING clause of the auditor
+     *                                    replaced by their number), why it could not be audited (null when it was),
+     *                                    and the number of rows recorded
+     */
+    private function recordInsertions(DirectWrite $write, array $entities, \Closure $execute): array
+    {
+        $rows = new RowHydrator($write->entityManager, $write->classes[0]);
+        $maxRows = $this->configuration()->getDirectQueriesMaxRows();
+        $result = $execute();
+        $inserted = [];
+        if (null !== $write->runSql) {
+            \assert($result instanceof Result);
+            $count = 0;
+            while (false !== ($row = $result->fetchAssociative())) {
+                if (++$count <= $maxRows) {
+                    $inserted[] = self::readStreams($row);
+                }
+            }
+
+            $result->free();
+
+            $result = new InsertedRows($count);
+            // the identifier of the last row when the database generated it (PostgreSQL reads lastval() with a
+            // statement, MariaDB tells none for a statement with RETURNING)
+            $generated = $write->classes[0]->isIdGeneratorIdentity() || $write->classes[0]->isIdGeneratorSequence();
+            $lastInsertId = [] !== $inserted && $generated ? $rows->key($inserted[array_key_last($inserted)]) : null;
+        } else {
+            $count = (int) $this->changedRows($write, $result);
+            $lastInsertId = $this->wrappedLastInsertId($write);
+        }
+
+        // the reads and the audit INSERTs that follow change the last identifier of the connection: the application
+        // gets the one of its statement
+        if (null !== $lastInsertId && '' !== $lastInsertId) {
+            $write->driverConnection?->keepLastInsertId($lastInsertId);
+        }
+
+        if ($count > $maxRows) {
+            $reason = \sprintf('it inserted more than %d rows ("direct_queries_max_rows" option)', $maxRows);
+            $this->refuse($write, $entities, $reason);
+            $this->reportUnaudited($write, $entities, $reason, $result);
+
+            return [$result, $reason, 0];
+        }
+
+        if (null === $write->runSql && $count > 0) {
+            // consecutive identifiers (one row, or innodb_autoinc_lock_mode 0 or 1), apart by auto_increment_increment
+            $first = (int) $lastInsertId;
+            $increment = $this->autoIncrement($write)[1];
+            $inserted = array_values($this->reselectRows($write, $rows, array_map(static fn (int $k): string => (string) ($first + $k * $increment), range(0, $count - 1))));
+            if (\count($inserted) !== $count) {
+                $reason = \sprintf('%d of the %d rows it inserted could be read back by their identifiers', \count($inserted), $count);
+                $this->refuse($write, $entities, $reason);
+                $this->reportUnaudited($write, $entities, $reason, $result);
+
+                return [$result, $reason, 0];
+            }
+        }
+
+        $insertions = [];
+        foreach ($inserted as $row) {
+            $meta = $rows->classOf($row);
+            if ($meta instanceof ClassMetadata && \in_array($meta->getName(), $entities, true)) {
+                $insertions[] = [$rows->hydrate($meta, $row), $rows->insertion($meta, $row)];
+            }
+        }
+
+        if ([] !== $insertions) {
+            $this->provider->getDoctrineSubscriber()->addDirectChanges($write->entityManager, [], [], $insertions);
+        }
+
+        return [$result, null, \count($insertions)];
+    }
+
+    private function wrappedLastInsertId(DirectWrite $write): int|string|null
+    {
+        try {
+            return $write->driverConnection?->wrappedLastInsertId();
+        } catch (DriverException) {
+            // no identifier generated (no row inserted)
+            return null;
+        }
+    }
+
+    /**
+     * Why the rows of an INSERT cannot be read back, null when they can (or for another statement).
+     */
+    private function unsupportedInsert(DirectWrite $write): ?string
+    {
+        $statement = $write->statement;
+        if (SqlStatement::INSERT !== $statement->kind) {
+            return null;
+        }
+
+        if ($statement->returning) {
+            return 'it has a RETURNING clause of its own, which cannot hold the rows the audit reads';
+        }
+
+        $maxRows = $this->configuration()->getDirectQueriesMaxRows();
+        if (null !== $statement->insertedRows && $statement->insertedRows > $maxRows) {
+            return \sprintf('it inserts more than %d rows ("direct_queries_max_rows" option)', $maxRows);
+        }
+
+        if (null !== $write->runSql) {
+            return null;
+        }
+
+        if (!$write->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+            return 'its rows cannot be read back: the database has no INSERT … RETURNING (SQLite older than 3.35)';
+        }
+
+        // MySQL, MariaDB older than 10.5: the rows are read back by the identifiers the database generated
+        $meta = $write->classes[0];
+        if (!$meta->isIdGeneratorIdentity()) {
+            return 'without INSERT … RETURNING (MySQL), only rows whose identifier the database generates (IDENTITY) can be read back';
+        }
+
+        if (null === $statement->insertedColumns || \in_array(mb_strtolower($meta->getSingleIdentifierColumnName()), $statement->insertedColumns, true)) {
+            return 'it sets the identifier of the rows, which cannot be read back without INSERT … RETURNING (MySQL)';
+        }
+
+        if ($statement->ignoresConflicts) {
+            return 'the rows INSERT IGNORE skips leave gaps in the identifiers (MySQL): its rows cannot be read back';
+        }
+
+        if (1 !== $statement->insertedRows && 2 === $this->autoIncrement($write)[0]) {
+            return 'its rows may get identifiers that are not consecutive ("innodb_autoinc_lock_mode" is 2): they cannot be read back';
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether the database has INSERT … RETURNING: PostgreSQL, SQLite 3.35+, MariaDB 10.5+ (not MySQL).
+     */
+    private function hasInsertReturning(Connection $connection): bool
+    {
+        $platform = $connection->getDatabasePlatform();
+
+        return $platform instanceof PostgreSQLPlatform
+            || $platform instanceof MariaDB1052Platform
+            || ($platform instanceof SQLitePlatform && version_compare($connection->getServerVersion(), '3.35.0', '>='));
+    }
+
+    /**
+     * `innodb_autoinc_lock_mode` and `auto_increment_increment` of a MySQL connection, read once.
+     *
+     * @return array{int, int}
+     */
+    private function autoIncrement(DirectWrite $write): array
+    {
+        $key = $write->driverConnection;
+        if ($key instanceof AuditorConnection && isset($this->autoIncrements[$key])) {
+            return $this->autoIncrements[$key];
+        }
+
+        $row = $write->connection->fetchNumeric('SELECT @@innodb_autoinc_lock_mode, @@auto_increment_increment');
+        $values = [(int) (\is_array($row) && is_numeric($row[0] ?? null) ? $row[0] : 2), max(1, (int) (\is_array($row) && is_numeric($row[1] ?? null) ? $row[1] : 1))];
+        if ($key instanceof AuditorConnection) {
+            $this->autoIncrements[$key] = $values;
+        }
+
+        return $values;
+    }
+
+    /**
+     * The result the application gets for an INSERT run with the RETURNING clause of the auditor, when its rows are not
+     * recorded: the number of rows, no row.
+     *
+     * @template T
+     *
+     * @param T $result
+     *
+     * @return T
+     */
+    private function withoutReturnedRows(DirectWrite $write, mixed $result): mixed
+    {
+        if (null === $write->runSql || !$result instanceof Result) {
+            return $result;
+        }
+
+        $count = 0;
+        while (false !== $result->fetchNumeric()) {
+            ++$count;
+        }
+
+        $result->free();
+
+        return new InsertedRows($count);
     }
 
     /**

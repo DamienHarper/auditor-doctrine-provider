@@ -1,0 +1,411 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery;
+
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryEvent;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\DirectQueryOutcome;
+use DH\Auditor\Provider\Doctrine\Auditing\DirectQuery\UnauditableQueryException;
+use DH\Auditor\Provider\Doctrine\Configuration;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
+use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Doctrine\ORM\EntityManagerInterface;
+use PHPUnit\Framework\Attributes\Small;
+use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
+
+/**
+ * Direct INSERT statements with `direct_queries: 'audit'`.
+ *
+ * @internal
+ */
+#[Small]
+final class DirectQueryInsertTest extends TestCase
+{
+    use BlogSchemaSetupTrait;
+
+    /** @var array<string, mixed> */
+    private array $options = [];
+
+    /** @var list<array{string, array<string, mixed>}> */
+    private array $logs = [];
+
+    private ?int $seeded = null;
+
+    public function testAnInsertIsAudited(): void
+    {
+        $count = $this->connection()->executeStatement('INSERT INTO tag (title) VALUES (?)', ['New tag']);
+
+        $this->assertSame(1, $count, 'The number of rows, as without audit.');
+        $id = (int) $this->connection()->fetchOne("SELECT id FROM tag WHERE title = 'New tag'");
+        $entries = $this->newEntries();
+        $this->assertCount(1, $entries);
+        $this->assertSame('insert', $entries[0]['type']);
+        $this->assertSame((string) $id, (string) $entries[0]['object_id']);
+        $this->assertTrue($entries[0]['diffs']['direct']);
+        $this->assertSame(['title' => ['new' => 'New tag', 'old' => null]], $entries[0]['diffs']['changes'], 'The generated identifier is left out, as in a flush.');
+        $this->assertSame('New tag', $entries[0]['diffs']['source']['label']);
+    }
+
+    public function testTheRowsOfAnInsertAreAudited(): void
+    {
+        if (!$this->readsMultipleRows()) {
+            $this->expectRefusal('not consecutive', fn (): int|string => $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b'), ('c')"));
+
+            return;
+        }
+
+        $count = $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b'), ('c')");
+
+        $this->assertSame(3, $count);
+        $ids = array_map(strval(...), $this->connection()->fetchFirstColumn("SELECT id FROM tag WHERE title IN ('a', 'b', 'c') ORDER BY id"));
+        $entries = $this->newEntries();
+        $this->assertSame($ids, array_map(static fn (array $entry): string => (string) $entry['object_id'], $entries));
+        $this->assertSame(['a', 'b', 'c'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $entries));
+        $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
+    }
+
+    /**
+     * MySQL without RETURNING: the identifiers read back are apart by auto_increment_increment.
+     */
+    public function testTheIdentifiersApartByTheIncrement(): void
+    {
+        $connection = $this->connection();
+        if ($this->hasInsertReturning() || !$this->readsMultipleRows()) {
+            $this->markTestSkipped('MySQL with innodb_autoinc_lock_mode 0 or 1.');
+        }
+
+        $connection->executeStatement('SET SESSION auto_increment_increment = 3');
+
+        try {
+            $connection->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b'), ('c')");
+        } finally {
+            $connection->executeStatement('SET SESSION auto_increment_increment = 1');
+        }
+
+        $ids = array_map(intval(...), $connection->fetchFirstColumn("SELECT id FROM tag WHERE title IN ('a', 'b', 'c') ORDER BY id"));
+        $this->assertSame([$ids[0], $ids[0] + 3, $ids[0] + 6], $ids);
+        $this->assertSame($ids, array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries()));
+    }
+
+    public function testAnInsertSelectIsAudited(): void
+    {
+        $sql = 'INSERT INTO tag (title) SELECT title FROM post WHERE id <= 2';
+        if (!$this->readsMultipleRows()) {
+            $this->expectRefusal('not consecutive', fn (): int|string => $this->connection()->executeStatement($sql));
+
+            return;
+        }
+
+        $this->assertSame(2, $this->connection()->executeStatement($sql));
+        $this->assertSame(['First post', 'Second post'], $this->sorted(array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries())));
+    }
+
+    public function testAQueryAndAPreparedStatement(): void
+    {
+        $result = $this->connection()->executeQuery("INSERT INTO tag (title) VALUES ('by query')");
+        $this->assertSame([], $result->fetchAllAssociative(), 'The statement returns no row, as without audit.');
+        $this->assertSame(1, $result->rowCount());
+
+        $statement = $this->connection()->prepare('INSERT INTO tag (title) VALUES (?)');
+        $statement->bindValue(1, 'prepared 1');
+        $this->assertSame(1, $statement->executeStatement());
+        $statement->bindValue(1, 'prepared 2');
+        $this->assertSame(1, $statement->executeStatement());
+
+        $this->assertSame(['by query', 'prepared 1', 'prepared 2'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries()));
+    }
+
+    /**
+     * The reads of the auditor and the audit INSERTs written at the commit change the last identifier of the
+     * database: the application gets the one of its statement.
+     */
+    public function testTheLastInsertIdIsTheOneOfTheStatement(): void
+    {
+        $connection = $this->connection();
+        $connection->executeStatement("INSERT INTO tag (title) VALUES ('first')");
+        $this->assertSame($this->maxTagId(), (int) $connection->lastInsertId(), 'Outside of a transaction.');
+
+        $connection->beginTransaction();
+        $connection->executeStatement("INSERT INTO tag (title) VALUES ('second')");
+        $connection->commit();
+        $this->assertSame($this->maxTagId(), (int) $connection->lastInsertId(), 'After the commit of a transaction.');
+
+        // a flush gives the identifiers of its own INSERTs
+        $entityManager = $this->entityManager();
+        $author = new Author()->setFullname('Jane')->setEmail('jane@example.com');
+        $entityManager->persist($author);
+        $entityManager->flush();
+        $this->assertSame($author->getId(), (int) $connection->fetchOne("SELECT id FROM author WHERE fullname = 'Jane'"));
+        $this->assertCount(2, $this->newEntries());
+    }
+
+    public function testAnIdentifierSetByTheStatement(): void
+    {
+        $sql = "INSERT INTO tag (id, title) VALUES (100, 'set')";
+        if (!$this->hasInsertReturning()) {
+            $this->expectRefusal('it sets the identifier of the rows', fn (): int|string => $this->connection()->executeStatement($sql));
+
+            return;
+        }
+
+        $this->connection()->executeStatement($sql);
+
+        $entries = $this->newEntries();
+        $this->assertSame('100', (string) $entries[0]['object_id']);
+        $this->assertSame(['title'], array_keys($entries[0]['diffs']['changes']));
+    }
+
+    public function testUpsertsAreRefused(): void
+    {
+        $platform = $this->connection()->getDatabasePlatform();
+        $statements = $platform instanceof AbstractMySQLPlatform
+            ? ["INSERT INTO tag (id, title) VALUES (1, 'x') ON DUPLICATE KEY UPDATE title = 'x'", "REPLACE INTO tag (id, title) VALUES (1, 'x')"]
+            : ["INSERT INTO tag (id, title) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET title = 'x'"];
+        if ($platform instanceof SQLitePlatform) {
+            $statements[] = "INSERT OR REPLACE INTO tag (id, title) VALUES (1, 'x')";
+            $statements[] = "REPLACE INTO tag (id, title) VALUES (1, 'x')";
+        }
+
+        foreach ($statements as $sql) {
+            $this->expectRefusal('conflict with', fn (): int|string => $this->connection()->executeStatement($sql));
+        }
+
+        $this->assertSame(0, (int) $this->connection()->fetchOne("SELECT COUNT(*) FROM tag WHERE title = 'x'"), 'Refused before they run.');
+    }
+
+    /**
+     * Where RETURNING gives the rows inserted only, the rows skipped get no entry.
+     */
+    public function testTheRowsSkippedOnConflict(): void
+    {
+        $platform = $this->connection()->getDatabasePlatform();
+        $sql = match (true) {
+            $platform instanceof AbstractMySQLPlatform => "INSERT IGNORE INTO tag (id, title) VALUES (1, 'dup'), (100, 'new')",
+            $platform instanceof SQLitePlatform => "INSERT OR IGNORE INTO tag (id, title) VALUES (1, 'dup'), (100, 'new')",
+            default => "INSERT INTO tag (id, title) VALUES (1, 'dup'), (100, 'new') ON CONFLICT DO NOTHING",
+        };
+        if (!$this->hasInsertReturning()) {
+            $this->expectRefusal('it sets the identifier', fn (): int|string => $this->connection()->executeStatement($sql));
+            $this->expectRefusal('INSERT IGNORE skips', fn (): int|string => $this->connection()->executeStatement("INSERT IGNORE INTO tag (title) VALUES ('new')"));
+
+            return;
+        }
+
+        $this->assertSame(1, $this->connection()->executeStatement($sql));
+
+        $entries = $this->newEntries();
+        $this->assertCount(1, $entries);
+        $this->assertSame('100', (string) $entries[0]['object_id']);
+    }
+
+    public function testAReturningClauseOfTheStatementIsRefused(): void
+    {
+        if (!$this->hasInsertReturning()) {
+            $this->markTestSkipped('No INSERT … RETURNING.');
+        }
+
+        $this->expectRefusal('RETURNING clause of its own', fn (): array => $this->connection()->executeQuery("INSERT INTO tag (title) VALUES ('x') RETURNING id")->fetchAllAssociative());
+    }
+
+    public function testTheRowsOverTheLimit(): void
+    {
+        $this->rebuild(['direct_queries_max_rows' => 1]);
+
+        $this->expectRefusal('more than 1 rows', fn (): int|string => $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b')"));
+        $this->assertSame(0, (int) $this->connection()->fetchOne("SELECT COUNT(*) FROM tag WHERE title IN ('a', 'b')"), 'Refused before it runs.');
+
+        if (!$this->hasInsertReturning()) {
+            return;
+        }
+
+        // counted once it has run: rolled back
+        $this->expectRefusal('more than 1 rows', fn (): int|string => $this->connection()->executeStatement('INSERT INTO tag (title) SELECT title FROM post'));
+        $this->assertSame(0, (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM tag WHERE title IN (SELECT title FROM post)'));
+        $this->assertSame([], $this->newEntries());
+    }
+
+    public function testTheRowsOverTheLimitRunWithoutAuditWithLog(): void
+    {
+        $this->rebuild(['direct_queries_max_rows' => 1, 'direct_queries_unsupported' => Configuration::DIRECT_QUERIES_UNSUPPORTED_LOG]);
+        $events = $this->events();
+
+        $result = $this->connection()->executeQuery("INSERT INTO tag (title) VALUES ('a'), ('b')");
+
+        $this->assertSame([], $result->fetchAllAssociative());
+        $this->assertSame(2, $result->rowCount());
+        $this->assertSame([], $this->newEntries());
+        $this->assertCount(1, $this->logs);
+        $this->assertSame(2, $this->logs[0][1]['rows']);
+        $this->assertSame(DirectQueryOutcome::NotAudited, $events[0]->outcome);
+    }
+
+    public function testTheEntriesOfARolledBackTransactionAreNotWritten(): void
+    {
+        $connection = $this->connection();
+        $connection->beginTransaction();
+        $connection->executeStatement("INSERT INTO tag (title) VALUES ('rolled back')");
+        $connection->rollBack();
+
+        $this->assertSame([], $this->newEntries());
+    }
+
+    public function testAnEventTellsTheRowsAudited(): void
+    {
+        $events = $this->events();
+        $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('told')");
+
+        $this->assertCount(1, $events);
+        $this->assertSame(DirectQueryOutcome::Audited, $events[0]->outcome);
+        $this->assertSame(1, $events[0]->changes);
+        $this->assertSame("INSERT INTO tag (title) VALUES ('told')", $events[0]->sql, 'The statement of the application.');
+    }
+
+    public function testAFlushIsAuditedOnce(): void
+    {
+        $entityManager = $this->entityManager();
+        $entityManager->persist(new Tag()->setTitle('flushed'));
+        $entityManager->flush();
+
+        $entries = $this->newEntries();
+        $this->assertCount(1, $entries);
+        $this->assertArrayNotHasKey('direct', $entries[0]['diffs']);
+    }
+
+    private function configureEntities(): void
+    {
+        $this->provider->getConfiguration()->setEntities([
+            Author::class => ['enabled' => true],
+            Post::class => ['enabled' => true],
+            Comment::class => ['enabled' => true],
+            Tag::class => ['enabled' => true],
+        ]);
+    }
+
+    private function createAndInitDoctrineProvider(): void
+    {
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration($this->options + [
+            'direct_queries' => Configuration::DIRECT_QUERIES_AUDIT,
+        ]));
+
+        $this->provider->setLogger(new class($this->logs) extends AbstractLogger {
+            /**
+             * @param list<array{string, array<string, mixed>}> $logs
+             */
+            public function __construct(private array &$logs) {}
+
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                $this->logs[] = [(string) $message, $context];
+            }
+        });
+    }
+
+    /**
+     * @param \Closure(): mixed $statement
+     */
+    private function expectRefusal(string $reason, \Closure $statement): void
+    {
+        try {
+            $statement();
+            $this->fail('The statement is refused.');
+        } catch (UnauditableQueryException $exception) {
+            $this->assertStringContainsString($reason, $exception->getMessage());
+            $this->assertSame([Tag::class], $exception->entities);
+        }
+    }
+
+    /**
+     * Whether several rows of an INSERT can be read back: with INSERT … RETURNING, or innodb_autoinc_lock_mode 0 or 1.
+     */
+    private function readsMultipleRows(): bool
+    {
+        return $this->hasInsertReturning() || 2 !== (int) $this->connection()->fetchOne('SELECT @@innodb_autoinc_lock_mode');
+    }
+
+    private function hasInsertReturning(): bool
+    {
+        $platform = $this->connection()->getDatabasePlatform();
+
+        return !$platform instanceof AbstractMySQLPlatform || $platform instanceof MariaDBPlatform;
+    }
+
+    private function maxTagId(): int
+    {
+        return (int) $this->connection()->fetchOne('SELECT MAX(id) FROM tag');
+    }
+
+    /**
+     * @return \ArrayObject<int, DirectQueryEvent>
+     */
+    private function events(): \ArrayObject
+    {
+        $events = new \ArrayObject();
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(DirectQueryEvent::class, static function (DirectQueryEvent $event) use ($events): void {
+            $events[] = $event;
+        });
+
+        return $events;
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    private function rebuild(array $options): void
+    {
+        $this->options = $options;
+        $this->seeded = null;
+        $this->tearDown();
+        $this->setUp();
+    }
+
+    private function entityManager(): EntityManagerInterface
+    {
+        $entityManager = $this->provider->getAuditingServiceForEntity(Tag::class)->getEntityManager();
+        $this->seeded ??= (int) $entityManager->getConnection()->fetchOne('SELECT MAX(id) FROM tag_audit');
+
+        return $entityManager;
+    }
+
+    private function connection(): Connection
+    {
+        return $this->entityManager()->getConnection();
+    }
+
+    /**
+     * Entries of the tags written after the seeding, with their decoded diffs.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function newEntries(): array
+    {
+        $this->assertNotNull($this->seeded);
+        $rows = $this->connection()->fetchAllAssociative('SELECT * FROM tag_audit WHERE id > ? ORDER BY id', [$this->seeded]);
+
+        return array_map(static function (array $row): array {
+            $row['diffs'] = json_decode((string) $row['diffs'], true);
+
+            return $row;
+        }, $rows);
+    }
+
+    /**
+     * @param list<mixed> $values
+     *
+     * @return list<mixed>
+     */
+    private function sorted(array $values): array
+    {
+        sort($values);
+
+        return $values;
+    }
+}

@@ -107,16 +107,18 @@ final class DoctrineSubscriber implements ResetInterface
     }
 
     /**
-     * Records the changes of an UPDATE or DELETE statement run outside of a flush (`direct_queries: 'audit'`): they
+     * Records the changes of an UPDATE, DELETE or INSERT statement run outside of a flush (`direct_queries: 'audit'`): they
      * are written with the entries of the flushes when the database transaction is committed, unless it is rolled
      * back to a savepoint created before the statement.
      *
-     * @param list<array{object, array<string, array{mixed, mixed}>}> $updates  copies of the entities filled with their
-     *                                                                          new row, and their changesets
-     * @param list<array{object, mixed}>                              $removals copies of the entities filled with their
-     *                                                                          former row, and their identifiers
+     * @param list<array{object, array<string, array{mixed, mixed}>}> $updates    copies of the entities filled with their
+     *                                                                            new row, and their changesets
+     * @param list<array{object, mixed}>                              $removals   copies of the entities filled with their
+     *                                                                            former row, and their identifiers
+     * @param list<array{object, array<string, array{mixed, mixed}>}> $insertions copies of the entities filled with
+     *                                                                            their row, and their changesets
      */
-    public function addDirectChanges(EntityManagerInterface $entityManager, array $updates, array $removals): void
+    public function addDirectChanges(EntityManagerInterface $entityManager, array $updates, array $removals, array $insertions = []): void
     {
         $entityManagerId = spl_object_id($entityManager);
         $driver = $this->auditorDriver($entityManager);
@@ -125,6 +127,10 @@ final class DoctrineSubscriber implements ResetInterface
         $direct = new Transaction($entityManager, $transaction->getTransactionId());
         $direct->markDirect();
         $direct->setBlameContext($this->provider->getAuditor()->getConfiguration()->getBlameContextStack()->current());
+        foreach ($insertions as [$entity, $changeset]) {
+            $direct->insert($entity, $changeset);
+        }
+
         foreach ($updates as [$entity, $changeset]) {
             $direct->update($entity, $changeset);
         }
@@ -138,7 +144,7 @@ final class DoctrineSubscriber implements ResetInterface
         $configuration = $this->provider->getConfiguration();
         if ($configuration instanceof Configuration && $configuration->hasRoots()) {
             $this->rootResolver ??= new RootResolver($this->provider);
-            foreach ([...$updates, ...array_map(static fn (array $removal): array => [$removal[0], []], $removals)] as [$entity, $changeset]) {
+            foreach ([...$insertions, ...$updates, ...array_map(static fn (array $removal): array => [$removal[0], []], $removals)] as [$entity, $changeset]) {
                 if ($configuration->hasRoots(DoctrineHelper::getRealClassName($entity))) {
                     $direct->addRoots($entity, $this->rootResolver->resolve($entityManager, $entity, $changeset));
                 }

@@ -44,6 +44,12 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     /** Frames looked at to tell a statement of the persisters of the ORM. */
     private const int BACKTRACE_DEPTH = 30;
 
+    /** The last identifier of a direct INSERT audited, kept for the application until its next INSERT. */
+    private int|string|null $lastInsertId = null;
+
+    /** Whether the provider writes the audit entries (the flushers of a commit): its INSERTs are not the application's. */
+    private bool $writesAudit = false;
+
     public function __construct(ConnectionInterface $connection, private readonly AuditorDriver $auditorDriver)
     {
         parent::__construct($connection);
@@ -55,16 +61,16 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     }
 
     /**
-     * An UPDATE, DELETE or TRUNCATE statement on the table of audited entities run outside of a flush goes through the
-     * auditor of the direct queries (`direct_queries` option), here and in query() and exec().
+     * An UPDATE, DELETE, TRUNCATE or INSERT statement on the table of audited entities run outside of a flush goes
+     * through the auditor of the direct queries (`direct_queries` option), here and in query() and exec(). An INSERT
+     * audited may run with a RETURNING clause of the auditor ({@see DirectWrite::$runSql}).
      */
     #[\Override]
     public function prepare(string $sql): Statement
     {
-        $statement = parent::prepare($sql);
         $write = $this->directWrite($sql);
 
-        return null !== $write ? new AuditorStatement($statement, $write[0], $write[1]) : $statement;
+        return null !== $write ? new AuditorStatement(parent::prepare($write[1]->runSql ?? $sql), $write[0], $write[1]) : parent::prepare($sql);
     }
 
     #[\Override]
@@ -72,7 +78,30 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     {
         $write = $this->directWrite($sql);
 
-        return null !== $write ? $write[0]->run($write[1], fn (): Result => parent::query($sql)) : parent::query($sql);
+        return null !== $write ? $write[0]->run($write[1], fn (): Result => parent::query($write[1]->runSql ?? $sql)) : parent::query($sql);
+    }
+
+    /**
+     * The identifier of the last direct INSERT audited until the application runs another INSERT: the reads of the
+     * auditor and the audit INSERTs written at the commit change the one of the database.
+     */
+    #[\Override]
+    public function lastInsertId(): int|string
+    {
+        return $this->lastInsertId ?? parent::lastInsertId();
+    }
+
+    /**
+     * The last identifier of the database, as the wrapped connection reads it.
+     */
+    public function wrappedLastInsertId(): int|string
+    {
+        return parent::lastInsertId();
+    }
+
+    public function keepLastInsertId(int|string $lastInsertId): void
+    {
+        $this->lastInsertId = $lastInsertId;
     }
 
     /**
@@ -83,7 +112,13 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     public function exec(string $sql): int|string
     {
         $write = $this->directWrite($sql);
-        $result = null !== $write ? $write[0]->run($write[1], fn (): int|string => parent::exec($sql)) : parent::exec($sql);
+        if (null !== $write && null !== $write[1]->runSql) {
+            // the rows of the RETURNING clause are read from a result, which exec() has not
+            $runSql = $write[1]->runSql;
+            $result = $write[0]->run($write[1], fn (): Result => parent::query($runSql))->rowCount();
+        } else {
+            $result = null !== $write ? $write[0]->run($write[1], fn (): int|string => parent::exec($sql)) : parent::exec($sql);
+        }
 
         $firstLetter = mb_strtoupper(mb_ltrim($sql)[0] ?? '');
         if (('S' === $firstLetter || 'R' === $firstLetter) && 1 === preg_match(self::SAVEPOINT_PATTERN, $sql, $matches)) {
@@ -102,6 +137,8 @@ final class AuditorConnection extends AbstractConnectionMiddleware
     {
         $insertBuffer = $this->auditorDriver->getInsertBuffer();
 
+        $this->writesAudit = true;
+
         try {
             // A flusher may register another one, e.g. when a listener of the audit events flushes another entity
             // manager sharing this connection: it runs in the same pass, before the COMMIT.
@@ -116,6 +153,8 @@ final class AuditorConnection extends AbstractConnectionMiddleware
             // a failure fails the commit
             $insertBuffer->flush();
         } catch (\Throwable $throwable) {
+            $this->writesAudit = false;
+
             // DBAL counts the transaction as finished even though commit() threw, so nobody calls
             // rollBack() afterwards: the flusher would stay in the list and fail every later commit
             // on this connection, and the server-side transaction would stay open.
@@ -138,6 +177,8 @@ final class AuditorConnection extends AbstractConnectionMiddleware
 
             throw $failure;
         }
+
+        $this->writesAudit = false;
 
         try {
             parent::commit();
@@ -175,6 +216,11 @@ final class AuditorConnection extends AbstractConnectionMiddleware
      */
     private function directWrite(string $sql): ?array
     {
+        // an INSERT of the application gives the last identifier of the database again
+        if (null !== $this->lastInsertId && !$this->writesAudit && 1 === preg_match('~^(?:\s++|--[^\n]*+\n?|/\*.*?\*/)*+(?:INSERT|REPLACE)\b~is', $sql)) {
+            $this->lastInsertId = null;
+        }
+
         if (!$this->auditorDriver->watchesDirectQueries() || !SqlStatement::mayWrite($sql)) {
             return null;
         }
@@ -190,15 +236,19 @@ final class AuditorConnection extends AbstractConnectionMiddleware
             return null;
         }
 
+        // the table first (the audit INSERTs of the provider are on tables of no entity), then the call stack
+        $write = $auditor->inspect($this, $sql);
+        if (!$write instanceof DirectWrite) {
+            return null;
+        }
+
         foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, self::BACKTRACE_DEPTH) as $frame) {
             if (isset($frame['class']) && (str_starts_with($frame['class'], self::ORM_ENTITY_PERSISTERS) || self::ORM_MANY_TO_MANY_PERSISTER === $frame['class'])) {
                 return null;
             }
         }
 
-        $write = $auditor->inspect($this, $sql);
-
-        return $write instanceof DirectWrite ? [$auditor, $write] : null;
+        return [$auditor, $write];
     }
 
     private function isRolledBack(DriverException $exception): bool
