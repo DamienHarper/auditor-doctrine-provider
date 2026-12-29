@@ -56,6 +56,9 @@ use Symfony\Component\Uid\Ulid;
  *     E2E_DATABASE_URL=<url> vendor/bin/phpunit --group migration-e2e   (SQLite files without E2E_DATABASE_URL)
  * or make migration-e2e db=<sqlite|mysql|pgsql|mariadb>.
  *
+ * The same tests run on the entries of auditor 3.x (provider built in, no extra_data column), the version an application
+ * on Symfony 7.4 upgrades from: see docs/contributing.md.
+ *
  * @internal
  */
 #[Group('migration-e2e')]
@@ -401,6 +404,12 @@ final class MigrationEndToEndTest extends TestCase
                     $where = \sprintf('%s #%s', $table, $id);
                     $this->assertArrayHasKey($id, $rows, $where.' is missing.');
                     $row = $rows[$id];
+                    if ($connection->getDatabasePlatform() instanceof PostgreSQLPlatform) {
+                        // auditor 3.x writes JSON columns there, which keep the order of the keys, until
+                        // audit:schema:update turns them into JSONB.
+                        $legacy['diffs'] = $this->inJsonbOrder($legacy['diffs']);
+                        $row['diffs'] = $this->inJsonbOrder($row['diffs']);
+                    }
 
                     foreach (['type', 'object_id', 'discriminator', 'blame_id'] as $column) {
                         $this->assertSame($this->scalar($legacy[$column]), $this->scalar($row[$column]), \sprintf('%s: %s', $where, $column));
@@ -714,6 +723,26 @@ final class MigrationEndToEndTest extends TestCase
         ksort($types);
         $this->assertSame(['associate', 'dissociate', 'insert', 'remove', 'update'], array_keys($types));
         $this->assertGreaterThan(1_000, \count($this->snapshot[Environment::PRIMARY]['e2e_translation_audit']));
+    }
+
+    /**
+     * The JSON document with its keys in the order of a JSONB column: by length, then by bytes.
+     */
+    private function inJsonbOrder(?string $json): ?string
+    {
+        $sort = static function (mixed $value) use (&$sort): mixed {
+            if (!\is_array($value)) {
+                return $value;
+            }
+
+            if (!array_is_list($value)) {
+                uksort($value, static fn (int|string $a, int|string $b): int => [mb_strlen((string) $a, '8bit'), (string) $a] <=> [mb_strlen((string) $b, '8bit'), (string) $b]);
+            }
+
+            return array_map($sort, $value);
+        };
+
+        return null === $json ? null : json_encode($sort($this->json($json)), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
     }
 
     private function createProvider(): DoctrineProvider
