@@ -145,9 +145,26 @@ final class TransactionHydrator implements TransactionHydratorInterface
     private function rememberRemovedId(Transaction $transaction, EntityManagerInterface $entityManager, object $target): void
     {
         $targetMeta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($target));
-        $transaction->rememberRemovedId($target, $targetMeta->isIdentifierComposite
-            ? implode('-', $entityManager->getUnitOfWork()->getEntityIdentifier($target))
-            : $this->id($entityManager, $target, $targetMeta));
+        if (!$targetMeta->isIdentifierComposite && $targetMeta->hasField($targetMeta->getSingleIdentifierFieldName())) {
+            $transaction->rememberRemovedId($target, $this->id($entityManager, $target, $targetMeta));
+
+            return;
+        }
+
+        $parts = [];
+        foreach ($entityManager->getUnitOfWork()->getEntityIdentifier($target) as $part) {
+            $part = $part instanceof \BackedEnum ? $part->value : $part;
+            if (!\is_scalar($part) && !$part instanceof \Stringable) {
+                // an entity that is not audited may have any key: a summary goes without it
+                return;
+            }
+
+            $parts[] = $part instanceof \Stringable ? (string) $part : $part;
+        }
+
+        if ([] !== $parts) {
+            $transaction->rememberRemovedId($target, 1 === \count($parts) ? $parts[0] : implode('-', $parts));
+        }
     }
 
     private function hydrateWithScheduledCollectionUpdates(Transaction $transaction, EntityManagerInterface $entityManager): void

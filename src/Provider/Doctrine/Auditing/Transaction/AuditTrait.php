@@ -710,6 +710,9 @@ trait AuditTrait
                     $diff[$key] = ['new' => $new[$key], 'old' => $value];
                 }
             }
+        } elseif (null !== $old) {
+            // the whole value was removed
+            return $this->formatArray($old, 'old');
         }
 
         // Check for new elements in $new

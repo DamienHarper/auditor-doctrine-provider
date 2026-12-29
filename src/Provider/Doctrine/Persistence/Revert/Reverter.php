@@ -7,6 +7,7 @@ namespace DH\Auditor\Provider\Doctrine\Persistence\Revert;
 use DH\Auditor\Blame\BlameContext;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Exception\RevertException;
+use DH\Auditor\History\BlameOrigin;
 use DH\Auditor\Model\Entry;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
@@ -25,9 +26,11 @@ use DH\Auditor\Revert\RevertPlanner;
 use DH\Auditor\Tests\Provider\Doctrine\Persistence\Revert\ReverterTest;
 use Doctrine\Common\Collections\ArrayCollection;
 use Doctrine\Common\Collections\Collection;
+use Doctrine\DBAL\Exception as DBALException;
 use Doctrine\DBAL\Exception\ConstraintViolationException;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Exception\ORMException;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
 
@@ -43,6 +46,8 @@ use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
  */
 final readonly class Reverter implements ReverterInterface
 {
+    private const string REFUSED = 'A listener of the application refused the changes';
+
     public function __construct(private DoctrineProvider $provider) {}
 
     /**
@@ -84,14 +89,20 @@ final readonly class Reverter implements ReverterInterface
                 }
 
                 if (!$plan->isEmpty()) {
-                    $stack->run(BlameContext::revert($transactionIds, $stack->current()), $entityManager->flush(...));
+                    try {
+                        $stack->run(BlameContext::revert($transactionIds, $stack->current()), $entityManager->flush(...));
+                    } catch (DBALException|ORMException $exception) {
+                        throw $exception;
+                    } catch (\Exception $exception) {
+                        throw self::rejected($entries, $transactionIds, self::REFUSED, $exception);
+                    }
                 }
 
                 return $plan;
             });
         } catch (ConstraintViolationException $constraintViolationException) {
             // an unique value taken since, a row of a table that no entity maps…
-            throw self::rejected($entries, $transactionIds, $constraintViolationException);
+            throw self::rejected($entries, $transactionIds, 'The database refused the changes', $constraintViolationException);
         } finally {
             $identifiers->restore();
             $this->provider->getDoctrineSubscriber()->forget($entityManager);
@@ -104,7 +115,7 @@ final readonly class Reverter implements ReverterInterface
         foreach ($this->auditTables() as $class) {
             $query = RevertStore::query($this->provider, $class)->addFilter(new JsonFilter('blame', 'via.data.run', $run, '=', true));
             foreach ($query->execute() as $entry) {
-                if ('agent' === ($entry->via['type'] ?? null) && null !== $entry->transactionId) {
+                if (BlameOrigin::Agent === BlameOrigin::fromEntry($entry) && null !== $entry->transactionId) {
                     $transactionIds[$entry->transactionId] ??= $entry->getSortKey();
                 }
             }
@@ -153,10 +164,10 @@ final readonly class Reverter implements ReverterInterface
      * @param non-empty-list<Entry>  $entries
      * @param non-empty-list<string> $transactionIds
      */
-    private static function rejected(array $entries, array $transactionIds, ConstraintViolationException $exception): RevertException
+    private static function rejected(array $entries, array $transactionIds, string $reason, \Exception $exception): RevertException
     {
         $object = new Reference((string) ($entries[0]->getDiffSource()['class'] ?? $entries[0]->entity), $entries[0]->objectId);
-        $message = \sprintf('The database refused the changes: %s', $exception->getPrevious()?->getMessage() ?? $exception->getMessage());
+        $message = \sprintf('%s: %s', $reason, ($exception instanceof DBALException ? $exception->getPrevious() : null)?->getMessage() ?? $exception->getMessage());
 
         return new RevertException(new RevertPlan($transactionIds, [], [new Obstacle(ObstacleKind::Rejected, $object, $message)]), $exception);
     }
@@ -293,7 +304,7 @@ final readonly class Reverter implements ReverterInterface
         foreach ($plan->operations as $operation) {
             if (OperationKind::Create === $operation->kind) {
                 $entity = $created[(string) $operation->object];
-                $entityManager->persist($entity);
+                self::call($operation->object, static fn () => $entityManager->persist($entity), $obstacles);
                 $this->checkCreated($store, $entityManager->getClassMetadata($operation->object->class), $entity, $operation, $obstacles, $notices);
             }
         }
@@ -389,6 +400,23 @@ final readonly class Reverter implements ReverterInterface
     }
 
     /**
+     * Persists or removes an entity: a listener of the application may refuse it with an exception.
+     *
+     * @param \Closure(): void $change
+     * @param list<Obstacle>   $obstacles
+     */
+    private static function call(Reference $object, \Closure $change, array &$obstacles): void
+    {
+        try {
+            $change();
+        } catch (DBALException|ORMException $exception) {
+            throw $exception;
+        } catch (\Exception $exception) {
+            $obstacles[] = new Obstacle(ObstacleKind::Rejected, $object, \sprintf('%s: %s', self::REFUSED, $exception->getMessage()));
+        }
+    }
+
+    /**
      * Schedules the deletions, and looks for the entities that they would take along, or leave without the entity they
      * refer to.
      *
@@ -404,8 +432,10 @@ final readonly class Reverter implements ReverterInterface
         }
 
         $planned = array_filter(array_column($removed, 1));
-        foreach ($planned as $entity) {
-            $entityManager->remove($entity);
+        foreach ($removed as [$object, $entity]) {
+            if (null !== $entity) {
+                self::call($object, static fn () => $entityManager->remove($entity), $obstacles);
+            }
         }
 
         foreach ([...$entityManager->getUnitOfWork()->getScheduledEntityDeletions(), ...$this->orphans($entityManager, $store, $plan)] as $entity) {

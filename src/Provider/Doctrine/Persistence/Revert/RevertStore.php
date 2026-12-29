@@ -31,6 +31,8 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityNotFoundException;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
+use Gedmo\Blameable\BlameableListener;
+use Gedmo\IpTraceable\IpTraceableListener;
 use Gedmo\Mapping\MappedEventSubscriber;
 use Gedmo\SoftDeleteable\SoftDeleteableListener;
 use Gedmo\Timestampable\TimestampableListener;
@@ -51,6 +53,9 @@ final class RevertStore implements RevertStoreInterface
 
     /** @var array<string, true> objects whose row is locked */
     private array $locked = [];
+
+    /** @var array<string, array<string, true>> fields that the entries of an entity do not tell, by class */
+    private array $unreadable = [];
 
     /** @var array<string, list<Entry>> entries read by history(), by class */
     private array $history = [];
@@ -77,17 +82,33 @@ final class RevertStore implements RevertStoreInterface
         $meta = $this->metadata($object->class);
         \assert($meta instanceof ClassMetadata);
         $values = [];
+        // the "ignored_columns_resolver" decides for each entity
+        foreach ([...array_keys($meta->fieldMappings), ...array_keys($meta->associationMappings)] as $name) {
+            if ($name !== $this->softDeleteField($object->class) && $this->isIgnored($entity, $name)) {
+                $this->unreadable[$object->class][$name] = true;
+            }
+        }
+
         foreach (array_keys($meta->fieldMappings) as $name) {
             $field = $this->field($object->class, $name);
             if ($field instanceof Field && FieldKind::Unreadable !== $field->kind) {
                 $type = $this->getType($this->entityManager->getConnection(), $meta, $name);
                 \assert($type instanceof Type);
-                $values[$name] = $this->value($this->entityManager->getConnection(), $type, DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity));
+                $property = DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity);
+                $value = $this->value($this->entityManager->getConnection(), $type, $property);
+                if (!str_starts_with($type::class, 'Doctrine\DBAL\Types\\') && $value !== $this->value($this->entityManager->getConnection(), $type, $property)) {
+                    // a type that never writes a value twice in the same way (encryption with a nonce)
+                    $this->unreadable[$object->class][$name] = true;
+
+                    continue;
+                }
+
+                $values[$name] = $value;
             }
         }
 
         foreach ($meta->associationMappings as $name => $mapping) {
-            if ($mapping->isToOneOwningSide()) {
+            if ($mapping->isToOneOwningSide() && !isset($this->unreadable[$object->class][$name])) {
                 $target = DoctrineHelper::getReflectionPropertyValue($meta, $name, $entity);
                 $values[$name] = \is_object($target) ? $this->reference($target) : null;
             }
@@ -105,7 +126,10 @@ final class RevertStore implements RevertStoreInterface
             return null;
         }
 
-        $isMasked = isset($this->entityConfig($class)['masks'][$field]);
+        $config = $this->entityConfig($class);
+        $isMasked = isset($config['masks'][$field]);
+        $isUnreadable = isset($this->unreadable[$class][$field]) || $field !== $this->softDeleteField($class)
+            && (isset($config['ignored_columns'][$field]) || null !== $config['audited_columns'] && !isset($config['audited_columns'][$field]));
         if ($meta->hasField($field) && !isset($meta->embeddedClasses[$field])) {
             $mapping = $meta->getFieldMapping($field);
             $connection = $this->entityManager->getConnection();
@@ -117,7 +141,8 @@ final class RevertStore implements RevertStoreInterface
                 $isMasked => FieldKind::Masked,
                 $this->isAutomatic($meta, $field) => FieldKind::Automatic,
                 // nothing converts an auditable value back; a binary value may be written as the name of its resource
-                $type instanceof NeedsConversionToAuditableType,
+                // nor is a field that is not audited any more read from its former entries
+                $isUnreadable, $type instanceof NeedsConversionToAuditableType,
                 \in_array($typeName, [Types::BLOB, Types::BINARY], true) => FieldKind::Unreadable,
                 \in_array($type, DoctrineHelper::jsonTypes($connection), true) => FieldKind::Json,
                 default => FieldKind::Value,
@@ -125,7 +150,12 @@ final class RevertStore implements RevertStoreInterface
         }
 
         if ($meta->hasAssociation($field) && $meta->getAssociationMapping($field)->isToOneOwningSide()) {
-            return new Field($isMasked ? FieldKind::Masked : FieldKind::Association, $this->isNullableAssociation($meta, $field));
+            return new Field(match (true) {
+                $isMasked => FieldKind::Masked,
+                $this->isAutomatic($meta, $field) => FieldKind::Automatic,
+                $isUnreadable => FieldKind::Unreadable,
+                default => FieldKind::Association,
+            }, $this->isNullableAssociation($meta, $field));
         }
 
         return null;
@@ -228,10 +258,16 @@ final class RevertStore implements RevertStoreInterface
                     ->executeQuery()
                     ->fetchAllAssociative()
                 ;
+                $chainStart = null;
                 foreach ($rows as $row) {
                     $row = array_change_key_case($row);
-                    if (EntryHasher::isAltered($row)) {
-                        $id = is_numeric($row['id'] ?? null) ? (int) $row['id'] : 0;
+                    $id = is_numeric($row['id'] ?? null) ? (int) $row['id'] : 0;
+                    if (null === $row['hash']) {
+                        $chainStart ??= self::chainStart($query);
+                    }
+
+                    // written after a chained entry, one without hash lost it
+                    if (EntryHasher::isAltered($row) || null === $row['hash'] && $id > $chainStart) {
                         $object = $objects[$table][$id];
                         $obstacles[] = new Obstacle(ObstacleKind::Altered, $object, \sprintf('%s: its audit entry %d ("%s") was modified, or redacted, since it was written.', $object, $id, $query->getTable()));
                     }
@@ -371,6 +407,16 @@ final class RevertStore implements RevertStoreInterface
     }
 
     /**
+     * Id of the first chained entry of an audit table.
+     */
+    private static function chainStart(Query $query): int
+    {
+        $id = $query->getConnection()->createQueryBuilder()->select('MIN(id)')->from($query->getTable())->where('hash IS NOT NULL')->executeQuery()->fetchOne();
+
+        return is_numeric($id) ? (int) $id : PHP_INT_MAX;
+    }
+
+    /**
      * @param ClassMetadata<object> $meta
      */
     private function identifierValue(ClassMetadata $meta, Reference $object): mixed
@@ -405,9 +451,18 @@ final class RevertStore implements RevertStoreInterface
      */
     private function isAutomatic(ClassMetadata $meta, string $field): bool
     {
-        $timestamps = $this->gedmoConfiguration(TimestampableListener::class, $meta->getName())['update'] ?? [];
+        if ($meta->versionField === $field) {
+            return true;
+        }
 
-        return $meta->versionField === $field || \is_array($timestamps) && \in_array($field, $timestamps, true);
+        foreach ([TimestampableListener::class, BlameableListener::class, IpTraceableListener::class] as $listenerClass) {
+            $fields = $this->gedmoConfiguration($listenerClass, $meta->getName())['update'] ?? [];
+            if (\is_array($fields) && \in_array($field, $fields, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

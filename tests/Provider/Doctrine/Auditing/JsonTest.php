@@ -253,6 +253,22 @@ final class JsonTest extends TestCase
         ], $entry->getDiffs(), 'audit entry diffs is ok.');
     }
 
+    public function testJsonReplacedByNullKeepsWhatWasRemoved(): void
+    {
+        $services = [DummyEntity::class => $this->provider->getStorageServiceForEntity(DummyEntity::class)];
+        $dummy = new DummyEntity();
+        $dummy->setLabel('label')->setJsonArray(['a' => 1, 'b' => ['c' => null, 'd' => 2]]);
+        $services[DummyEntity::class]->getEntityManager()->persist($dummy);
+        $this->flushAll($services);
+
+        $dummy->setJsonArray(null);
+        $this->flushAll($services);
+
+        $entry = $this->createReader()->createQuery(DummyEntity::class)->execute()[0];
+        $this->assertSame(['json_array' => ['a' => ['old' => 1], 'b' => ['c' => ['old' => null], 'd' => ['old' => 2]]]], $entry->getDiffs());
+        $this->assertSame(['json_array'], $this->fetchRawDiffs($entry)['deep_diffs'] ?? null);
+    }
+
     /**
      * A JSON value whose root only has "new"/"old" keys yields a deep diff with the shape of a
      * field diff: {"new": 1} updated to {"new": 2} is stored as {"new": {"new": 2, "old": 1}}.

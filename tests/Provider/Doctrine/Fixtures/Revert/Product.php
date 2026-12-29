@@ -64,6 +64,9 @@ class Product
     #[ORM\Column(type: Types::BINARY, length: 16, nullable: true)]
     public mixed $hash = null;
 
+    #[ORM\Column(type: NonceType::NAME, nullable: true)]
+    public ?string $token = null;
+
     #[ORM\Column(length: 20, unique: true, nullable: true)]
     public ?string $sku = null;
 
@@ -71,6 +74,11 @@ class Product
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE, nullable: true)]
     #[Gedmo\Timestampable(on: 'update')]
     public ?\DateTimeImmutable $updatedAt = null;
+
+    /** Written by the Gedmo listener in the test that registers it. */
+    #[ORM\Column(nullable: true)]
+    #[Gedmo\Blameable(on: 'update')]
+    public ?string $updatedBy = null;
 
     #[ORM\Version]
     #[ORM\Column(type: Types::INTEGER)]

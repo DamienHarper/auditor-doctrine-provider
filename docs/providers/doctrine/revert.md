@@ -54,6 +54,8 @@ offering them the revert, which ignores the roles and the read scope.
   called.
 - `plan()` flushes nothing, but it schedules the changes to see their effects: the `prePersist` and `preRemove`
   listeners run. Keep side effects (an e-mail, a file) in the `post*` events.
+- A listener that throws an exception prevents the whole revert: its message is the reason of a `Rejected` obstacle.
+  Exceptions of Doctrine and errors of PHP are thrown as they are.
 - A generated identifier is written as it was. The sequence or the auto-increment does not move.
 
 ## 🗑️ Deleted entities
@@ -78,6 +80,12 @@ They add to the [limits that do not depend on the provider](https://damienharper
   it).
 - [Masked](attributes.md) and binary fields are not put back. Ignored fields come back empty; a mandatory one prevents
   the entity from being created again, unless a `prePersist` listener fills it.
+- A field whose type never writes a value twice in the same way (an encryption with a nonce) is not put back: nothing
+  tells whether it changed since. The type must be deterministic to be compared.
+- The fields that the `Timestampable`, `Blameable` and `IpTraceable` extensions of Gedmo write at each update are left to
+  them. Those written on the change of another field (`on: 'change'`) are put back like the others.
+- A JSON document that provider 2.3 or before recorded as replaced by `null` is rebuilt from the previous entries of the
+  entity; without its creation or its snapshot, it is not put back.
 - An entity cannot be deleted while another one, which the action did not create, refers to it or is linked to it, nor
   when that takes another one along (`cascade: ['remove']`, `orphanRemoval`).
 - Doctrine inserts before it deletes: an action that replaced an entity by another one with the same unique value (in

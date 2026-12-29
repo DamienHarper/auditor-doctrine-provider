@@ -97,6 +97,25 @@ final class RevertIntegrityTest extends TestCase
         $this->assertSame('Bob', $this->entityManager()->find(Author::class, $author->getId())?->getFullname());
     }
 
+    /**
+     * Without its hash, an entry looks like the ones written before the chain.
+     */
+    public function testAnEntryThatLostItsHashIsAltered(): void
+    {
+        $author = $this->author();
+        $author->setFullname('Bob');
+        $this->entityManager()->flush();
+        $transaction = $this->lastTransaction(Author::class);
+        $id = $this->alterLastEntry(Author::class, '"Ann"', '"Eve"');
+        $connection = $this->entityManager()->getConnection();
+        $connection->executeStatement('UPDATE author_audit SET hash = NULL, previous_hash = NULL WHERE id = ?', [$id]);
+        $this->assertSame([ObstacleKind::Altered], array_column(new Reverter($this->provider)->plan($transaction)->obstacles, 'kind'));
+
+        // written before the chain
+        $connection->executeStatement('UPDATE author_audit SET hash = NULL, previous_hash = NULL WHERE id <= ?', [$id]);
+        $this->assertSame([], new Reverter($this->provider)->plan($transaction)->obstacles);
+    }
+
     public function testAnAlteredEntryOfTheHistoryOfADeletedEntityIsToldToo(): void
     {
         $author = $this->author();
@@ -114,7 +133,7 @@ final class RevertIntegrityTest extends TestCase
         $author = $this->author();
         $author->setFullname('Bob');
         $this->entityManager()->flush();
-        $this->alterLastEntry(Author::class, 'Blog\\\Author"', 'Blog\\\Unknown"');
+        $this->alterLastEntry(Author::class, 'Blog\\\Author"', 'Blog\\\Tag"');
 
         $plan = new Reverter($this->provider)->plan($this->lastTransaction(Author::class));
 

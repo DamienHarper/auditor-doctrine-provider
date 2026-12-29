@@ -7,6 +7,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Revert;
 use DH\Auditor\Blame\BlameContext;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Exception\RevertException;
+use DH\Auditor\History\BlameOrigin;
 use DH\Auditor\Model\Entry;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Query;
 use DH\Auditor\Provider\Doctrine\Persistence\Reader\Reader;
@@ -23,6 +24,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\StatementLog;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use DH\Auditor\User\User;
+use Doctrine\DBAL\Exception as DBALException;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Events;
 use Gedmo\SoftDeleteable\SoftDeleteableListener;
@@ -343,6 +345,68 @@ final class ReverterTest extends TestCase
         $this->assertSame(['Ann', 'ann@example.com'], [$author->getFullname(), $author->getEmail()]);
     }
 
+    public function testARevertMadeForAnAgentBelongsToItsRun(): void
+    {
+        $author = $this->author('Ann');
+        $transaction = $this->flush(static fn (): Author => $author->setFullname('Bob'));
+        $reverter = new Reverter($this->provider);
+        $this->provider->getAuditor()->getConfiguration()->getBlameContextStack()->run(BlameContext::agent('support', 'undo', run: 'run_1'), static fn (): RevertPlan => $reverter->revert($transaction));
+
+        $entry = $this->lastEntry(Author::class);
+        $this->assertSame('revert', $entry->via['type'] ?? null);
+        $this->assertSame(BlameOrigin::Agent, BlameOrigin::fromEntry($entry));
+        $this->assertSame([$entry->transactionId], $reverter->findAgentRun('run_1'));
+        $this->assertSame([$entry->id], array_column(new Reader($this->provider)->createQuery(Author::class, ['blame_origin' => BlameOrigin::Agent])->execute(), 'id'));
+    }
+
+    /**
+     * What the application throws while Doctrine writes: the reason is told, and nothing is written.
+     */
+    #[TestWith([Events::preRemove])]
+    #[TestWith([Events::onFlush])]
+    public function testAListenerMayRefuseAChange(string $event): void
+    {
+        $entityManager = $this->entityManager();
+        $transaction = $this->flush(function () use (&$author): void {
+            $author = $this->author('Ann');
+        });
+        $this->listen($event, static fn (): never => throw new \DomainException('Authors are kept.'));
+
+        try {
+            new Reverter($this->provider)->revert($transaction);
+            $this->fail('The listener refused.');
+        } catch (RevertException $exception) {
+            $this->assertSame([ObstacleKind::Rejected], $this->kinds($exception->plan->obstacles));
+            $this->assertStringEndsWith('A listener of the application refused the changes: Authors are kept.', $exception->plan->obstacles[0]->message);
+        }
+
+        $this->assertInstanceOf(Author::class, $author);
+        $this->assertSame(1, (int) $entityManager->getConnection()->fetchOne('SELECT COUNT(*) FROM author WHERE id = ?', [$author->getId()]));
+    }
+
+    public function testAListenerMayRefuseANewEntity(): void
+    {
+        $author = $this->author('Ann');
+        $transaction = $this->flush(fn () => $this->entityManager()->remove($author));
+        $this->listen(Events::prePersist, static fn (): never => throw new \DomainException('No author.'));
+
+        $this->assertSame([ObstacleKind::Rejected], $this->kinds(new Reverter($this->provider)->plan($transaction)->obstacles));
+    }
+
+    /**
+     * Not a choice of the application: a table is missing, the connection is lost….
+     */
+    public function testAnErrorOfTheDatabaseIsNotAnObstacle(): void
+    {
+        $author = $this->author('Ann');
+        $transaction = $this->flush(static fn (): Author => $author->setFullname('Bob'));
+        $error = $this->exceptionOfTheDatabase();
+        $this->listen(Events::onFlush, static fn (): never => throw $error);
+
+        $this->expectExceptionObject($error);
+        new Reverter($this->provider)->revert($transaction);
+    }
+
     public function testATransactionWithoutEntry(): void
     {
         $this->expectException(InvalidArgumentException::class);
@@ -362,6 +426,32 @@ final class ReverterTest extends TestCase
     private function createAndInitDoctrineProvider(): void
     {
         $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration(['full_snapshot_on_remove' => true === ($this->providedData()[0] ?? false)]));
+    }
+
+    private function listen(string $event, \Closure $listener): void
+    {
+        $this->entityManager()->getEventManager()->addEventListener($event, new readonly class($listener) {
+            public function __construct(private \Closure $listener) {}
+
+            /**
+             * @param array<mixed> $arguments
+             */
+            public function __call(string $name, array $arguments): void
+            {
+                ($this->listener)();
+            }
+        });
+    }
+
+    private function exceptionOfTheDatabase(): DBALException
+    {
+        try {
+            $this->entityManager()->getConnection()->executeQuery('SELECT * FROM a_missing_table');
+        } catch (DBALException $exception) {
+            return $exception;
+        }
+
+        self::fail('The table does not exist.');
     }
 
     private function deletePostsForGood(): void
