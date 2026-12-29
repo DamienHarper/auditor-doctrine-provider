@@ -13,6 +13,7 @@ use DH\Auditor\Provider\Doctrine\Persistence\Command\ExportAuditLogsCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\GenerateIntegrityKeyCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\MigrateSchemaCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\RebuildRootsCommand;
+use DH\Auditor\Provider\Doctrine\Persistence\Command\RevertCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\SnapshotCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\UpdateSchemaCommand;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\VerifyAuditLogsCommand;
@@ -33,6 +34,7 @@ final class Reference
         MigrateSchemaCommand::class,
         CleanAuditLogsCommand::class,
         SnapshotCommand::class,
+        RevertCommand::class,
         ExportAuditLogsCommand::class,
         RebuildRootsCommand::class,
         VerifyAuditLogsCommand::class,
