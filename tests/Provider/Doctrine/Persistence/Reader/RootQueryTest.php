@@ -435,13 +435,17 @@ final class RootQueryTest extends TestCase
             $this->alice->setFullname('Alice (messenger)');
             $em->flush();
         });
+        $stack->run(BlameContext::agent('support', 'rename_author'), function () use ($em): void {
+            $this->alice->setFullname('Alice (agent)');
+            $em->flush();
+        });
         $this->provider->getAuditor()->getConfiguration()->setSecurityProvider(static fn (): array => [null, null]);
         $this->alice->setFullname('Alice (system)');
         $em->flush();
 
         $reader = $this->reader();
         $id = $this->id($this->alice);
-        foreach ([BlameOrigin::Console, BlameOrigin::Messenger, BlameOrigin::System] as $origin) {
+        foreach ([BlameOrigin::Console, BlameOrigin::Messenger, BlameOrigin::Agent, BlameOrigin::System] as $origin) {
             $this->assertSame(1, $reader->createRootQuery(Author::class, $id, ['blame_origin' => $origin])->count(), $origin->value);
         }
 
