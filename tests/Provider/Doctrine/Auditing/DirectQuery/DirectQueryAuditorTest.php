@@ -242,14 +242,15 @@ final class DirectQueryAuditorTest extends TestCase
     {
         $this->assertSame(Configuration::DIRECT_QUERIES_IGNORE, $this->createProviderConfiguration()->getDirectQueries());
 
-        // a provider built again for the connection, with the default option, stops the watching
+        // a provider built again for the connection, with the default option, takes the watching over and looks no
+        // further (its entities and their modes can change)
         $provider = new DoctrineProvider($this->createProviderConfiguration());
         $provider->registerAuditingService($this->provider->getAuditingServiceForEntity(Post::class));
 
         $this->entityManager()->getConnection()->executeStatement("UPDATE post SET title = 'x' WHERE id = 1");
 
         $this->assertSame([], $this->logs);
-        $this->assertNull($this->auditorDriver()->getDirectQueryAuditor());
+        $this->assertSame($provider->getDirectQueryAuditor(), $this->auditorDriver()->getDirectQueryAuditor());
     }
 
     public function testTheLoaderRunsOnceAtTheFirstWritingStatement(): void

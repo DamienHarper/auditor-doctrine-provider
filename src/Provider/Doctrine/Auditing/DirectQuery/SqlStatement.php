@@ -69,6 +69,7 @@ final readonly class SqlStatement
      * @param list<string>              $assignedColumns columns set by an UPDATE, lowercase, without quotes
      * @param null|string               $unsupported     why the rows of the statement cannot be read again, null
      *                                                   when they can
+     * @param bool                      $returning       whether the statement ends with a RETURNING clause
      */
     private function __construct(
         public string $kind,
@@ -81,6 +82,7 @@ final readonly class SqlStatement
         public ?string $tail = null,
         public array $assignedColumns = [],
         public ?string $unsupported = null,
+        public bool $returning = false,
     ) {}
 
     /**
@@ -160,9 +162,14 @@ final readonly class SqlStatement
     private static function parseUpdate(string $sql, array $tokens): self
     {
         $index = self::skipModifiers($tokens, 1);
+        $refused = self::refusedModifier($tokens, 1, $index);
         [$table, $tableSql, $index] = self::tableName($tokens, $index);
         if (null === $table) {
             return self::unsupported($tokens, self::UPDATE, 'its table could not be read');
+        }
+
+        if (null !== $refused) {
+            return self::unsupported($tokens, self::UPDATE, $refused, $table);
         }
 
         [$alias, $index] = self::alias($tokens, $index);
@@ -221,10 +228,16 @@ final readonly class SqlStatement
             return self::unsupported($tokens, self::DELETE, 'it deletes from several tables');
         }
 
-        $index = self::skipModifiers($tokens, $index + 1);
+        $from = $index + 1;
+        $index = self::skipModifiers($tokens, $from);
+        $refused = self::refusedModifier($tokens, $from, $index);
         [$table, $tableSql, $index] = self::tableName($tokens, $index);
         if (null === $table) {
             return self::unsupported($tokens, self::DELETE, 'its table could not be read');
+        }
+
+        if (null !== $refused) {
+            return self::unsupported($tokens, self::DELETE, $refused, $table);
         }
 
         [$alias, $index] = self::alias($tokens, $index);
@@ -324,6 +337,7 @@ final readonly class SqlStatement
         }
 
         // parameters of the condition and of the tail, in the order of the statement (not those of RETURNING)
+        $returning = $tailEnd < $end;
         $end = $tailEnd;
         $parameters = [];
         $position = 0;
@@ -339,7 +353,7 @@ final readonly class SqlStatement
             }
         }
 
-        return new self($kind, $table, [$table], $tableSql, $alias, $where, $parameters, $tail, $assignedColumns);
+        return new self($kind, $table, [$table], $tableSql, $alias, $where, $parameters, $tail, $assignedColumns, returning: $returning);
     }
 
     /**
@@ -453,6 +467,33 @@ final readonly class SqlStatement
 
             return $index;
         }
+    }
+
+    /**
+     * Why a modifier read between $from and $to makes the changes of the statement differ from the rows read with its
+     * condition, null when none does.
+     *
+     * @param list<array{int, string, int, int}> $tokens
+     */
+    private static function refusedModifier(array $tokens, int $from, int $to): ?string
+    {
+        for ($i = $from; $i < $to; ++$i) {
+            $word = self::word($tokens[$i]);
+            if ('ONLY' === $word) {
+                return 'it names ONLY (PostgreSQL): the rows of the inheriting tables would be read with its condition';
+            }
+
+            $conflict = 'OR' === $word ? self::word($tokens[$i + 1] ?? null) : null;
+            if ('REPLACE' === $conflict) {
+                return 'UPDATE OR REPLACE (SQLite) deletes the rows its changes conflict with';
+            }
+
+            if ('FAIL' === $conflict) {
+                return 'UPDATE OR FAIL (SQLite) keeps the changes made before an error';
+            }
+        }
+
+        return null;
     }
 
     /**

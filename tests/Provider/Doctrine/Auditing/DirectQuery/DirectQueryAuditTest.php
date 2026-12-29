@@ -17,9 +17,12 @@ use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\CommitFailedRollbackOnly;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityNotFoundException;
 use Doctrine\ORM\Events;
+use Pdo\Sqlite;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\AbstractLogger;
@@ -99,6 +102,161 @@ final class DirectQueryAuditTest extends TestCase
         $this->assertTrue($entries[0]['diffs']['direct']);
         $this->assertSame(Comment::class, $entries[0]['diffs']['source']['class']);
         $this->assertFalse($this->connection()->fetchOne('SELECT id FROM '.$comment.' WHERE id = 1'));
+    }
+
+    public function testATableNamedWithItsSchema(): void
+    {
+        $connection = $this->connection();
+        $platform = $connection->getDatabasePlatform();
+        $schema = match (true) {
+            $platform instanceof SQLitePlatform => 'main',
+            $platform instanceof PostgreSQLPlatform => 'public',
+            default => (string) $connection->getDatabase(),
+        };
+
+        $connection->executeStatement('UPDATE '.$schema.".post SET title = 'Changed' WHERE id = 1");
+        $connection->executeStatement('DELETE FROM '.$schema.'.'.$connection->quoteSingleIdentifier('comment').' WHERE id = 1');
+
+        $this->assertSame(['update'], array_column($this->newEntries('post_audit'), 'type'));
+        $this->assertSame(['remove'], array_column($this->newEntries('comment_audit'), 'type'));
+    }
+
+    /**
+     * Rows a DELETE leaves (DELETE IGNORE, a trigger) are read again: they get no entry.
+     */
+    public function testTheRowsADeleteLeavesGetNoEntry(): void
+    {
+        $connection = $this->connection();
+        $platform = $connection->getDatabasePlatform();
+        $comment = $connection->quoteSingleIdentifier('comment');
+        $kept = (int) $connection->fetchOne('SELECT MIN(id) FROM '.$comment);
+        $count = (int) $connection->fetchOne('SELECT COUNT(*) FROM '.$comment);
+        if ($platform instanceof SQLitePlatform) {
+            $connection->executeStatement('CREATE TRIGGER keep_comment BEFORE DELETE ON '.$comment.' WHEN OLD.id = '.$kept.' BEGIN SELECT RAISE(IGNORE); END');
+        } elseif ($platform instanceof PostgreSQLPlatform) {
+            $connection->executeStatement('CREATE FUNCTION keep_comment() RETURNS trigger AS $$ BEGIN IF OLD.id = '.$kept.' THEN RETURN NULL; END IF; RETURN OLD; END $$ LANGUAGE plpgsql');
+            $connection->executeStatement('CREATE TRIGGER keep_comment BEFORE DELETE ON '.$comment.' FOR EACH ROW EXECUTE FUNCTION keep_comment()');
+        } else {
+            // MySQL and MariaDB: a BEFORE trigger that fails stops the statement, DELETE IGNORE skips the rows it cannot delete
+            $this->markTestSkipped('Tested on SQLite and PostgreSQL.');
+        }
+
+        try {
+            $connection->executeStatement('DELETE FROM '.$comment);
+        } finally {
+            $connection->executeStatement($platform instanceof PostgreSQLPlatform ? 'DROP TRIGGER keep_comment ON '.$comment : 'DROP TRIGGER keep_comment');
+            if ($platform instanceof PostgreSQLPlatform) {
+                $connection->executeStatement('DROP FUNCTION keep_comment()');
+            }
+        }
+
+        $this->assertSame([$kept], array_map(intval(...), $connection->fetchFirstColumn('SELECT id FROM '.$comment)));
+        $removed = array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('comment_audit'));
+        $this->assertCount($count - 1, $removed);
+        $this->assertNotContains($kept, $removed);
+    }
+
+    /**
+     * SQLite tells no count for a statement with a RETURNING clause: the rows are read again.
+     */
+    public function testTheRowsADeleteWithReturningLeavesGetNoEntry(): void
+    {
+        $connection = $this->connection();
+        if (!$connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('SQLite only.');
+        }
+
+        $comment = $connection->quoteSingleIdentifier('comment');
+        $kept = (int) $connection->fetchOne('SELECT MIN(id) FROM '.$comment);
+        $connection->executeStatement('CREATE TRIGGER keep_comment BEFORE DELETE ON '.$comment.' WHEN OLD.id = '.$kept.' BEGIN SELECT RAISE(IGNORE); END');
+
+        $connection->beginTransaction();
+        $deleted = $connection->executeQuery('DELETE FROM '.$comment.' RETURNING id')->fetchFirstColumn();
+        $connection->commit();
+        $connection->executeStatement('DROP TRIGGER keep_comment');
+
+        $this->assertNotContains($kept, array_map(intval(...), $deleted));
+        $removed = array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('comment_audit'));
+        $this->assertSame($this->sorted(array_map(intval(...), $deleted)), $this->sorted($removed));
+    }
+
+    public function testTheRowsADeleteIgnoreLeavesGetNoEntry(): void
+    {
+        $connection = $this->connection();
+        if (!$connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+            $this->markTestSkipped('DELETE IGNORE is MySQL and MariaDB.');
+        }
+
+        $before = array_map(intval(...), $connection->fetchFirstColumn('SELECT id FROM post'));
+        // the posts that have tags or comments are kept: their foreign keys refuse the deletion, IGNORE skips them
+        $connection->executeStatement('DELETE IGNORE FROM post');
+        $after = array_map(intval(...), $connection->fetchFirstColumn('SELECT id FROM post'));
+
+        $this->assertNotSame([], $after);
+        $this->assertNotSame($before, $after);
+        $removed = array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('post_audit'));
+        $this->assertSame($this->sorted(array_values(array_diff($before, $after))), $this->sorted($removed));
+    }
+
+    /**
+     * Rows that start matching the condition between the read and the statement (another transaction, under READ
+     * COMMITTED) were changed without being read: the statement is refused, and its changes rolled back.
+     */
+    public function testRowsThatStartMatchingAfterTheReadAreRefused(): void
+    {
+        $calls = $this->matchingLater();
+
+        try {
+            $this->connection()->executeStatement("UPDATE post SET title = 'x' WHERE matches_later(id)");
+            $this->fail('The statement is refused.');
+        } catch (UnauditableQueryException $exception) {
+            $this->assertStringContainsString('rows started matching its condition in between', $exception->getMessage());
+        }
+
+        $this->assertGreaterThan(0, $calls->count());
+        $this->assertSame([], $this->newEntries('post_audit'));
+        $this->assertSame(0, (int) $this->connection()->fetchOne("SELECT COUNT(*) FROM post WHERE title = 'x'"), 'Rolled back.');
+    }
+
+    public function testRowsThatStartMatchingAfterTheReadAreLogged(): void
+    {
+        $this->rebuild(['direct_queries_unsupported' => Configuration::DIRECT_QUERIES_UNSUPPORTED_LOG]);
+        $this->matchingLater();
+        $events = $this->events();
+
+        $this->connection()->executeStatement("UPDATE post SET title = 'x' WHERE matches_later(id)");
+
+        $count = (int) $this->connection()->fetchOne('SELECT COUNT(*) FROM post');
+        $this->assertSame($count, (int) $this->connection()->fetchOne("SELECT COUNT(*) FROM post WHERE title = 'x'"));
+        $this->assertSame([], $this->newEntries('post_audit'), 'No entry: those of the rows read would tell part of the statement.');
+        $this->assertCount(1, $this->logs);
+        $this->assertSame(\sprintf('it changed %d rows, 1 of them read before it ran: rows started matching its condition in between', $count), $this->logs[0][1]['reason']);
+        $this->assertSame(DirectQueryOutcome::NotAudited, $events[0]->outcome);
+        $this->assertSame(0, $events[0]->changes);
+    }
+
+    /**
+     * SQLite cannot commit the transaction of the statement while its RETURNING rows are left to read.
+     */
+    public function testAReturningClauseOutsideOfATransactionOnSqlite(): void
+    {
+        $connection = $this->connection();
+        if (!$connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('SQLite only.');
+        }
+
+        try {
+            $connection->executeQuery("UPDATE post SET title = 'x' WHERE id = 1 RETURNING id")->fetchAllAssociative();
+            $this->fail('The statement is refused.');
+        } catch (UnauditableQueryException $exception) {
+            $this->assertStringContainsString('RETURNING clause outside of a transaction', $exception->getMessage());
+        }
+
+        $connection->beginTransaction();
+        $this->assertSame([['id' => 1]], array_map(static fn (array $row): array => ['id' => (int) $row['id']], $connection->executeQuery("UPDATE post SET title = 'x' WHERE id = 1 RETURNING id")->fetchAllAssociative()));
+        $connection->commit();
+
+        $this->assertSame(['update'], array_column($this->newEntries('post_audit'), 'type'), 'Audited in a transaction.');
     }
 
     public function testAChangedAssociationIsAudited(): void
@@ -281,6 +439,19 @@ final class DirectQueryAuditTest extends TestCase
     /**
      * A statement on several tables is refused for the first one that is not ignored.
      */
+    public function testTheModesAreReadAgainOnceTheEntitiesChange(): void
+    {
+        $this->rebuild(['direct_queries' => Configuration::DIRECT_QUERIES_IGNORE]);
+        $this->connection()->executeStatement("UPDATE post SET title = 'Ignored' WHERE id = 1");
+        $this->assertSame([], $this->newEntries('post_audit'));
+
+        $this->entityModes = [Post::class => Configuration::DIRECT_QUERIES_AUDIT];
+        $this->configureEntities();
+        $this->connection()->executeStatement("UPDATE post SET title = 'Audited' WHERE id = 1");
+
+        $this->assertSame(['Audited'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries('post_audit')));
+    }
+
     public function testAStatementOnSeveralTablesWhoseFirstIsIgnored(): void
     {
         $this->entityModes = [Author::class => Configuration::DIRECT_QUERIES_IGNORE];
@@ -487,6 +658,33 @@ final class DirectQueryAuditTest extends TestCase
     }
 
     /**
+     * Registers matches_later(id) on SQLite: true for the first post only while the rows are read before the statement,
+     * then for every row, as if the other rows had started matching the condition in between.
+     *
+     * @return \ArrayObject<int, int> the ids it was called with
+     */
+    private function matchingLater(): \ArrayObject
+    {
+        $connection = $this->connection();
+        if (!$connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('Rows are made to start matching with a function of SQLite.');
+        }
+
+        $count = (int) $connection->fetchOne('SELECT COUNT(*) FROM post');
+        $calls = new \ArrayObject();
+        $function = static function (int|string $id) use ($calls, $count): int {
+            $calls[] = (int) $id;
+
+            return \count($calls) > $count || 1 === (int) $id ? 1 : 0;
+        };
+        $pdo = $connection->getNativeConnection();
+        $this->assertInstanceOf(\PDO::class, $pdo);
+        $pdo instanceof Sqlite ? $pdo->createFunction('matches_later', $function, 1) : $pdo->sqliteCreateFunction('matches_later', $function, 1);
+
+        return $calls;
+    }
+
+    /**
      * The events dispatched from now on.
      *
      * @return \ArrayObject<int, DirectQueryEvent>
@@ -548,9 +746,9 @@ final class DirectQueryAuditTest extends TestCase
     }
 
     /**
-     * @param list<bool|string> $values
+     * @param list<bool|int|string> $values
      *
-     * @return list<bool|string>
+     * @return list<bool|int|string>
      */
     private function sorted(array $values): array
     {

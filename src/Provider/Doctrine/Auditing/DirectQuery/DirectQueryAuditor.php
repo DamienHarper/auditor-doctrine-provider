@@ -14,6 +14,7 @@ use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\ORM\EntityManagerInterface;
@@ -51,6 +52,13 @@ final class DirectQueryAuditor
     private \WeakMap $tables;
 
     /**
+     * Per connection of the driver: the schema (database on MySQL) its unqualified names are in.
+     *
+     * @var \WeakMap<AuditorConnection, string>
+     */
+    private \WeakMap $defaultSchemas;
+
+    /**
      * Statements read, by SQL and platform kind (the same statements come back: prepared statements, loops).
      *
      * @var array<string, ?SqlStatement>
@@ -63,6 +71,7 @@ final class DirectQueryAuditor
     public function __construct(private readonly DoctrineProvider $provider)
     {
         $this->tables = new \WeakMap();
+        $this->defaultSchemas = new \WeakMap();
     }
 
     /**
@@ -93,11 +102,12 @@ final class DirectQueryAuditor
         }
 
         foreach ($statement->tables as $table) {
-            if (!isset($tables[$table])) {
+            $found = $tables[$table] ?? $this->inDefaultSchema($tables, $connection, $driverConnection, $table);
+            if (null === $found) {
                 continue;
             }
 
-            [$entityManager, $classes] = $tables[$table];
+            [$entityManager, $classes] = $found;
             // a statement on several tables is looked at for the first one whose entities do not ignore it
             $entities = array_values(array_filter(array_map(static fn (ClassMetadata $meta): string => $meta->getName(), $classes), $this->provider->isAudited(...)));
             if ([] === $entities || Configuration::DIRECT_QUERIES_IGNORE === $this->modeOf($entities)) {
@@ -151,11 +161,12 @@ final class DirectQueryAuditor
     }
 
     /**
-     * Forgets the tables of the audited entities and the connections of the entity managers.
+     * Forgets the tables of the audited entities, the connections of the entity managers and their schemas.
      */
     public function reset(): void
     {
         $this->tables = new \WeakMap();
+        $this->defaultSchemas = new \WeakMap();
         $this->statements = [];
         $this->redacted = [];
     }
@@ -192,7 +203,18 @@ final class DirectQueryAuditor
      */
     private function audit(DirectWrite $write, array $entities, \Closure $execute, array $parameters, array $types): mixed
     {
+        $connection = $write->connection;
+        // without a transaction, a flusher is that of a flush whose transaction has not begun yet (the statement is run
+        // by an onFlush listener): the changes of the statement join that transaction, a transaction of their own would
+        // run the flusher before the flush has written anything
+        $isOwnTransaction = !$connection->isTransactionActive() && [] === ($write->driver?->getFlusherList() ?? []);
         $unsupported = $write->unsupported ?? $this->unsupported($write);
+        // SQLite cannot commit while the rows of a RETURNING clause are left to read: the transaction of the statement
+        // would end after the caller has read them, or never
+        if (null === $unsupported && $isOwnTransaction && $write->statement->returning && $connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $unsupported = 'it has a RETURNING clause outside of a transaction (SQLite cannot commit the transaction it would run in before its rows are read)';
+        }
+
         if (null !== $unsupported) {
             $this->refuse($write, $entities, $unsupported);
             $result = $execute();
@@ -202,11 +224,6 @@ final class DirectQueryAuditor
             return $result;
         }
 
-        $connection = $write->connection;
-        // without a transaction, a flusher is that of a flush whose transaction has not begun yet (the statement is run
-        // by an onFlush listener): the changes of the statement join that transaction, a transaction of their own would
-        // run the flusher before the flush has written anything
-        $isOwnTransaction = !$connection->isTransactionActive() && [] === ($write->driver?->getFlusherList() ?? []);
         if ($isOwnTransaction) {
             $connection->beginTransaction();
         }
@@ -275,11 +292,30 @@ final class DirectQueryAuditor
         }
 
         $result = $execute();
+        $changed = $this->changedRows($write, $result);
+        // rows that started matching the condition after the read (inserted or changed by another transaction under
+        // READ COMMITTED, which FOR UPDATE does not lock) were changed without being read: the statement has run and
+        // cannot be audited, thrown (the transaction is rolled back) or logged without any entry
+        if (null !== $changed && $changed > \count($before)) {
+            $reason = \sprintf('it changed %d rows, %d of them read before it ran: rows started matching its condition in between', $changed, \count($before));
+            $this->refuse($write, $entities, $reason);
+            $this->reportUnaudited($write, $entities, $reason, $result);
+
+            return [$result, $reason, 0];
+        }
+
         if ([] === $before) {
             return [$result, null, 0];
         }
 
-        $after = SqlStatement::UPDATE === $statement->kind ? $this->reselectRows($write, $rows, array_keys($before)) : [];
+        $after = [];
+        if (SqlStatement::UPDATE === $statement->kind) {
+            $after = $this->reselectRows($write, $rows, array_keys($before));
+        } elseif (null === $changed || $changed < \count($before)) {
+            // rows a DELETE left (DELETE IGNORE, a trigger), or a count not told (RETURNING on SQLite): the rows read
+            // again get no entry
+            $after = $this->reselectRows($write, $rows, array_keys($before));
+        }
 
         $updates = [];
         $removals = [];
@@ -290,7 +326,9 @@ final class DirectQueryAuditor
             }
 
             if (SqlStatement::DELETE === $statement->kind) {
-                $removals[] = [$rows->hydrate($meta, $row), $rows->identifier($meta, $row)];
+                if (!isset($after[$key])) {
+                    $removals[] = [$rows->hydrate($meta, $row), $rows->identifier($meta, $row)];
+                }
 
                 continue;
             }
@@ -325,7 +363,8 @@ final class DirectQueryAuditor
         $statement = $write->statement;
         $connection = $write->connection;
         $platform = $connection->getDatabasePlatform();
-        $sql = 'SELECT '.($statement->alias ?? $statement->tableSql).'.* FROM '.$statement->tableSql.(null === $statement->alias ? '' : ' '.$statement->alias);
+        // the statement reads one table: "*" is its columns (SQLite refuses a name with its schema before ".*")
+        $sql = 'SELECT '.(null === $statement->alias ? '*' : $statement->alias.'.*').' FROM '.$statement->tableSql.(null === $statement->alias ? '' : ' '.$statement->alias);
         if (null !== $statement->where) {
             $sql .= ' WHERE '.$statement->where;
         }
@@ -575,6 +614,47 @@ final class DirectQueryAuditor
         }
 
         return [$connection, $tables];
+    }
+
+    /**
+     * The entities mapped without schema of a table named with the schema its connection is on (`main.post` on SQLite,
+     * `public.post` on PostgreSQL, the database on MySQL); null for any other name.
+     *
+     * @param array<string, array{EntityManagerInterface, list<ClassMetadata<object>>}> $tables
+     *
+     * @return null|array{EntityManagerInterface, list<ClassMetadata<object>>}
+     */
+    private function inDefaultSchema(array $tables, Connection $connection, AuditorConnection $driverConnection, string $table): ?array
+    {
+        $dot = mb_strrpos($table, '.');
+        if (false === $dot) {
+            return null;
+        }
+
+        $this->defaultSchemas[$driverConnection] ??= $this->defaultSchema($connection);
+        $name = mb_substr($table, $dot + 1);
+        if (mb_substr($table, 0, $dot) !== $this->defaultSchemas[$driverConnection] || !isset($tables[$name])) {
+            return null;
+        }
+
+        // an entity mapped with a schema is in another table of that name
+        [$entityManager, $classes] = $tables[$name];
+        $classes = array_values(array_filter($classes, static fn (ClassMetadata $meta): bool => \in_array($meta->getSchemaName(), [null, ''], true)));
+
+        return [] === $classes ? null : [$entityManager, $classes];
+    }
+
+    private function defaultSchema(Connection $connection): string
+    {
+        $platform = $connection->getDatabasePlatform();
+        $schema = match (true) {
+            $platform instanceof SQLitePlatform => 'main',
+            $platform instanceof PostgreSQLPlatform => $connection->fetchOne('SELECT current_schema()'),
+            $platform instanceof AbstractMySQLPlatform => $connection->fetchOne('SELECT DATABASE()'),
+            default => null,
+        };
+
+        return \is_string($schema) ? SqlStatement::normalize($schema) : '';
     }
 
     /**

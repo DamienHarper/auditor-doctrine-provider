@@ -151,11 +151,19 @@ final class SqlStatementTest extends TestCase
         yield 'several deletes' => ['DELETE FROM post WHERE id = ?; DELETE FROM author', 'it holds several statements', ['post', 'author']];
 
         yield 'tables of a list' => ['DELETE p, a FROM post p, author a WHERE a.id = p.author_id', 'it deletes from several tables', ['p', 'a', 'author', 'post']];
+
+        yield 'update only' => ['UPDATE ONLY post SET title = ? WHERE id = ?', 'it names ONLY (PostgreSQL): the rows of the inheriting tables would be read with its condition', ['post']];
+
+        yield 'delete only' => ['DELETE FROM ONLY "Post" WHERE id = ?', 'it names ONLY (PostgreSQL): the rows of the inheriting tables would be read with its condition', ['post']];
+
+        yield 'update or replace' => ['UPDATE OR REPLACE post SET title = ?', 'UPDATE OR REPLACE (SQLite) deletes the rows its changes conflict with', ['post']];
+
+        yield 'update or fail' => ['update or fail post SET title = ?', 'UPDATE OR FAIL (SQLite) keeps the changes made before an error', ['post']];
     }
 
     public function testCommentsQuotedNamesAndReturning(): void
     {
-        $statement = SqlStatement::parse("/* c */ -- x\n UPDATE ONLY \"Post\" SET \"Title\" = $1::text WHERE id = ? RETURNING *", false);
+        $statement = SqlStatement::parse("/* c */ -- x\n UPDATE \"Post\" SET \"Title\" = $1::text WHERE id = ? RETURNING *", false);
 
         $this->assertInstanceOf(SqlStatement::class, $statement);
         $this->assertSame('post', $statement->table);
@@ -164,6 +172,11 @@ final class SqlStatementTest extends TestCase
         $this->assertSame('id = ?', $statement->where);
         $this->assertSame([1], $statement->whereParameters, 'A "::" cast is no named parameter.');
         $this->assertNull($statement->tail, 'RETURNING is left out.');
+        $this->assertTrue($statement->returning);
+
+        $statement = SqlStatement::parse("DELETE FROM post WHERE title = 'returning' LIMIT 1", false);
+        $this->assertInstanceOf(SqlStatement::class, $statement);
+        $this->assertFalse($statement->returning);
     }
 
     public function testTheParametersOfReturningAreLeftOut(): void

@@ -114,9 +114,18 @@ With `'audit'`, a direct query on the table of an audited entity runs in four st
    `ORDER BY` and `LIMIT` on MySQL, MariaDB and SQLite), and locked until the end of the transaction (no `FOR UPDATE` on
    SQLite, which locks the whole database for writing);
 2. the statement runs;
-3. for an `UPDATE`, the rows are read again by identifier (500 per statement);
+3. for an `UPDATE`, the rows are read again by identifier (500 per statement); for a `DELETE` that removed fewer rows
+   than were read (`DELETE IGNORE`, a trigger that keeps a row) or whose count is not told (`RETURNING` on SQLite),
+   too: the rows still there get no entry;
 4. each row changed gives an `update` (the columns whose value changed) or a `remove` entry, written with the entries
    of the flushes when the database transaction is committed.
+
+When the database says that the statement changed more rows than were read (rows started matching its condition in
+between, see [the limits](#-limits-of-the-audit)), its changes cannot be described: with
+`direct_queries_unsupported: 'throw'`, an `UnauditableQueryException` is thrown once it has run, and its transaction
+is rolled back (its own one) or marked rollback-only (that of the application; not for a statement of an `onFlush`
+listener outside of a transaction, see the limits); with `'log'`, it runs without any entry, and the warning gives the
+reason.
 
 The entries are those a flush would write: same diff format, labels (`entity_label_resolver`, `__toString()`,
 `#[DiffLabel]`), masks, ignored and allowlisted properties, roots, `full_snapshot_on_remove`, blame and blame context,
@@ -168,7 +177,14 @@ The statements concerned:
 - an `UPDATE` that changes the identifier or the discriminator of the rows;
 - the statements that are not read further: several tables (MySQL multi-table `UPDATE` and `DELETE`), `UPDATE … FROM`,
   `DELETE … USING`, a CTE (`WITH …`), several statements in one string, `TRUNCATE`, a row assignment
-  (`SET (a, b) = …`), a table name that cannot be read.
+  (`SET (a, b) = …`), a table name that cannot be read;
+- the statements whose rows differ from those its condition reads: `UPDATE ONLY` and `DELETE FROM ONLY` (PostgreSQL:
+  the read would include the rows of the inheriting tables), `UPDATE OR REPLACE` (SQLite: it deletes the rows its
+  changes conflict with) and `UPDATE OR FAIL` (SQLite: it keeps the changes made before an error);
+- on SQLite, a statement with a `RETURNING` clause outside of a transaction: SQLite cannot commit the transaction it
+  would run in while its rows are left to read. Run it inside a transaction;
+- a statement that changed more rows than were read (see [auditing the changes](#-auditing-the-changes)): refused once
+  it has run.
 
 To run such a statement on purpose, disable auditing for its entities first
 (`$provider->getConfiguration()->disableAuditFor(Post::class)`, or `Auditor::disableAuditing()`), and enable it back
@@ -222,6 +238,12 @@ A statement is reported when all of these hold:
 4. it is not run by a `flush()` for changes the unit of work audits;
 5. auditing is enabled, for the provider and for one of the entities stored in the table (`isAudited()`).
 
+A table named with its schema (`main.post` on SQLite, `public.post` on PostgreSQL, `database.post` on MySQL) is the
+table of an entity mapped without schema when that schema is the one of the connection: `current_schema()` on
+PostgreSQL (the first schema of the search path that exists: a table found in a later one, named with its schema, is
+not recognized), `DATABASE()` on MySQL and MariaDB, read at the first such statement of the connection and kept until
+`$provider->reset()` (a `USE` or a `SET search_path` run later is not seen).
+
 A statement run by a flush is told apart by the call stack: the entity persisters of the ORM (namespace
 `Doctrine\ORM\Persisters\Entity`) run the `UPDATE` of the changed entities and the `DELETE` of the removed ones, which
 the unit of work audits, and `ManyToManyPersister` the statements on the join tables. A DQL query never runs there.
@@ -259,22 +281,27 @@ former collection without removing them from the unit of work, so they get no `r
 
 - **Rows changed by another transaction between the read and the statement.** The rows read first are locked
   (`FOR UPDATE`), but a row that starts matching the condition in between (inserted, or changed, by a transaction
-  committed meanwhile) can be changed by the statement without entry: under `READ COMMITTED` (the default of
-  PostgreSQL), the statement sees it, the read did not. MySQL and MariaDB under `REPEATABLE READ` lock the ranges read
-  (next-key locks) when the condition uses an index. SQLite allows one writer at a time, but the first read does not
-  take the write lock. SQL Server is not locked at all (no `FOR UPDATE`).
+  committed meanwhile) can be changed by the statement: under `READ COMMITTED` (the default of PostgreSQL), the
+  statement sees it, the read did not. The statement then changed more rows than were read (the rows read are locked:
+  none can stop matching), and it is refused once it has run (see [auditing the changes](#-auditing-the-changes)).
+  MySQL and MariaDB under `REPEATABLE READ` lock the ranges read (next-key locks) when the condition uses an index.
+  SQLite allows one writer at a time, but the first read does not take the write lock. SQL Server is not locked at all
+  (no `FOR UPDATE`). The count is the database's: MySQL and MariaDB count the rows an `UPDATE` changed, which can only
+  be fewer than those it matched.
 - **An `ORDER BY … LIMIT` without a total order** (MySQL, MariaDB, SQLite) may select other rows in the read than in
   the statement: order by a unique column.
-- **Changes made by the database itself** are not seen: triggers, `ON UPDATE CURRENT_TIMESTAMP` columns (they are
+- **Changes made by the database itself** are not seen: triggers (a row a trigger keeps from a `DELETE` is read again,
+  and gets no entry), `ON UPDATE CURRENT_TIMESTAMP` columns (they are
   read again for an `UPDATE`, so a changed value does show, but as a change of the statement), foreign keys
   `ON DELETE CASCADE` / `ON UPDATE CASCADE` on the rows of other tables.
 - **A replaced collection with `orphanRemoval`** whose elements are also removed explicitly in the same flush gets
   two `remove` entries for those elements: one from the unit of work, one from the `DELETE` of the collection.
 - **A statement run by an `onFlush` listener outside of a transaction** runs before the flush opens its own: its
   changes join the entries of that flush (same transaction id), written when the flush's transaction is committed. The
-  statement itself is committed at once (autocommit), so its entries are lost if the flush then fails, and its rows are
-  not locked between the read and the statement. Run it inside a transaction (`wrapInTransaction()` around the flush)
-  to keep them together.
+  statement itself is committed at once (autocommit), so its entries are lost if the flush then fails, its rows are
+  not locked between the read and the statement, and a statement refused once it has run (more rows changed than were
+  read) stays committed without entry. Run it inside a transaction (`wrapInTransaction()` around the flush) to keep
+  them together.
 - **Values compared as read**: a column whose value is written again unchanged gives no entry, a column whose stored
   form changes without its PHP value changing (trailing spaces of a `CHAR`, a float rounded by the database) gives one.
 - **One `SELECT` per to-one target to label**, as for a flush: a target not loaded in the entity manager is read when

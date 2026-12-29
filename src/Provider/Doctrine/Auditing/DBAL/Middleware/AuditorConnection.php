@@ -184,10 +184,9 @@ final class AuditorConnection extends AbstractConnectionMiddleware
             return null;
         }
 
-        // "ignore" for the provider and every entity: nothing more is looked at
+        // "ignore" for the provider and every entity: nothing more is looked at (the auditor stays attached, the
+        // entities and their modes can change)
         if (!$auditor->isEnabled()) {
-            $this->auditorDriver->watchDirectQueries(null);
-
             return null;
         }
 

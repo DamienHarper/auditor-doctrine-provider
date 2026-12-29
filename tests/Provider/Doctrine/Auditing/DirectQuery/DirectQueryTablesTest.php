@@ -133,6 +133,19 @@ final class DirectQueryTablesTest extends TestCase
         $this->assertInstanceOf(DirectWrite::class, $this->inspect('UPDATE post SET title = ?'));
     }
 
+    public function testATableNamedWithTheSchemaOfTheConnection(): void
+    {
+        $this->assertInstanceOf(DirectWrite::class, $this->inspect('UPDATE main.post SET title = ?'));
+        $this->assertInstanceOf(DirectWrite::class, $this->inspect('UPDATE "main"."Post" SET title = ?'));
+        $this->assertNull($this->inspect('UPDATE other.post SET title = ?'));
+        $this->assertNull($this->inspect('UPDATE main.author SET fullname = ?'), 'Author is not audited.');
+
+        // an entity mapped with a schema is in another table
+        $this->entityManager->getClassMetadata(Post::class)->setPrimaryTable(['schema' => 'blog']);
+        $this->assertNull($this->inspect('UPDATE main.post SET title = ?'));
+        $this->assertInstanceOf(DirectWrite::class, $this->inspect('UPDATE blog.post SET title = ?'));
+    }
+
     public function testTheTablesAreKeptUntilReset(): void
     {
         $auditor = new DirectQueryAuditor($this->provider);
