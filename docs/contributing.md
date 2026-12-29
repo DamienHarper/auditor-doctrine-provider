@@ -109,7 +109,7 @@ The project includes a `Makefile` that allows you to test against different comb
 | Option | Values                                | Default  | Description              |
 |--------|---------------------------------------|----------|--------------------------|
 | `php`  | `8.4`, `8.5`, `8.6`                   | `8.4`    | PHP version              |
-| `sf`   | `8.1`, `8.2`                          | `8.1`    | Symfony version          |
+| `sf`   | `7.4`, `8.1`, `8.2`                    | `8.1`    | Symfony version          |
 | `db`   | `sqlite`, `mysql`, `pgsql`, `mariadb` | `sqlite` | Database type            |
 | `args` | Any PHPUnit/tool arguments            | (varies) | Additional arguments     |
 
@@ -117,9 +117,9 @@ The project includes a `Makefile` that allows you to test against different comb
 
 | PHP Version | Symfony Versions |
 |-------------|------------------|
-| 8.4         | 8.1, 8.2         |
-| 8.5         | 8.1, 8.2         |
-| 8.6         | 8.1, 8.2         |
+| 8.4         | 7.4, 8.1, 8.2    |
+| 8.5         | 7.4, 8.1, 8.2    |
+| 8.6         | 7.4, 8.1, 8.2    |
 
 **Examples:**
 
@@ -192,6 +192,9 @@ make migration-e2e db=mysql            # in Docker: sqlite (default), mysql, pgs
 composer install --working-dir=tools/migration-e2e/v1
 E2E_DATABASE_URL=… vendor/bin/phpunit --group migration-e2e
 ```
+
+The CI also runs it from auditor 3.x (auditor-bundle 6.x), which had the provider built in: replace provider 1.x with
+`damienharper/auditor:^3.4` in `tools/migration-e2e/v1/composer.json`, without committing it.
 
 > [!CAUTION]
 > The generator drops every table of the `E2E_DATABASE_URL` database: point it to a throwaway database.
@@ -461,7 +464,7 @@ When you submit a Pull Request, GitHub Actions will automatically run:
 
 - **PHPUnit tests** across the full matrix:
   - PHP versions: 8.4, 8.5, 8.6
-  - Symfony versions: 8.1, 8.2
+  - Symfony versions: 7.4, 8.1, 8.2
   - Databases: SQLite, MySQL, PostgreSQL
 - **PHP-CS-Fixer** for code style validation
 - **PHPStan** for static analysis

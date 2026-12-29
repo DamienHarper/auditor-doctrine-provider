@@ -22,7 +22,7 @@ configuration. Read the bundle docs; this skill then still applies to attributes
 
 | Provider | auditor (core) | PHP | doctrine/dbal | doctrine/orm | Symfony components |
 |---|---|---|---|---|---|
-| 2.x (current) | ^5.2 | >= 8.4 | ^4.6 | ^3.7 | ^8.1 (`symfony/cache`, `symfony/lock`) |
+| 2.x (current) | ^5.3 | >= 8.4 | ^4.6 | ^3.7 | ^7.4 (since 2.4) or ^8.1 (`symfony/cache`, `symfony/lock`) |
 | 1.x (bug and security fixes) | ^4.1 | >= 8.4 | ^4.3 | ^3.2 | ^8.1 (`symfony/cache`, `symfony/lock`) |
 
 2.x writes **schema v2** audit tables; tables created by 1.x must be migrated (see "Migrating from 1.x").
@@ -219,6 +219,10 @@ v1 tables have `transaction_hash`, `blame_user`, `blame_user_fqdn`, `blame_user_
 
 1. Back up the audit tables (no rollback: legacy columns are dropped). Rehearse on a copy.
 2. Stop every writer of audited entities (maintenance mode, workers, crons).
+   From auditor 3.x / auditor-bundle 6.x on Symfony 7.4, upgrade directly to >= 2.4 (1.x needs Symfony 8): same sequence,
+   but replace `DH\Auditor\Provider\Doctrine\Auditing\Annotation\*` with `DH\Auditor\Attribute\*`: PHP silently ignores
+   the former attributes, and `audit:schema:migrate` refuses to start while an entity has them. It also lists the legacy
+   audit tables that belong to no audited entity: check that they were left out on purpose.
 3. Install 2.x. Do **not** run `doctrine:schema:update` or a generated Doctrine migration on audit tables yet: on v1
    tables they drop the legacy columns without converting their data.
 4. `audit:schema:migrate --dump-sql --convert-all` (preview), then `audit:schema:migrate --force --convert-all`.

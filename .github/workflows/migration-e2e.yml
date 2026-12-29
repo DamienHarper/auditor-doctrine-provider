@@ -1,7 +1,7 @@
 name: auditor-doctrine-provider migration end-to-end test
 
-# Provider 1.x writes audit entries, then audit:schema:migrate converts them and every row is compared with what
-# 1.x wrote (tests/MigrationE2E). Runs when the code involved in the migration changes, nightly, and on demand.
+# Provider 1.x, or auditor 3.x (provider built in), writes audit entries, then audit:schema:migrate converts them and
+# every row is compared with what was written (tests/MigrationE2E). Runs when the code involved in the migration changes, nightly, and on demand.
 # To keep it on demand only, remove the pull_request, push and schedule triggers.
 
 on:
@@ -53,7 +53,7 @@ permissions:
 
 jobs:
   migration:
-    name: Migration from 1.x, ${{ matrix.db }}
+    name: Migration from ${{ matrix.from }}, ${{ matrix.db }}
     runs-on: ubuntu-latest
 
     services:
@@ -98,6 +98,10 @@ jobs:
 
     strategy:
       matrix:
+        from:
+          - '1.x'
+          # auditor-bundle 6.x, the version an application on Symfony 7.4 upgrades from
+          - 'auditor 3.x'
         db:
           - 'sqlite'
           - 'mysql'
@@ -135,14 +139,22 @@ jobs:
         run: composer update --no-progress --ansi --prefer-stable
 
       - name: Install provider 1.x
+        if: matrix.from == '1.x'
         env:
           V1_VERSION: ${{ inputs.v1_version || '1.x-dev' }}
         run: |
           composer require --no-update --working-dir=tools/migration-e2e/v1 "damienharper/auditor-doctrine-provider:${V1_VERSION}"
           composer update --no-progress --ansi --working-dir=tools/migration-e2e/v1
 
+      - name: Install auditor 3.x
+        if: matrix.from == 'auditor 3.x'
+        run: |
+          composer remove --no-update --working-dir=tools/migration-e2e/v1 damienharper/auditor-doctrine-provider
+          composer require --no-update --working-dir=tools/migration-e2e/v1 "damienharper/auditor:^3.4"
+          composer update --no-progress --ansi --working-dir=tools/migration-e2e/v1
+
       - name: Run the migration end-to-end test
         env:
-          # the 1.x generator drops every table of this database: it reads E2E_DATABASE_URL only, never DATABASE_URL
+          # the generator drops every table of this database: it reads E2E_DATABASE_URL only, never DATABASE_URL
           E2E_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: vendor/bin/phpunit -c phpunit.xml --no-coverage --group migration-e2e

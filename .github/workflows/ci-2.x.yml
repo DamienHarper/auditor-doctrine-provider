@@ -90,6 +90,8 @@ jobs:
           - '8.6'
         symfony:
           - '8.2.*'
+          # LTS
+          - '7.4.*'
         db:
           - 'sqlite'
           - 'mysql'

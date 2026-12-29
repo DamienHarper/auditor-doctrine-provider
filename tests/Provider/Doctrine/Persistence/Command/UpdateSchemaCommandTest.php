@@ -15,6 +15,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\ObsoleteAttributes\FormerAnnotationEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\SchemaSetupTrait;
 use PHPUnit\Framework\Attributes\Depends;
 use PHPUnit\Framework\Attributes\Small;
@@ -129,6 +130,27 @@ final class UpdateSchemaCommandTest extends TestCase
         $this->assertStringContainsString('The command is already running in another process.', $output);
 
         $this->release();
+    }
+
+    public function testObsoleteAttributesAreReported(): void
+    {
+        $this->provider->registerAuditingService(new AuditingService('obsolete', $this->createEntityManager([
+            __DIR__.'/../../Fixtures/ObsoleteAttributes',
+        ], 'obsolete', ['driver' => 'pdo_sqlite', 'memory' => true])));
+
+        $commandTester = new CommandTester($this->createCommand());
+
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--force' => true]));
+        $this->assertStringContainsString(FormerAnnotationEntity::class, $commandTester->getDisplay());
+        $this->assertStringContainsString('Database schema updated successfully!', $commandTester->getDisplay());
+    }
+
+    public function testNothingIsReportedWithoutObsoleteAttribute(): void
+    {
+        $commandTester = new CommandTester($this->createCommand());
+        $commandTester->execute(['--force' => true]);
+
+        $this->assertStringNotContainsString('may not be audited as expected', $commandTester->getDisplay());
     }
 
     private function createCommand(): UpdateSchemaCommand
