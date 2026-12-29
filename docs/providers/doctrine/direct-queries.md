@@ -27,7 +27,7 @@ sees every statement of the connection, looks for them, and reports each one or 
 | Value                | What is done with a direct query on the table of an audited entity |
 |----------------------|--------------------------------------------------------------------|
 | `'ignore'` (default) | nothing: the statements are not looked at                          |
-| `'warn'`             | a `warning` is logged before the statement runs                    |
+| `'warn'`             | a `warning` is logged once the statement has run, when it changed rows |
 | `'audit'`            | each row it changes gets an entry, as if a flush had changed it    |
 
 ```php
@@ -43,7 +43,7 @@ $configuration = new Configuration([
 | Option                       | Default   | Used with `'audit'`                                                                                          |
 |------------------------------|-----------|--------------------------------------------------------------------------------------------------------------|
 | `direct_queries_max_rows`    | `1000`    | rows a statement may change; above, the statement [cannot be audited](#-statements-that-cannot-be-audited)    |
-| `direct_queries_unsupported` | `'throw'` | `'throw'`: a statement that cannot be audited is refused before it runs; `'log'`: it runs without audit and a `warning` is logged |
+| `direct_queries_unsupported` | `'throw'` | `'throw'`: a statement that cannot be audited is refused before it runs; `'log'`: it runs without audit and a `warning` is logged when it changed rows |
 
 The `AuditorMiddleware` must be configured on the connection (it already must be for anything to be audited), and the
 connection must be the one of an auditing entity manager.
@@ -51,10 +51,10 @@ connection must be the one of an auditing entity manager.
 ## 📣 The warning
 
 The warning goes to the logger of the provider (`DoctrineProvider::setLogger()`, the `auditor` channel in a Symfony
-application), before the statement runs:
+application), once the statement has run, and only when it changed rows:
 
 ```
-A direct {type} statement on "{table}" changes {entities} outside of a flush: its changes are not audited.
+A direct {type} statement on "{table}" changed rows of {entities} outside of a flush: its changes are not audited.
 ```
 
 | Context key | Value                                                                                 |
@@ -62,7 +62,12 @@ A direct {type} statement on "{table}" changes {entities} outside of a flush: it
 | `type`      | `UPDATE` or `DELETE` (a `TRUNCATE` is a `DELETE`)                                     |
 | `table`     | the table written to, lowercase, without quotes (with its schema when written so)     |
 | `entities`  | the audited entities stored in that table, comma-separated (subclasses of a single table inheritance included) |
+| `rows`      | the number of rows the statement changed, as the database tells it; `null` for a `TRUNCATE`, which does not tell it (always reported) |
 | `sql`       | the statement, with `?` for its literals (strings, numbers) and without its comments; the values bound to it are not logged |
+
+Nothing is logged for a statement that changed no row, nor for a statement that failed. The number of rows is the
+database's: MySQL and MariaDB count the rows whose values changed (an `UPDATE` that writes the same values counts 0,
+and is not reported), PostgreSQL and SQLite the rows the condition selected.
 
 Use it to find the code that changes audited data without the unit of work, before deciding whether to rewrite it
 with `persist()` and `flush()`, to audit it (`'audit'`), or to accept that it is not audited.
@@ -112,7 +117,14 @@ deleted in between (by another direct `DELETE` of the transaction) cannot be loa
 ## 🚫 Statements that cannot be audited
 
 These statements are refused before they run (`UnauditableQueryException`, nothing is written) with
-`direct_queries_unsupported: 'throw'`, or run without audit, with a `warning` on the logger, with `'log'`:
+`direct_queries_unsupported: 'throw'`, or run without audit with `'log'`. The `warning` then comes once the statement
+has run, when it changed rows (as for `'warn'`, with the same `rows` key), and gives the reason:
+
+```
+A direct {type} statement on "{table}" changed rows of {entities} outside of a flush and could not be audited ({reason}): it ran without audit.
+```
+
+The statements concerned:
 
 - a statement that changes more than `direct_queries_max_rows` rows (counted by the first read, limited to that
   number plus one);
@@ -200,8 +212,9 @@ former collection without removing them from the unit of work, so they get no `r
   comments, parameters), which is enough to find the table and the clauses of the statements of DQL and of most
   statements written by hand, on MySQL, MariaDB, PostgreSQL and SQLite. A statement too unusual to be read is
   reported with every table it mentions.
-- **The warning comes before the statement runs**: it is logged even when the statement fails or changes no row, and
-  it does not say how many rows changed.
+- **The warning comes after the statement**: a statement that fails, or changes no row, is not reported, and the
+  warning is not logged when the process stops during the statement. The number of rows is the database's (see
+  [the warning](#-the-warning)).
 - **Doctrine Migrations and the purgers of Doctrine Fixtures** run their statements on the same connection: a
   migration that updates an audited table, or a purge of the database (`DELETE FROM` each table), is reported; with
   `'audit'`, it is audited, or refused when it changes more than `direct_queries_max_rows` rows (a purge of a large

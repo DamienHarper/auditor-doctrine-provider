@@ -18,6 +18,8 @@ use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use Doctrine\DBAL\Configuration as DbalConfiguration;
 use Doctrine\DBAL\Driver;
 use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Exception;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use PHPUnit\Framework\Attributes\Small;
 use PHPUnit\Framework\TestCase;
@@ -45,11 +47,63 @@ final class DirectQueryAuditorTest extends TestCase
         $this->assertCount(1, $this->logs);
         [$level, $message, $context] = $this->logs[0];
         $this->assertSame('warning', $level);
-        $this->assertSame('A direct {type} statement on "{table}" changes {entities} outside of a flush: its changes are not audited.', $message);
+        $this->assertSame('A direct {type} statement on "{table}" changed rows of {entities} outside of a flush: its changes are not audited.', $message);
         $this->assertSame('UPDATE', $context['type']);
         $this->assertSame('post', $context['table']);
         $this->assertSame(Post::class, $context['entities']);
+        $this->assertSame(1, $context['rows']);
         $this->assertStringStartsWith('UPDATE post SET', $context['sql']);
+    }
+
+    /**
+     * The warning comes once the statement has run, with the number of rows it changed.
+     */
+    public function testAStatementThatChangesNoRowIsNotReported(): void
+    {
+        $events = [];
+        $this->provider->getAuditor()->getEventDispatcher()->addListener(DirectQueryEvent::class, static function (DirectQueryEvent $event) use (&$events): void {
+            $events[] = $event;
+        });
+        $connection = $this->entityManager()->getConnection();
+
+        $connection->executeStatement("UPDATE post SET title = 'x' WHERE id = 999");
+        $this->entityManager()->createQuery('DELETE FROM '.Comment::class.' c WHERE c.id = 999')->execute();
+        $this->assertSame([], $this->logs);
+        $this->assertCount(2, $events, 'The listeners are told of every statement.');
+
+        $connection->executeStatement("UPDATE post SET title = 'x'");
+        $this->assertSame([(int) $connection->fetchOne('SELECT COUNT(*) FROM post')], array_map(static fn (array $log): mixed => $log[2]['rows'], $this->logs));
+    }
+
+    /**
+     * A statement that fails is not reported.
+     */
+    public function testAFailedStatementIsNotReported(): void
+    {
+        try {
+            $this->entityManager()->getConnection()->executeStatement('UPDATE post SET missing = 1');
+            $this->fail('The statement fails.');
+        } catch (Exception) {
+        }
+
+        $this->assertSame([], $this->logs);
+    }
+
+    /**
+     * A TRUNCATE does not tell the rows it deleted.
+     */
+    public function testATruncateIsReportedWithoutItsRows(): void
+    {
+        $connection = $this->entityManager()->getConnection();
+        if ($connection->getDatabasePlatform() instanceof SQLitePlatform) {
+            $this->markTestSkipped('SQLite has no TRUNCATE.');
+        }
+
+        $connection->executeStatement($connection->getDatabasePlatform()->getTruncateTableSQL($connection->quoteSingleIdentifier('comment')));
+
+        $this->assertCount(1, $this->logs);
+        $this->assertSame('DELETE', $this->logs[0][2]['type']);
+        $this->assertNull($this->logs[0][2]['rows']);
     }
 
     public function testAnEventTellsTheStatementWasReported(): void

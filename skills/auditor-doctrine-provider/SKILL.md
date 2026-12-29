@@ -92,7 +92,7 @@ $auditor->registerProvider($provider);
 | `full_snapshot_on_remove` | `false` | `remove` entries record every audited field's last value |
 | `skip_disabled_entities` | `false` | No audit table for entities disabled by configuration |
 | `compression` | `false` | `JSON COMPRESSED` diffs/extra_data on MariaDB only |
-| `direct_queries` | `'ignore'` | `'warn'`: a `warning` on the provider logger before each UPDATE/DELETE/TRUNCATE run outside of a flush on an audited table (DQL, DBAL, raw SQL); `'audit'`: rows read before (`FOR UPDATE`) and after, entries marked `"direct": true` |
+| `direct_queries` | `'ignore'` | `'warn'`: a `warning` on the provider logger (context `rows`) after each UPDATE/DELETE/TRUNCATE that changed rows, run outside of a flush on an audited table (DQL, DBAL, raw SQL); `'audit'`: rows read before (`FOR UPDATE`) and after, entries marked `"direct": true` |
 | `direct_queries_max_rows` | `1000` | With `'audit'`: a statement changing more rows cannot be audited |
 | `direct_queries_unsupported` | `'throw'` | With `'audit'`: `'throw'` refuses an unauditable statement (`UnauditableQueryException`, nothing written: JOINED tables, composite or association ids, SET of the id/discriminator, multi-table, CTE, TRUNCATE, over max_rows); `'log'` runs it unaudited with a warning |
 | `utf8_convert` | `false` | Convert strings to UTF-8 before storing |

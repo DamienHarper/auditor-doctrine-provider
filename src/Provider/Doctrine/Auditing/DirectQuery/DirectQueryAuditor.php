@@ -11,6 +11,7 @@ use DH\Auditor\Provider\Doctrine\Service\AuditingService;
 use DH\Auditor\Tests\Provider\Doctrine\Auditing\DirectQuery\DirectQueryAuditorTest;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
@@ -22,8 +23,8 @@ use Doctrine\ORM\Mapping\ClassMetadata;
  * Watches the UPDATE, DELETE and TRUNCATE statements run on the tables of the audited entities outside of a flush
  * ("direct queries": DQL, the query builder of DBAL, SQL run on the connection), which the unit of work never sees.
  *
- * With `direct_queries: 'warn'`, each such statement is reported by a warning on the logger of the provider, before
- * it runs. With `'audit'`, the rows it is about to change are read first, with its own condition (and locked,
+ * With `direct_queries: 'warn'`, each such statement is reported by a warning on the logger of the provider once
+ * it has run, when it changed rows. With `'audit'`, the rows it is about to change are read first, with its own condition (and locked,
  * `SELECT … FOR UPDATE`, where the platform has it), then it runs, then the rows of an UPDATE are read again by
  * identifier. Each row changed gives an entry, built by the code of the flush from a copy of the entity filled with
  * the row (never managed by the entity manager), marked `"direct": true` and written when the database transaction
@@ -127,14 +128,18 @@ final class DirectQueryAuditor
             return $this->audit($write, $entities, $execute, $parameters, $types);
         }
 
-        $this->provider->getLogger()->warning('A direct {type} statement on "{table}" changes {entities} outside of a flush: its changes are not audited.', [
-            'type' => mb_strtoupper($write->statement->kind),
-            'table' => $write->table,
-            'entities' => implode(', ', $entities),
-            'sql' => $this->redact($write),
-        ]);
-
         $result = $execute();
+        $rows = $this->changedRows($write, $result);
+        if (null === $rows || $rows > 0) {
+            $this->provider->getLogger()->warning('A direct {type} statement on "{table}" changed rows of {entities} outside of a flush: its changes are not audited.', [
+                'type' => mb_strtoupper($write->statement->kind),
+                'table' => $write->table,
+                'entities' => implode(', ', $entities),
+                'rows' => $rows,
+                'sql' => $this->redact($write),
+            ]);
+        }
+
         $this->dispatch($write, $entities, DirectQueryOutcome::Reported);
 
         return $result;
@@ -168,6 +173,7 @@ final class DirectQueryAuditor
         if (null !== $unsupported) {
             $this->refuse($write, $entities, $unsupported);
             $result = $execute();
+            $this->reportUnaudited($write, $entities, $unsupported, $result);
             $this->dispatch($write, $entities, DirectQueryOutcome::NotAudited, $unsupported);
 
             return $result;
@@ -239,8 +245,10 @@ final class DirectQueryAuditor
         if (\count($before) > $maxRows) {
             $reason = \sprintf('it changes more than %d rows ("direct_queries_max_rows" option)', $maxRows);
             $this->refuse($write, $entities, $reason);
+            $result = $execute();
+            $this->reportUnaudited($write, $entities, $reason, $result);
 
-            return [$execute(), $reason, 0];
+            return [$result, $reason, 0];
         }
 
         $result = $execute();
@@ -433,7 +441,8 @@ final class DirectQueryAuditor
     }
 
     /**
-     * Refuses a statement that cannot be audited, or reports it when the `direct_queries_unsupported` option is "log".
+     * Refuses a statement that cannot be audited, unless the `direct_queries_unsupported` option is "log": it then runs
+     * without audit (reportUnaudited()).
      *
      * @param list<class-string> $entities
      *
@@ -444,14 +453,45 @@ final class DirectQueryAuditor
         if (Configuration::DIRECT_QUERIES_UNSUPPORTED_THROW === $this->configuration()->getDirectQueriesUnsupported()) {
             throw new UnauditableQueryException($write->table, $entities, $reason);
         }
+    }
 
-        $this->provider->getLogger()->warning('A direct {type} statement on "{table}" changes {entities} outside of a flush and cannot be audited ({reason}): it runs without audit.', [
+    /**
+     * Reports a statement that ran without audit (`direct_queries_unsupported: 'log'`), when it changed rows.
+     *
+     * @param list<class-string> $entities
+     */
+    private function reportUnaudited(DirectWrite $write, array $entities, string $reason, mixed $result): void
+    {
+        $rows = $this->changedRows($write, $result);
+        if (0 === $rows) {
+            return;
+        }
+
+        $this->provider->getLogger()->warning('A direct {type} statement on "{table}" changed rows of {entities} outside of a flush and could not be audited ({reason}): it ran without audit.', [
             'type' => mb_strtoupper($write->statement->kind),
             'table' => $write->table,
             'entities' => implode(', ', $entities),
             'reason' => $reason,
+            'rows' => $rows,
             'sql' => $this->redact($write),
         ]);
+    }
+
+    /**
+     * The number of rows a statement that has run changed, as the database tells it; null for a TRUNCATE, whose count
+     * is not told.
+     */
+    private function changedRows(DirectWrite $write, mixed $result): ?int
+    {
+        if (1 === preg_match('~^(?:\s++|/\*.*?\*/|--[^\n]*+\n)*+TRUNCATE\b~is', $write->sql)) {
+            return null;
+        }
+
+        return match (true) {
+            $result instanceof Result => (int) $result->rowCount(),
+            \is_int($result), \is_string($result) && is_numeric($result) => (int) $result,
+            default => null,
+        };
     }
 
     /**

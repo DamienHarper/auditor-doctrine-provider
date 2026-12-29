@@ -268,8 +268,22 @@ final class DirectQueryAuditTest extends TestCase
         $this->assertSame([], $this->newEntries('post_audit'));
         $this->assertGreaterThan(2, (int) $this->connection()->fetchOne("SELECT COUNT(*) FROM post WHERE title = 'x'"));
         $this->assertCount(1, $this->logs);
-        $this->assertStringContainsString('cannot be audited', $this->logs[0][0]);
+        $this->assertStringContainsString('could not be audited', $this->logs[0][0]);
         $this->assertStringContainsString('more than 2 rows', $this->logs[0][1]['reason']);
+        $this->assertSame((int) $this->connection()->fetchOne('SELECT COUNT(*) FROM post'), $this->logs[0][1]['rows']);
+    }
+
+    /**
+     * Once the statement has run, when it changed rows.
+     */
+    public function testAnUnsupportedStatementThatChangesNoRowIsNotLogged(): void
+    {
+        $this->rebuild(['direct_queries_unsupported' => Configuration::DIRECT_QUERIES_UNSUPPORTED_LOG]);
+        $comment = $this->connection()->quoteSingleIdentifier('comment');
+
+        $this->connection()->executeStatement('DELETE FROM '.$comment.' WHERE id = 999; SELECT 1');
+
+        $this->assertSame([], $this->logs);
     }
 
     public function testUnsupportedStatementsAreRefused(): void
