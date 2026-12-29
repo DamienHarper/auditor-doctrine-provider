@@ -200,9 +200,14 @@ final class TransactionProcessor implements TransactionProcessorInterface
     private function insert(EntityManagerInterface $entityManager, object $entity, array $ch, string $transactionId): void
     {
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
+        $diff = $this->diff($entityManager, $entity, $ch, $meta, $this->currentTransaction);
+        if (true === $this->currentTransaction?->isDirect()) {
+            $diff['direct'] = true;
+        }
+
         $this->audit([
             'action' => TransactionType::Insert,
-            'diff' => $this->diff($entityManager, $entity, $ch, $meta, $this->currentTransaction),
+            'diff' => $diff,
             'table' => $meta->getTableName(),
             'schema' => $meta->getSchemaName(),
             'id' => $this->currentTransaction?->getRemovedId($entity) ?? $this->id($entityManager, $entity, $meta),
@@ -223,6 +228,10 @@ final class TransactionProcessor implements TransactionProcessorInterface
 
         if ([] === $diff['changes']) {
             return; // if there is no entity diff, do not log it
+        }
+
+        if (true === $this->currentTransaction?->isDirect()) {
+            $diff['direct'] = true;
         }
 
         $this->audit([
@@ -257,6 +266,10 @@ final class TransactionProcessor implements TransactionProcessorInterface
                 'source' => $this->summarize($entityManager, $entity, [], $meta, $id),
                 'changes' => [],
             ];
+        }
+
+        if (true === $this->currentTransaction?->isDirect()) {
+            $diff['direct'] = true;
         }
 
         $this->audit([

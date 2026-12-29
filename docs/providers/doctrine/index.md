@@ -109,9 +109,9 @@ flowchart TB
 > [!CAUTION]
 > Important limitations to be aware of:
 
-1. **DQL and raw SQL are not tracked** — `UPDATE` or `DELETE` queries executed via DQL (`$em->createQuery(...)`) or raw DBAL bypass the ORM's UnitOfWork and will not be audited. Always use `EntityManager::persist()` and `flush()`.
+1. **DQL and raw SQL are not tracked** — `UPDATE` or `DELETE` queries executed via DQL (`$em->createQuery(...)`) or raw DBAL bypass the ORM's UnitOfWork and will not be audited. Always use `EntityManager::persist()` and `flush()`. The [`direct_queries`](direct-queries.md) option reports them with a warning, or audits the rows they change.
 2. **Composite primary keys** — Not supported for auditing; each entity should have a single primary key. An entity with a composite primary key can still be the target of an association of an audited entity: its identifier is then stored flattened, field names and values joined with `-` (e.g. `"pkName": "article-tag"`, `"article-tag": "12-7"`).
-3. **What the database does by itself** — Rows changed by `ON DELETE CASCADE`, `ON DELETE SET NULL` or a trigger are not audited: Doctrine does not know about them. Removals cascaded by Doctrine (`cascade: ['remove']`, `orphanRemoval`) are.
+3. **What the database does by itself** — Rows changed by `ON DELETE CASCADE`, `ON DELETE SET NULL` or a trigger are not audited: Doctrine does not know about them. Removals cascaded by Doctrine (`cascade: ['remove']`, `orphanRemoval`) are, including the elements of a collection with `orphanRemoval` replaced by another one (`$order->setLines(new ArrayCollection())`), which Doctrine deletes by one `DELETE … WHERE <foreign key> = ?`: they are read first (one `SELECT`, without row limit) and get a `remove` entry each, in the transaction of the flush. When they cannot be read (class table inheritance, an association as identifier), the flush logs a warning and they get no entry; see [collections replaced with `orphanRemoval`](direct-queries.md#-collections-replaced-with-orphanremoval) for the other limits.
 4. **Late `onFlush` listeners** — The changes are read when the provider's `onFlush` listener runs: an entity that another listener persists or changes after it, in the same flush, is not audited. Give that listener a higher priority than the one of the provider (`-1024` with the Symfony bundle), or register it before the provider's.
 5. **Subclasses** — Neither `#[Auditable]` nor the `entities` option applies to subclasses, and `#[Auditable]` on a mapped superclass is not inherited: declare each class.
 6. **Entity managers** — Only the flushes of the entity managers registered as auditing services are audited.
@@ -125,6 +125,7 @@ flowchart TB
 - [Services](services.md) — AuditingService and StorageService
 - [Schema Management](schema.md) — Audit table management
 - [Multi-Database](multi-database.md) — Store audits in a separate database
+- [Direct queries](direct-queries.md) — `UPDATE` and `DELETE` statements run outside of a flush
 - [Performance](performance.md) — Flush benchmarks and schema v2 migration duration
 
 ## 🚀 Basic Usage

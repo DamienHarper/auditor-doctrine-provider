@@ -92,6 +92,9 @@ $auditor->registerProvider($provider);
 | `full_snapshot_on_remove` | `false` | `remove` entries record every audited field's last value |
 | `skip_disabled_entities` | `false` | No audit table for entities disabled by configuration |
 | `compression` | `false` | `JSON COMPRESSED` diffs/extra_data on MariaDB only |
+| `direct_queries` | `'ignore'` | Per entity too: entity option `direct_queries` or `#[Auditable(directQueries: 'audit')]` (config wins; STI table = strongest mode). Global: `'warn'`: a `warning` on the provider logger (context `rows`) after each UPDATE/DELETE/TRUNCATE/INSERT that changed rows, run outside of a flush on an audited table (DQL, DBAL, raw SQL); `'audit'`: rows read before (`FOR UPDATE`) and after, INSERT rows by an added `RETURNING *` (PG, SQLite 3.35+, MariaDB 10.5+) or by generated ids (MySQL: VALUES rows, INSERT … SELECT only with innodb_autoinc_lock_mode 0/1), entries marked `"direct": true`; `lastInsertId()` kept for the app. Not the DELETE of a replaced `orphanRemoval` collection: whatever the mode, its elements are read (no row limit) and get the flush's `remove` entries (not marked direct); JOINED or derived-identity elements: warning, no entry |
+| `direct_queries_max_rows` | `1000` | With `'audit'`: a statement changing more rows cannot be audited |
+| `direct_queries_unsupported` | `'throw'` | With `'audit'`: `'throw'` refuses an unauditable statement (`UnauditableQueryException`, nothing written: JOINED tables, composite or association ids, SET of the id/discriminator, multi-table, CTE, TRUNCATE, over max_rows, PG `ONLY`, SQLite `OR REPLACE` / `OR FAIL` and `RETURNING` outside of a transaction; REPLACE, upserts, an INSERT with its own RETURNING, on MySQL an INSERT that sets the id, INSERT IGNORE, INSERT … SELECT in lock mode 2; once run, more rows changed than read: thrown, transaction rolled back or rollback-only); `'log'` runs it unaudited with a warning |
 | `utf8_convert` | `false` | Convert strings to UTF-8 before storing |
 | `mask_secret` | `null` | Key of the `#[Mask(strategy: MaskStrategy::KeyedHash)]` HMACs, 32 bytes min.; changing it changes later hashes |
 | `ignored_columns_resolver`, `root_resolver`, `entity_label_resolver`, `read_scope` | `null` | Callables, see docs |
@@ -377,7 +380,10 @@ them best effort and logs failures to `$provider->setLogger($psrLogger)`.
 ## What is NOT audited
 
 - DQL `UPDATE`/`DELETE` (`$em->createQuery()`), query builder bulk updates and raw DBAL/SQL: they bypass the
-  UnitOfWork. Only changes flushed through `persist()` / `remove()` / `flush()` are audited.
+  UnitOfWork. Only changes flushed through `persist()` / `remove()` / `flush()` are audited. `direct_queries: 'warn'`
+  logs a warning for each of them, `'audit'` audits the rows they change or insert (not join tables, DB cascades, MERGE,
+  nor SQL run outside the connection); a `DirectQueryEvent` (outcome `Reported`, `Audited`,
+  `NotAudited`) is dispatched on the auditor's event dispatcher after each of them.
 - Entities with a composite primary key (they can still be association targets).
 - Anything flushed on a connection without `AuditorMiddleware`.
 - To-many association changes are `associate`/`dissociate` entries, not field diffs; an association listed in

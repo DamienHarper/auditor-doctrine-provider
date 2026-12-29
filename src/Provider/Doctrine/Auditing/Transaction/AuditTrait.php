@@ -18,6 +18,7 @@ use Doctrine\DBAL\Types\ConversionException;
 use Doctrine\DBAL\Types\Type;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\EntityNotFoundException;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\FieldMapping;
 use Doctrine\ORM\Mapping\MappingException as ORMMappingException;
@@ -613,7 +614,12 @@ trait AuditTrait
             return null;
         }
 
-        $label = $resolver($entity);
+        try {
+            $label = $resolver($entity);
+        } catch (EntityNotFoundException) {
+            // a reference whose row is gone (deleted earlier in the transaction by a direct query): labelled by its id
+            return null;
+        }
 
         return \is_string($label) || $label instanceof \Stringable ? (string) $label : null;
     }

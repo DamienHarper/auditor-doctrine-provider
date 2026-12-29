@@ -208,14 +208,19 @@ final class Doctor
         }
 
         $duplicates = 0;
+        $detected = true;
         foreach ([Events::onFlush, Events::postFlush] as $event) {
-            $eventManager = $entityManager->getEventManager();
-            // the event manager of doctrine-bridge fails on an event without listener
-            $subscribers = array_filter($eventManager->hasListeners($event) ? $eventManager->getListeners($event) : [], static fn (object $listener): bool => $listener instanceof DoctrineSubscriber);
+            $subscribers = $this->subscribersOf($entityManager, $event);
             $duplicates = max($duplicates, \count($subscribers) - (int) \in_array($subscriber, $subscribers, true));
             if (!\in_array($subscriber, $subscribers, true)) {
+                $detected = false;
                 $findings[] = new Finding(Severity::Error, \sprintf('The auditor does not listen to the "%s" event of the entity manager: its changes are not detected.', $event), 'Register the entity manager with DoctrineProvider::registerAuditingService() (after disableListenerAttachment(), attach the listeners yourself), and check that nothing replaces its event manager.');
             }
+        }
+
+        // listeners declared by hand before 2.4; without the other events nothing is audited, which is told above
+        if ($detected && !\in_array($subscriber, $this->subscribersOf($entityManager, Events::preFlush), true)) {
+            $findings[] = new Finding(Severity::Warning, 'The auditor does not listen to the "preFlush" event of the entity manager: a flush that fails before its transaction begins leaves its audit entries to the next commit.', 'Declare DoctrineProvider::getDoctrineSubscriber() on "preFlush" too, along with "onFlush" and "postFlush".');
         }
 
         if (0 < $duplicates) {
@@ -223,6 +228,17 @@ final class Doctor
         }
 
         return new Check(\sprintf('Entity manager "%s"', $name), $findings);
+    }
+
+    /**
+     * @return array<object>
+     */
+    private function subscribersOf(EntityManagerInterface $entityManager, string $event): array
+    {
+        $eventManager = $entityManager->getEventManager();
+
+        // the event manager of doctrine-bridge fails on an event without listener
+        return array_filter($eventManager->hasListeners($event) ? $eventManager->getListeners($event) : [], static fn (object $listener): bool => $listener instanceof DoctrineSubscriber);
     }
 
     private function checkEntities(DoctrineProvider $provider): Check

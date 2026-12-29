@@ -58,6 +58,11 @@
       },
       {
         "type": "doc",
+        "id": "providers/doctrine/direct-queries",
+        "label": "Direct queries"
+      },
+      {
+        "type": "doc",
         "id": "providers/doctrine/revert",
         "label": "Reverting an action"
       },
