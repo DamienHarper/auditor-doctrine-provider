@@ -65,7 +65,7 @@ php bin/console audit:doctor Post
 | Services | No auditing or storage service, several storage services without a `storage_mapper` |
 | Entity managers | DBAL connection without the `AuditorMiddleware`, Doctrine listeners missing or declared twice |
 | Audited entities | None declared, classes that do not exist or are not mapped, subclasses of an audited entity left out; the mapped entities that are not audited are listed |
-| Auditing attributes | Attributes changed since the metadata cache was filled; `#[Auditable]` on a class that is not mapped with `#[ORM\Entity]`, or on a mapped superclass whose entities do not have it |
+| Auditing attributes | Attributes changed since the metadata cache was filled; `#[Auditable]` on a class that is not mapped with `#[ORM\Entity]`, or on a mapped superclass whose entities do not have it; attributes of a previous version, which PHP ignores (see [`audit:schema:migrate`](#before-it-migrates)) |
 | Audited fields | Entities whose fields are all ignored, unknown properties in `audited_columns` |
 | Audit tables | Missing, still on the v1 schema, or not up to date |
 

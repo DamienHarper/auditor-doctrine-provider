@@ -9,6 +9,7 @@ use DH\Auditor\Auditor;
 use DH\Auditor\Event\LifecycleEvent;
 use DH\Auditor\EventSubscriber\AuditEventSubscriber;
 use DH\Auditor\Provider\Doctrine\Auditing\Attribute\AttributeLoader;
+use DH\Auditor\Provider\Doctrine\Auditing\Attribute\ObsoleteAttributeFinder;
 use DH\Auditor\Provider\Doctrine\Auditing\DBAL\Middleware\AuditorDriver;
 use DH\Auditor\Provider\Doctrine\Auditing\Event\DoctrineSubscriber;
 use DH\Auditor\Provider\Doctrine\Auditing\NotAuditedReason;
@@ -307,6 +308,15 @@ final class Doctor
             } elseif (!$metadata->isEmbeddedClass && [] === $reflection->getAttributes(Entity::class)) {
                 $findings[] = new Finding(Severity::Error, \sprintf('The #[Auditable] attribute of "%s" is not read: the class is not mapped with the #[ORM\Entity] attribute.', $class), 'List the class in the "entities" option.', $class);
             }
+        }
+
+        foreach (new ObsoleteAttributeFinder($provider)->find() as $entity => $attributes) {
+            $findings[] = new Finding(
+                Severity::Error,
+                \sprintf('"%s" still has attributes of a previous version, which PHP ignores: %s.', $entity, implode(', ', $attributes)),
+                'Import DH\Auditor\Attribute\Auditable, Ignore and Security instead: until then the entity is not audited, its ignored fields are, or everybody can read its entries.',
+                $entity,
+            );
         }
 
         return new Check('Auditing attributes', $findings);

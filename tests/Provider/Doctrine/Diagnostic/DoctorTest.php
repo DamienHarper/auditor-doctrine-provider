@@ -26,6 +26,8 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\ObsoleteAttributes\FormerAnnotationEntity;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\ObsoleteAttributes\FormerIgnoreEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
 use Doctrine\Common\EventManager;
 use Doctrine\DBAL\Configuration as DbalConfiguration;
@@ -282,6 +284,21 @@ final class DoctorTest extends TestCase
 
         $provider = $this->createUnregisteredDoctrineProvider($this->createProviderConfiguration(['entities' => [Quote::class => null]]));
         $this->assertSame([], $attributeProblems($provider));
+    }
+
+    public function testAttributesOfAPreviousVersion(): void
+    {
+        $configuration = ORMSetup::createAttributeMetadataConfiguration([__DIR__.'/../Fixtures/ObsoleteAttributes'], true);
+        $configuration->enableNativeLazyObjects(true);
+        $entityManager = new EntityManager($this->entityManager()->getConnection(), $configuration);
+
+        $this->assertSame([
+            \sprintf('Error: "%s" still has attributes of a previous version, which PHP ignores: DH\Auditor\Provider\Doctrine\Auditing\Annotation\Auditable, DH\Auditor\Provider\Doctrine\Auditing\Annotation\Security, DH\Auditor\Provider\Doctrine\Auditing\Annotation\Ignore.', FormerAnnotationEntity::class),
+            \sprintf('Error: "%s" still has attributes of a previous version, which PHP ignores: DH\Auditor\Provider\Doctrine\Auditing\Attribute\Ignore.', FormerIgnoreEntity::class),
+        ], array_values(array_filter(
+            $this->problems($this->auditorOf($entityManager)),
+            static fn (string $problem): bool => str_contains($problem, 'previous version'),
+        )));
     }
 
     /**
