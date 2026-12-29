@@ -104,17 +104,26 @@ final readonly class Reverter implements ReverterInterface
                         throw self::rejected($transactionIds, self::REFUSED, $exception);
                     }
                 };
-                if (self::needsTwoFlushes($plan)) {
+                if (self::needsTwoFlushes($store, $plan)) {
                     // from the start: nothing was flushed, so nothing was told to the listeners, before the plan was accepted
                     $entityManager = $this->entityManager($entries);
-                    $plan = $this->prepare($entityManager, new RevertStore($this->provider, $entityManager, true), $identifiers, $read, $transactionIds, $strategy, $flush);
+                    $store = new RevertStore($this->provider, $entityManager, true);
+                    $plan = $this->prepare($entityManager, $store, $identifiers, $read, $transactionIds, $strategy, $flush);
                     if ([] !== $plan->obstacles) {
                         throw new RevertException($plan);
                     }
                 }
 
                 if (!$plan->isEmpty()) {
+                    $references = [];
+                    self::eventManager($entityManager)->afterOnFlush = static function () use ($entityManager, $store, $plan, &$references): void {
+                        $references = self::emptyReferences($entityManager, $store, $plan);
+                    };
                     $flush();
+                    foreach ($references as [$meta, $entity, $name, $value]) {
+                        // for the entries of the deletions, written at the commit
+                        $meta->setFieldValue($entity, $name, $value);
+                    }
                 }
 
                 return $plan;
@@ -158,10 +167,20 @@ final readonly class Reverter implements ReverterInterface
         return array_merge(...array_values($this->read($transactionIds)));
     }
 
+    private static function eventManager(EntityManagerInterface $entityManager): RevertEventManager
+    {
+        $eventManager = $entityManager->getEventManager();
+        \assert($eventManager instanceof RevertEventManager);
+
+        return $eventManager;
+    }
+
     /**
-     * Whether the plan changes an entity that it deletes: Doctrine writes one or the other.
+     * The entities that the plan changes, then deletes.
+     *
+     * @return list<RevertOperation> the changes
      */
-    private static function needsTwoFlushes(RevertPlan $plan): bool
+    private static function emptied(RevertPlan $plan): array
     {
         $deleted = [];
         foreach ($plan->operations as $operation) {
@@ -170,7 +189,48 @@ final readonly class Reverter implements ReverterInterface
             }
         }
 
-        return array_any($plan->operations, static fn (RevertOperation $operation): bool => OperationKind::Update === $operation->kind && isset($deleted[(string) $operation->object]));
+        return array_values(array_filter($plan->operations, static fn (RevertOperation $operation): bool => OperationKind::Update === $operation->kind && isset($deleted[(string) $operation->object])));
+    }
+
+    /**
+     * Whether the plan changes an entity that it soft deletes: Doctrine writes one or the other.
+     */
+    private static function needsTwoFlushes(RevertStore $store, RevertPlan $plan): bool
+    {
+        return array_any(self::emptied($plan), static fn (RevertOperation $operation): bool => null !== $store->softDeleteField($operation->object->class));
+    }
+
+    /**
+     * Empties the references of the entities really deleted, which refer to each other. Nothing is left of them once the
+     * plan is applied, so no listener is told.
+     *
+     * @return list<array{ClassMetadata<object>, object, string, mixed}> the former values, by entity and field
+     */
+    private static function emptyReferences(EntityManagerInterface $entityManager, RevertStore $store, RevertPlan $plan): array
+    {
+        $references = [];
+        foreach (self::emptied($plan) as $operation) {
+            $entity = null === $store->softDeleteField($operation->object->class) ? $store->find($operation->object) : null;
+            if (null === $entity) {
+                continue;
+            }
+
+            $meta = $entityManager->getClassMetadata($operation->object->class);
+            $query = $entityManager->createQueryBuilder()->update($meta->getName(), 'e');
+            foreach (array_keys($operation->values) as $name) {
+                $query->set('e.'.$name, 'NULL');
+                $references[] = [$meta, $entity, $name, $meta->getFieldValue($entity, $name)];
+                $meta->setFieldValue($entity, $name, null);
+            }
+
+            foreach ($meta->getIdentifierFieldNames() as $i => $id) {
+                $query->andWhere(\sprintf('e.%s = :id%d', $id, $i))->setParameter('id'.$i, $meta->getFieldValue($entity, $id), $meta->getTypeOfField($id));
+            }
+
+            $query->getQuery()->execute();
+        }
+
+        return $references;
     }
 
     /**
@@ -361,6 +421,11 @@ final readonly class Reverter implements ReverterInterface
 
         $find = static fn (Reference $object): object => $created[(string) $object] ?? $store->find($object) ?? throw new InvalidArgumentException(\sprintf('%s does not exist any more.', $object));
         foreach ($plan->operations as $operation) {
+            if (\in_array($operation, $emptied, true) && null === $store->softDeleteField($operation->object->class)) {
+                // at the last moment: see emptyReferences()
+                continue;
+            }
+
             $entity = $find($operation->object);
             $meta = $entityManager->getClassMetadata($operation->object->class);
             match ($operation->kind) {
@@ -406,11 +471,9 @@ final readonly class Reverter implements ReverterInterface
         }
 
         if ([] === $obstacles && $flush instanceof \Closure) {
-            $eventManager = $entityManager->getEventManager();
-            \assert($eventManager instanceof RevertEventManager);
-            $eventManager->isPartialFlush = true;
+            self::eventManager($entityManager)->isPartialFlush = true;
             $flush();
-            $eventManager->isPartialFlush = false;
+            self::eventManager($entityManager)->isPartialFlush = false;
         }
 
         $this->remove($entityManager, $store, $plan, $obstacles);

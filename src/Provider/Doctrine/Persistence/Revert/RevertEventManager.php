@@ -20,6 +20,9 @@ final class RevertEventManager extends EventManager
 {
     public bool $isPartialFlush = false;
 
+    /** @var null|\Closure(): void called once the listeners of the next flush know what it writes */
+    public ?\Closure $afterOnFlush = null;
+
     public function __construct(private readonly EventManager $eventManager) {}
 
     #[\Override]
@@ -27,6 +30,10 @@ final class RevertEventManager extends EventManager
     {
         if (!$this->isPartialFlush || Events::postFlush !== $eventName) {
             $this->eventManager->dispatchEvent($eventName, $eventArgs);
+        }
+
+        if (Events::onFlush === $eventName && $this->afterOnFlush instanceof \Closure) {
+            ($this->afterOnFlush)();
         }
     }
 

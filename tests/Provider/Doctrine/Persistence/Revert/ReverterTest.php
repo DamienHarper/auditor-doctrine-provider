@@ -357,6 +357,49 @@ final class ReverterTest extends TestCase
     }
 
     /**
+     * The plan is checked, then written by two flushes.
+     */
+    public function testTheListenersOfAPostCreatedWithItsAuthor(): void
+    {
+        $transaction = $this->postWithItsAuthor()[2];
+        $events = [];
+        $this->entityManager()->getEventManager()->addEventListener([Events::preRemove, Events::postUpdate, Events::postFlush], new class($events) {
+            /**
+             * @param list<string> $events
+             */
+            public function __construct(public array &$events) {}
+
+            public function preRemove(): void
+            {
+                $this->events[] = 'remove';
+            }
+
+            public function postUpdate(): void
+            {
+                $this->events[] = 'update';
+            }
+
+            public function postFlush(): void
+            {
+                $this->events[] = 'flush';
+            }
+        });
+
+        try {
+            new Reverter($this->provider)->revert($transaction, fingerprint: 'another one');
+            $this->fail('This is not the plan that was confirmed.');
+        } catch (RevertException) {
+            $this->assertSame(['remove', 'remove'], $events);
+        }
+
+        $events = [];
+        new Reverter($this->provider)->revert($transaction);
+        $this->assertSame(['remove', 'remove', 'update', 'remove', 'remove', 'flush'], $events);
+        $entries = new Reader($this->provider)->createQuery(Post::class, ['page' => 1, 'page_size' => 2])->execute();
+        $this->assertEqualsCanonicalizing(['remove', 'update'], array_map(static fn (Entry $entry): string => $entry->type, $entries));
+    }
+
+    /**
      * Emptying it would leave no trace.
      */
     public function testAPostWhoseAuthorIsNotAudited(): void

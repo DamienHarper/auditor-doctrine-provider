@@ -488,7 +488,7 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame(BlameContext::REVERT, $revert->via['type'] ?? null);
         $types = array_map(static fn (Entry $entry): string => $entry->type, new Reader($this->provider)->createQuery(Member::class, ['transaction_id' => $revert->transactionId])->execute());
         sort($types);
-        $this->assertSame(['remove', 'remove', 'update'], $types);
+        $this->assertSame(['remove', 'remove'], $types);
         new Reverter($this->provider)->revert((string) $revert->transactionId);
         $member = $this->entityManager()->find(Member::class, $first->id);
         $this->assertTrue($second->id->equals($member?->sponsor?->id));
@@ -599,7 +599,7 @@ final class ReverterMappingTest extends TestCase
         $this->assertSame(['last' => null], new Reverter($this->provider)->plan($transaction)->operations[0]->values);
     }
 
-    public function testTheListenersOfAPlanWrittenByTwoFlushes(): void
+    public function testTheListenersOfADeletionThatNeedsAnEmptyReference(): void
     {
         $cart = new Cart();
         $cart->last = new CartLine($cart);
@@ -635,7 +635,7 @@ final class ReverterMappingTest extends TestCase
         $events = [];
 
         new Reverter($this->provider)->revert($transaction);
-        $this->assertSame(['remove', 'remove', 'remove', 'remove', 'flush'], $events);
+        $this->assertSame(['remove', 'remove', 'flush'], $events);
     }
 
     /**
