@@ -149,7 +149,7 @@ $page = $query->fetch(20, after: RootQuery::isCursor($after) ? $after : null);
 | `type` | `string\|array` | `null` | Operation types (`insert`, `update`…) |
 | `blame_id` | `int\|string\|array` | `null` | Authors |
 | `changed_field` | `string\|list<string>` | `null` | Entries that changed one of the fields (native JSON needed) |
-| `blame_origin` | `string\|BlameOrigin\|array` | `null` | `http`, `console`, `messenger`, `system` (native JSON needed) |
+| `blame_origin` | `string\|BlameOrigin\|array` | `null` | `http`, `console`, `messenger`, `agent`, `system` (native JSON needed) |
 
 An entity in `include` that is not audited, or a path in `paths` that no entity declares (when no `root_resolver` is
 set), throws an `InvalidArgumentException`, as does a root class that no auditing entity manager maps.

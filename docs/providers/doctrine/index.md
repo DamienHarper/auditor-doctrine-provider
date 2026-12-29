@@ -57,6 +57,21 @@ For each audited entity, a corresponding audit table is created:
 | `associate`   | A many-to-many relationship was added          |
 | `dissociate`  | A many-to-many relationship was removed        |
 
+### Transactions
+
+The entries are written just before the `COMMIT` of the database transaction of the flush, or of the explicit one around
+it (`wrapInTransaction()`, `beginTransaction()`). When writing them fails, the transaction is rolled back: neither the
+changes nor their entries are committed. When the transaction is rolled back, its entries are dropped.
+
+A flush can also fail before its transaction begins (an `onFlush` listener that throws, a lost connection): its entries
+are dropped at the next flush, or by `reset()`.
+
+> [!CAUTION]
+> One case is not covered: when your code catches the exception of such a flush, then begins and commits an explicit
+> transaction **without a flush nor a `reset()` in between**, the entries of the failed flush are written with that
+> transaction, although its changes never were. After a flush that failed, call `$provider->reset()`, or do not reuse the
+> connection (Doctrine closes the entity manager when a flush fails).
+
 ## 🏗️ Architecture
 
 ```mermaid
@@ -96,6 +111,12 @@ flowchart TB
 
 1. **DQL and raw SQL are not tracked** — `UPDATE` or `DELETE` queries executed via DQL (`$em->createQuery(...)`) or raw DBAL bypass the ORM's UnitOfWork and will not be audited. Always use `EntityManager::persist()` and `flush()`. The [`direct_queries`](direct-queries.md) option reports them with a warning.
 2. **Composite primary keys** — Not supported for auditing; each entity should have a single primary key. An entity with a composite primary key can still be the target of an association of an audited entity: its identifier is then stored flattened, field names and values joined with `-` (e.g. `"pkName": "article-tag"`, `"article-tag": "12-7"`).
+3. **What the database does by itself** — Rows changed by `ON DELETE CASCADE`, `ON DELETE SET NULL` or a trigger are not audited: Doctrine does not know about them. Removals cascaded by Doctrine (`cascade: ['remove']`, `orphanRemoval`) are.
+4. **Late `onFlush` listeners** — The changes are read when the provider's `onFlush` listener runs: an entity that another listener persists or changes after it, in the same flush, is not audited. Give that listener a higher priority than the one of the provider (`-1024` with the Symfony bundle), or register it before the provider's.
+5. **Subclasses** — Neither `#[Auditable]` nor the `entities` option applies to subclasses, and `#[Auditable]` on a mapped superclass is not inherited: declare each class.
+6. **Entity managers** — Only the flushes of the entity managers registered as auditing services are audited.
+
+[`audit:doctor`](../../commands.md#-auditdoctor) finds the configuration problems of this list. It does not read the code that makes the changes.
 
 ## 📚 Sections
 

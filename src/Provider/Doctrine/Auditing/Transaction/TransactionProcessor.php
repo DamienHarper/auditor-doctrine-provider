@@ -202,10 +202,10 @@ final class TransactionProcessor implements TransactionProcessorInterface
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
         $this->audit([
             'action' => TransactionType::Insert,
-            'diff' => $this->diff($entityManager, $entity, $ch, $meta),
+            'diff' => $this->diff($entityManager, $entity, $ch, $meta, $this->currentTransaction),
             'table' => $meta->getTableName(),
             'schema' => $meta->getSchemaName(),
-            'id' => $this->id($entityManager, $entity, $meta),
+            'id' => $this->currentTransaction?->getRemovedId($entity) ?? $this->id($entityManager, $entity, $meta),
             'transaction_id' => $transactionId,
             'discriminator' => $this->getDiscriminator($entity, $meta->inheritanceType),
             'entity' => $meta->getName(),
@@ -219,7 +219,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
     private function update(EntityManagerInterface $entityManager, object $entity, array $ch, string $transactionId): void
     {
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($entity));
-        $diff = $this->diff($entityManager, $entity, $ch, $meta);
+        $diff = $this->diff($entityManager, $entity, $ch, $meta, $this->currentTransaction);
 
         if ([] === $diff['changes']) {
             return; // if there is no entity diff, do not log it
@@ -230,7 +230,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
             'diff' => $diff,
             'table' => $meta->getTableName(),
             'schema' => $meta->getSchemaName(),
-            'id' => $this->id($entityManager, $entity, $meta),
+            'id' => $this->currentTransaction?->getRemovedId($entity) ?? $this->id($entityManager, $entity, $meta),
             'transaction_id' => $transactionId,
             'discriminator' => $this->getDiscriminator($entity, $meta->inheritanceType),
             'entity' => $meta->getName(),
@@ -275,16 +275,16 @@ final class TransactionProcessor implements TransactionProcessorInterface
     /**
      * Adds an association entry to the audit table.
      */
-    private function associate(EntityManagerInterface $entityManager, object $source, object $target, array $mapping, string $transactionId): void
+    private function associate(EntityManagerInterface $entityManager, object $source, object $target, array $mapping, string $transactionId, mixed $targetId = null): void
     {
-        $this->associateOrDissociate(TransactionType::Associate, $entityManager, $source, $target, $mapping, $transactionId);
+        $this->associateOrDissociate(TransactionType::Associate, $entityManager, $source, $target, $mapping, $transactionId, $targetId);
     }
 
     /**
      * Adds a dissociation entry to the audit table.
      *
-     * $targetId is the identifier captured at hydration time when the target is deleted in the
-     * same flush (Doctrine resets it once the DELETE statement has run).
+     * $targetId is the identifier captured at hydration time when the target is deleted in the same
+     * transaction (Doctrine resets it once the DELETE statement has run).
      */
     private function dissociate(EntityManagerInterface $entityManager, object $source, object $target, array $mapping, string $transactionId, mixed $targetId = null): void
     {
@@ -314,7 +314,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
     private function processAssociations(Transaction $transaction, EntityManagerInterface $entityManager): void
     {
         foreach ($transaction->getAssociated() as $dto) {
-            $this->associate($entityManager, $dto->source, $dto->getTarget(), $dto->getMapping(), $transaction->getTransactionId());
+            $this->associate($entityManager, $dto->source, $dto->getTarget(), $dto->getMapping(), $transaction->getTransactionId(), $transaction->getRemovedId($dto->getTarget()));
         }
     }
 
@@ -357,16 +357,17 @@ final class TransactionProcessor implements TransactionProcessorInterface
         }
 
         $meta = $entityManager->getClassMetadata(DoctrineHelper::getRealClassName($source));
+        $sourceId = $this->currentTransaction?->getRemovedId($source);
         $data = [
             'action' => $type,
             'diff' => [
-                'source' => $this->summarize($entityManager, $source, ['field' => $mapping['fieldName']], $meta),
+                'source' => $this->summarize($entityManager, $source, ['field' => $mapping['fieldName']], $meta, $sourceId),
                 'target' => $this->summarize($entityManager, $target, ['field' => $mapping['isOwningSide'] ? ($mapping['inversedBy'] ?? null) : ($mapping['mappedBy'] ?? null)], null, $targetId),
                 'is_owning_side' => $mapping['isOwningSide'],
             ],
             'table' => $meta->getTableName(),
             'schema' => $meta->getSchemaName(),
-            'id' => $this->id($entityManager, $source, $meta),
+            'id' => $sourceId ?? $this->id($entityManager, $source, $meta),
             'transaction_id' => $transactionId,
             'discriminator' => $this->getDiscriminator($source, $meta->inheritanceType),
             'entity' => $meta->getName(),
@@ -472,7 +473,9 @@ final class TransactionProcessor implements TransactionProcessorInterface
     {
         $this->rootResolver ??= new RootResolver($this->provider);
 
-        return $this->rootResolver->identify($entityManager, $reference->root);
+        $id = $this->currentTransaction?->getRemovedId($reference->root) ?? $this->rootResolver->identify($entityManager, $reference->root);
+
+        return \is_scalar($id) || $id instanceof \Stringable ? (string) $id : null;
     }
 
     // Avoid warning (and dismissal) of objects in input array when using mb_convert_encoding

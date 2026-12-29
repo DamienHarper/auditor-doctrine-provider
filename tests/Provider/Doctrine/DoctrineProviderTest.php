@@ -7,6 +7,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine;
 use DH\Auditor\Exception\InvalidArgumentException;
 use DH\Auditor\Exception\ProviderException;
 use DH\Auditor\Provider\Doctrine\Auditing\Attribute\AttributeLoader;
+use DH\Auditor\Provider\Doctrine\Auditing\NotAuditedReason;
 use DH\Auditor\Provider\Doctrine\Configuration;
 use DH\Auditor\Provider\Doctrine\DoctrineProvider;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
@@ -21,6 +22,7 @@ use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\AuditedEntity a
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\ClassLevelAttributesEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Attribute\RetentionEntity;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Mask\MaskEntity;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Comment;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
@@ -71,6 +73,33 @@ final class DoctrineProviderTest extends TestCase
         $logger = $this->createStub(LoggerInterface::class);
         $provider->setLogger($logger);
         $this->assertSame($logger, $provider->getLogger());
+    }
+
+    public function testNotAuditedReason(): void
+    {
+        $configuration = $this->createProviderConfiguration([
+            'ignored_columns' => ['created_at'],
+            'entities' => [
+                Post::class => ['ignored_columns' => ['body']],
+                Tag::class => ['audited_columns' => []],
+                Author::class => ['enabled' => false],
+            ],
+        ]);
+        $configuration->setIgnoredColumnsResolver(static fn (object $entity): array => ['title']);
+        $provider = $this->createDoctrineProvider($configuration);
+
+        $this->assertNull($provider->getNotAuditedReason(Post::class));
+        $this->assertNull($provider->getNotAuditedReason(Post::class, 'title'));
+        $this->assertSame(NotAuditedReason::FieldIgnoredByResolver, $provider->getNotAuditedReason(new Post(), 'title'));
+        $this->assertSame(NotAuditedReason::FieldIgnoredGlobally, $provider->getNotAuditedReason(Post::class, 'created_at'));
+        $this->assertSame(NotAuditedReason::FieldIgnored, $provider->getNotAuditedReason(Post::class, 'body'));
+        $this->assertSame(NotAuditedReason::FieldNotListed, $provider->getNotAuditedReason(Tag::class, 'title'));
+        $this->assertSame(NotAuditedReason::EntityDisabled, $provider->getNotAuditedReason(Author::class));
+        $this->assertSame(NotAuditedReason::EntityDisabled, $provider->getNotAuditedReason(Author::class, 'fullname'));
+        $this->assertSame(NotAuditedReason::EntityNotAuditable, $provider->getNotAuditedReason(Comment::class));
+
+        $provider->getAuditor()->getConfiguration()->disable();
+        $this->assertSame(NotAuditedReason::AuditorDisabled, $provider->getNotAuditedReason(Post::class));
     }
 
     public function testRegisterStorageEntityManager(): void
@@ -833,6 +862,7 @@ final class DoctrineProviderTest extends TestCase
         $provider->registerAuditingService(new AuditingService('EM2', $this->createEntityManagerWith($eventManager)));
 
         // entity managers sharing an event manager (as on one DoctrineBundle connection) get the subscriber once
+        $this->assertSame([$provider->getDoctrineSubscriber()], array_values($eventManager->getListeners(Events::preFlush)));
         $this->assertSame([$provider->getDoctrineSubscriber()], array_values($eventManager->getListeners(Events::onFlush)));
         $this->assertSame([$provider->getDoctrineSubscriber()], array_values($eventManager->getListeners(Events::postFlush)));
     }
