@@ -139,6 +139,20 @@ final class DoctorTest extends TestCase
     }
 
     /**
+     * Listeners declared by hand as before 2.4.
+     */
+    public function testMissingPreFlushListener(): void
+    {
+        $eventManager = $this->entityManager()->getEventManager();
+        $eventManager->removeEventListener([Events::preFlush], $this->provider->getDoctrineSubscriber());
+
+        $this->assertSame(
+            ['Warning: The auditor does not listen to the "preFlush" event of the entity manager: a flush that fails before its transaction begins leaves its audit entries to the next commit.'],
+            $this->problems($this->provider->getAuditor()),
+        );
+    }
+
+    /**
      * The event manager of doctrine-bridge does not know an event without listener.
      */
     public function testEventManagerWithoutListener(): void
