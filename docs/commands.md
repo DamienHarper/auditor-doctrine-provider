@@ -77,8 +77,10 @@ given entity is not audited: `audit:doctor 'App\Entity\Invoice'` can guard a dep
 > [!NOTE]
 > What the command cannot tell:
 >
-> - **The code that makes the changes** is not read: DQL `UPDATE` / `DELETE` and raw SQL are never audited (see the
->   [limitations](providers/doctrine/index.md#-limitations) of the DoctrineProvider).
+> - **The code that makes the changes** is not read: DQL `UPDATE` / `DELETE` and raw SQL are only audited with
+>   the [`direct_queries`](providers/doctrine/direct-queries.md) option (see the
+>   [limitations](providers/doctrine/index.md#-limitations) of the DoctrineProvider). The command ends with what is never
+>   seen, according to that option.
 > - **Whether an entry can really be written**: it reads the schema of the audit tables, it does not try the rights of the
 >   database user on them.
 > - **Another process** may run with another configuration: another environment, or a worker started before the last

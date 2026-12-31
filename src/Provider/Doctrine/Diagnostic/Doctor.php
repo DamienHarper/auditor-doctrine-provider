@@ -77,10 +77,12 @@ final class Doctor
         }
 
         try {
-            $this->configuration($provider)->getEntities();
+            $configuration = $this->configuration($provider);
+            // an unknown "direct_queries" mode only shows at the first statement run outside of a flush
+            array_map($configuration->getDirectQueriesFor(...), array_keys($configuration->getEntities()));
             $this->mappedClasses();
         } catch (\Throwable $throwable) {
-            // every flush fails the same way
+            // every flush fails the same way (every direct query for a "direct_queries" mode)
             $checks[] = new Check('Audited entities', [new Finding(
                 Severity::Error,
                 \sprintf('The audited entities cannot be loaded: %s', $throwable->getMessage()),
