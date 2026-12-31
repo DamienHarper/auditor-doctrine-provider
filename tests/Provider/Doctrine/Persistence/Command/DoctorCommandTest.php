@@ -7,6 +7,7 @@ namespace DH\Auditor\Tests\Provider\Doctrine\Persistence\Command;
 use DH\Auditor\Auditor;
 use DH\Auditor\Provider\Doctrine\Persistence\Command\DoctorCommand;
 use DH\Auditor\Provider\Doctrine\Service\AuditingService;
+use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Author;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Post;
 use DH\Auditor\Tests\Provider\Doctrine\Fixtures\Entity\Standard\Blog\Tag;
 use DH\Auditor\Tests\Provider\Doctrine\Traits\Schema\BlogSchemaSetupTrait;
@@ -32,6 +33,51 @@ final class DoctorCommandTest extends TestCase
         $this->assertStringContainsString('[OK] No error found.', $output);
         // what no check can see
         $this->assertStringContainsString('DQL and QueryBuilder UPDATE and DELETE statements', $output);
+        $this->assertStringContainsString('unless the "direct_queries" option is "audit"', $output);
+        $this->assertStringNotContainsString('the join tables', $output);
+        $this->assertStringNotContainsString('direct_queries_unsupported', $output);
+    }
+
+    public function testDirectQueriesAuditedForEveryEntity(): void
+    {
+        $this->directQueries('audit', [Post::class => null, Tag::class => null, Author::class => ['enabled' => false, 'direct_queries' => 'ignore']]);
+
+        [$status, $output] = $this->doctor([]);
+
+        $this->assertSame(Command::SUCCESS, $status);
+        $this->assertStringNotContainsString('DQL and QueryBuilder', $output);
+        $this->assertStringNotContainsString('direct_queries', $output);
+        $this->assertStringContainsString('the join tables changed outside of a flush', $output);
+        $this->assertStringContainsString('what the database changes by itself', $output);
+    }
+
+    public function testDirectQueriesAuditedForSomeEntities(): void
+    {
+        $this->directQueries('ignore', [Post::class => ['direct_queries' => 'audit'], Tag::class => ['direct_queries' => 'warn']]);
+
+        $exception = 'except on the tables "direct_queries" audits';
+        $this->assertStringContainsString($exception, $this->doctor([])[1]);
+        $this->assertStringContainsString($exception, $this->doctor(['entity' => 'Tag'])[1]);
+        $this->assertStringNotContainsString('DQL and QueryBuilder', $this->doctor(['entity' => 'Post'])[1]);
+    }
+
+    public function testDirectQueriesThatCannotBeAuditedAreOnlyLogged(): void
+    {
+        $this->directQueries('audit', [Post::class => null], ['direct_queries_unsupported' => 'log']);
+        $this->assertStringContainsString('with "direct_queries_unsupported" set to "log"', $this->doctor([])[1]);
+
+        $this->directQueries('warn', [Post::class => null], ['direct_queries_unsupported' => 'log']);
+        $this->assertStringNotContainsString('direct_queries_unsupported', $this->doctor([])[1]);
+    }
+
+    public function testUnknownDirectQueriesMode(): void
+    {
+        $this->provider->getConfiguration()->setEntities([Post::class => ['direct_queries' => 'log']]);
+
+        [$status, $output] = $this->doctor([]);
+
+        $this->assertSame(Command::FAILURE, $status);
+        $this->assertStringContainsString('"direct_queries" must be "ignore", "warn", "audit" or null', $output);
     }
 
     public function testWarningsDoNotFail(): void
@@ -119,6 +165,15 @@ final class DoctorCommandTest extends TestCase
 
         $this->assertSame(Command::FAILURE, $status);
         $this->assertStringContainsString('The Doctrine provider is not registered', $output);
+    }
+
+    /**
+     * @param array<class-string, null|array<string, mixed>> $entities
+     * @param array<string, mixed>                           $options
+     */
+    private function directQueries(string $mode, array $entities, array $options = []): void
+    {
+        $this->provider = $this->createDoctrineProvider($this->createProviderConfiguration(['direct_queries' => $mode, 'entities' => $entities, ...$options]));
     }
 
     /**
