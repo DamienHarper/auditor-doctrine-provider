@@ -163,7 +163,7 @@ final class VerifyAuditLogsCommand extends Command
             'valid' => $valid,
             // whether every verification was recorded (null with --no-record): "valid" tells the chains only
             'recorded' => \in_array(false, $stored, true) ? false : (\in_array(true, $stored, true) ? true : null),
-            'tables' => array_map(static fn (IntegrityReport $report, int $index): array => $report->toArray() + ['recorded' => $stored[$index] ?? null], $reports, array_keys($reports)),
+            'tables' => \array_map(static fn (IntegrityReport $report, int $index): array => $report->toArray() + ['recorded' => $stored[$index] ?? null], $reports, array_keys($reports)),
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
 
         return $valid ? Command::SUCCESS : Command::FAILURE;
@@ -194,7 +194,7 @@ final class VerifyAuditLogsCommand extends Command
 
         $io->table(
             ['Finding', 'Entry', 'Checkpoint', 'Message'],
-            array_map(static fn (Violation $violation): array => [
+            \array_map(static fn (Violation $violation): array => [
                 $violation->kind->value,
                 $violation->entryId ?? '-',
                 $violation->checkpointId ?? '-',

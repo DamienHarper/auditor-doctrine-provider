@@ -123,7 +123,7 @@ final class BlameUserTest extends TestCase
             $query->addFilter($filter);
         }
 
-        $titles = array_map(static fn (Entry $entry): string => (string) ($entry->getDiffs()['title']['new'] ?? ''), $query->execute());
+        $titles = \array_map(static fn (Entry $entry): string => (string) ($entry->getDiffs()['title']['new'] ?? ''), $query->execute());
         sort($titles);
 
         return $titles;

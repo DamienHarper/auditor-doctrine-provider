@@ -211,7 +211,7 @@ final class DoctrineProviderTest extends TestCase
 
         $this->assertNull($provider->getConfiguration()->getStorageMapper(), 'StorageMapper is not set.');
 
-        $provider->setStorageMapper(static fn (string $entity, array $storageServices): StorageServiceInterface => 0 === mb_strpos($entity, 'Foo') ? $storageServices['EM1'] : $storageServices['EM2']);
+        $provider->setStorageMapper(static fn (string $entity, array $storageServices): StorageServiceInterface => str_starts_with($entity, 'Foo') ? $storageServices['EM1'] : $storageServices['EM2']);
         $this->assertNotNull($provider->getConfiguration()->getStorageMapper(), 'StorageMapper is set.');
         $this->assertIsCallable($provider->getConfiguration()->getStorageMapper(), 'StorageMapper is a callable.');
 
@@ -993,7 +993,7 @@ final class FakeStorageMapper
 {
     public function __invoke(string $entity, array $storageServices): StorageServiceInterface
     {
-        return 0 === mb_strpos($entity, 'Foo') ? $storageServices['EM1'] : $storageServices['EM2'];
+        return str_starts_with($entity, 'Foo') ? $storageServices['EM1'] : $storageServices['EM2'];
     }
 }
 

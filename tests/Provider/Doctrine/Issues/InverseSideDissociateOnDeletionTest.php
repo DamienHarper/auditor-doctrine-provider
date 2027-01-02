@@ -279,7 +279,7 @@ final class InverseSideDissociateOnDeletionTest extends TestCase
         $em->remove($bundle); // cascades to the item
         $em->flush();
 
-        $types = array_map(
+        $types = \array_map(
             static fn (Entry $e): string => $e->type,
             $this->createReader()->createQuery(Bundle::class, ['object_id' => $bundleId])->execute(),
         );
@@ -319,7 +319,7 @@ final class InverseSideDissociateOnDeletionTest extends TestCase
     {
         $entries = $this->createReader()->createQuery(Bundle::class, ['object_id' => $bundle->getId()])->execute();
 
-        $types = array_map(static fn (Entry $e): string => $e->type, $entries);
+        $types = \array_map(static fn (Entry $e): string => $e->type, $entries);
 
         return array_values(array_filter(
             $types,
@@ -337,13 +337,13 @@ final class InverseSideDissociateOnDeletionTest extends TestCase
             'type' => TransactionType::DISSOCIATE,
         ])->execute();
 
-        $actual = array_map(static function (Entry $entry): array {
+        $actual = \array_map(static function (Entry $entry): array {
             $target = $entry->getDiffTarget() ?? [];
 
             return [$target['class'] ?? null, $target['id'] ?? null, $target['field'] ?? null, $target['label'] ?? null];
         }, $entries);
 
-        $expected = array_map(
+        $expected = \array_map(
             static fn (array $target): array => [$target[0], $target[1], $target[2], $target[0].'#'.$target[1]],
             $expected,
         );

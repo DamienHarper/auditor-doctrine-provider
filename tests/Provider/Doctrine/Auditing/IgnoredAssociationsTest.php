@@ -180,7 +180,7 @@ final class IgnoredAssociationsTest extends TestCase
         $entries = $this->createReader()->createQuery($entity)->execute();
 
         return array_values(array_filter(
-            array_map(static fn (Entry $entry): string => $entry->type, $entries),
+            \array_map(static fn (Entry $entry): string => $entry->type, $entries),
             static fn (string $type): bool => \in_array($type, [TransactionType::ASSOCIATE, TransactionType::DISSOCIATE], true),
         ));
     }

@@ -79,7 +79,7 @@ final class DirectQueryAuditTest extends TestCase
 
         $entries = $this->newEntries('post_audit');
         $this->assertCount(3, $entries);
-        $this->assertSame(['1', '2', '3'], $this->sorted(array_map(static fn (array $entry): string => (string) $entry['object_id'], $entries)));
+        $this->assertSame(['1', '2', '3'], $this->sorted(\array_map(static fn (array $entry): string => (string) $entry['object_id'], $entries)));
         $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')), 'One transaction.');
     }
 
@@ -182,8 +182,8 @@ final class DirectQueryAuditTest extends TestCase
             }
         }
 
-        $this->assertSame([$kept], array_map(intval(...), $connection->fetchFirstColumn('SELECT id FROM '.$comment)));
-        $removed = array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('comment_audit'));
+        $this->assertSame([$kept], \array_map(\intval(...), $connection->fetchFirstColumn('SELECT id FROM '.$comment)));
+        $removed = \array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('comment_audit'));
         $this->assertCount($count - 1, $removed);
         $this->assertNotContains($kept, $removed);
     }
@@ -207,9 +207,9 @@ final class DirectQueryAuditTest extends TestCase
         $connection->commit();
         $connection->executeStatement('DROP TRIGGER keep_comment');
 
-        $this->assertNotContains($kept, array_map(intval(...), $deleted));
-        $removed = array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('comment_audit'));
-        $this->assertSame($this->sorted(array_map(intval(...), $deleted)), $this->sorted($removed));
+        $this->assertNotContains($kept, \array_map(\intval(...), $deleted));
+        $removed = \array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('comment_audit'));
+        $this->assertSame($this->sorted(\array_map(\intval(...), $deleted)), $this->sorted($removed));
     }
 
     public function testTheRowsADeleteIgnoreLeavesGetNoEntry(): void
@@ -219,14 +219,14 @@ final class DirectQueryAuditTest extends TestCase
             $this->markTestSkipped('DELETE IGNORE is MySQL and MariaDB.');
         }
 
-        $before = array_map(intval(...), $connection->fetchFirstColumn('SELECT id FROM post'));
+        $before = \array_map(\intval(...), $connection->fetchFirstColumn('SELECT id FROM post'));
         // the posts that have tags or comments are kept: their foreign keys refuse the deletion, IGNORE skips them
         $connection->executeStatement('DELETE IGNORE FROM post');
-        $after = array_map(intval(...), $connection->fetchFirstColumn('SELECT id FROM post'));
+        $after = \array_map(\intval(...), $connection->fetchFirstColumn('SELECT id FROM post'));
 
         $this->assertNotSame([], $after);
         $this->assertNotSame($before, $after);
-        $removed = array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('post_audit'));
+        $removed = \array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries('post_audit'));
         $this->assertSame($this->sorted(array_values(array_diff($before, $after))), $this->sorted($removed));
     }
 
@@ -285,7 +285,7 @@ final class DirectQueryAuditTest extends TestCase
         }
 
         $connection->beginTransaction();
-        $this->assertSame([['id' => 1]], array_map(static fn (array $row): array => ['id' => (int) $row['id']], $connection->executeQuery("UPDATE post SET title = 'x' WHERE id = 1 RETURNING id")->fetchAllAssociative()));
+        $this->assertSame([['id' => 1]], \array_map(static fn (array $row): array => ['id' => (int) $row['id']], $connection->executeQuery("UPDATE post SET title = 'x' WHERE id = 1 RETURNING id")->fetchAllAssociative()));
         $connection->commit();
 
         $this->assertSame(['update'], array_column($this->newEntries('post_audit'), 'type'), 'Audited in a transaction.');
@@ -313,7 +313,7 @@ final class DirectQueryAuditTest extends TestCase
 
         $connection->executeStatement('UPDATE post SET author_id = ? WHERE id = 1', [2]);
 
-        $roots = array_map(intval(...), $connection->fetchFirstColumn("SELECT root_id FROM audit_root WHERE audit_table = 'post_audit' ORDER BY root_id"));
+        $roots = \array_map(\intval(...), $connection->fetchFirstColumn("SELECT root_id FROM audit_root WHERE audit_table = 'post_audit' ORDER BY root_id"));
         $this->assertSame([1, 2], $roots, 'The former author keeps the entry in its history.');
     }
 
@@ -406,7 +406,7 @@ final class DirectQueryAuditTest extends TestCase
         $entries = $this->newEntries('post_audit');
         $this->assertCount(2, $entries);
         $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
-        $this->assertSame([false, true], $this->sorted(array_map(static fn (array $entry): bool => $entry['diffs']['direct'] ?? false, $entries)));
+        $this->assertSame([false, true], $this->sorted(\array_map(static fn (array $entry): bool => $entry['diffs']['direct'] ?? false, $entries)));
     }
 
     /**
@@ -431,7 +431,7 @@ final class DirectQueryAuditTest extends TestCase
 
         $entries = $this->newEntries('post_audit');
         $this->assertSame(['insert', 'update'], $this->sorted(array_column($entries, 'type')), 'The entry of the flush is written after its INSERT.');
-        $this->assertSame([(string) $post->getId(), '1'], array_map(strval(...), array_column($entries, 'object_id')));
+        $this->assertSame([(string) $post->getId(), '1'], \array_map(\strval(...), array_column($entries, 'object_id')));
         $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
     }
 
@@ -465,7 +465,7 @@ final class DirectQueryAuditTest extends TestCase
         $this->assertSame([], $this->newEntries('author_audit'));
         $this->assertSame([], $this->newEntries('comment_audit'));
         $this->assertCount(1, $this->newEntries('post_audit'));
-        $this->assertSame(['author'], array_map(static fn (array $log): mixed => $log[1]['table'], $this->logs), 'Only the statement on the table of the warned entity is reported.');
+        $this->assertSame(['author'], \array_map(static fn (array $log): mixed => $log[1]['table'], $this->logs), 'Only the statement on the table of the warned entity is reported.');
     }
 
     /**
@@ -481,7 +481,7 @@ final class DirectQueryAuditTest extends TestCase
         $this->configureEntities();
         $this->connection()->executeStatement("UPDATE post SET title = 'Audited' WHERE id = 1");
 
-        $this->assertSame(['Audited'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries('post_audit')));
+        $this->assertSame(['Audited'], \array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries('post_audit')));
     }
 
     public function testAStatementOnSeveralTablesWhoseFirstIsIgnored(): void
@@ -769,7 +769,7 @@ final class DirectQueryAuditTest extends TestCase
         $this->assertNotNull($this->seeded, 'The test reads the entity manager before it changes anything.');
         $rows = $this->connection()->fetchAllAssociative('SELECT * FROM '.$auditTable.' WHERE id > ? ORDER BY id', [$this->seeded[$auditTable]]);
 
-        return array_map(static function (array $row): array {
+        return \array_map(static function (array $row): array {
             $row['diffs'] = json_decode((string) $row['diffs'], true);
             $row['blame'] = json_decode((string) $row['blame'], true);
 

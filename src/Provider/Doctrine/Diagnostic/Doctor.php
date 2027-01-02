@@ -79,7 +79,7 @@ final class Doctor
         try {
             $configuration = $this->configuration($provider);
             // an unknown "direct_queries" mode only shows at the first statement run outside of a flush
-            array_map($configuration->getDirectQueriesFor(...), array_keys($configuration->getEntities()));
+            \array_map($configuration->getDirectQueriesFor(...), array_keys($configuration->getEntities()));
             $this->mappedClasses();
         } catch (\Throwable $throwable) {
             // every flush fails the same way (every direct query for a "direct_queries" mode)
@@ -117,7 +117,7 @@ final class Doctor
     public function resolveEntity(string $name): array
     {
         $name = mb_ltrim($name, '\\');
-        $classes = array_unique([...array_keys($this->mappedClasses()), ...array_map(strval(...), array_keys($this->configuration($this->provider())->getEntities()))]);
+        $classes = array_unique([...array_keys($this->mappedClasses()), ...\array_map(\strval(...), array_keys($this->configuration($this->provider())->getEntities()))]);
         if (\in_array($name, $classes, true)) {
             return [$name];
         }
@@ -420,7 +420,7 @@ final class Doctor
                 return new Check('Audit tables', $this->missingTables($missing));
             }
 
-            $statements = array_sum(array_map(\count(...), $schemaManager->getUpdateAuditSchemaSql()));
+            $statements = array_sum(\array_map(\count(...), $schemaManager->getUpdateAuditSchemaSql()));
         } catch (\Throwable $throwable) {
             return new Check('Audit tables', [new Finding(Severity::Error, \sprintf('The audit tables cannot be checked: %s', $throwable->getMessage()), 'Check the connection of the storage services and the "storage_mapper".')]);
         }

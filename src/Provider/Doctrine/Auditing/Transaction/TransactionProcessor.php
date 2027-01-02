@@ -607,7 +607,7 @@ final class TransactionProcessor implements TransactionProcessorInterface
             [ArrayParameterType::STRING],
         );
 
-        return array_fill_keys(array_map(strval(...), $rows), true);
+        return array_fill_keys(\array_map(\strval(...), $rows), true);
     }
 
     private function getDiscriminator(object $entity, int $inheritanceType): ?string

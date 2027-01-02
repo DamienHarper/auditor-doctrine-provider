@@ -80,7 +80,7 @@ final class SchemaManager2AEM1SEMTest extends TestCase
         foreach ($storageServices as $name => $storageService) {
             $connection = $storageService->getEntityManager()->getConnection();
             $schemaManager = $connection->createSchemaManager();
-            $tables = array_map(static fn (Table $t): string => $t->getName(), $schemaManager->listTables());
+            $tables = \array_map(static fn (Table $t): string => $t->getName(), $schemaManager->listTables());
             sort($tables);
             $this->assertSame($expected[$name], $tables, 'Schema of "'.$name.'" is correct.');
         }

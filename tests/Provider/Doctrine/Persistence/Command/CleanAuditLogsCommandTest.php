@@ -375,7 +375,7 @@ final class CleanAuditLogsCommandTest extends TestCase
         $connection = $this->provider->getStorageServiceForEntity($entity)->getEntityManager()->getConnection();
 
         /** @var list<string> */
-        return array_map(strval(...), $connection->fetchFirstColumn(\sprintf('SELECT object_id FROM %s ORDER BY id', $this->auditTable($entity))));
+        return \array_map(\strval(...), $connection->fetchFirstColumn(\sprintf('SELECT object_id FROM %s ORDER BY id', $this->auditTable($entity))));
     }
 
     private function auditTable(string $entity): string

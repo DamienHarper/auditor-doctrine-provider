@@ -641,7 +641,7 @@ final readonly class Reader implements ReaderInterface
      */
     private function checkRootQueryOptions(Configuration $configuration, ?array $include, array $paths): void
     {
-        $entities = array_map(strval(...), array_keys($configuration->getEntities()));
+        $entities = \array_map(\strval(...), array_keys($configuration->getEntities()));
         $unknown = array_diff($include ?? [], $entities);
         if ([] !== $unknown) {
             throw new InvalidArgumentException(\sprintf('Unknown audited entities in "include": %s.', implode(', ', $unknown)));

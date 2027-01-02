@@ -358,7 +358,7 @@ final class AuditInsertBuffer implements \Countable
     {
         $jsonCast = $platform instanceof PostgreSQLPlatform ? '::jsonb' : '';
 
-        return '('.implode(', ', array_map(
+        return '('.implode(', ', \array_map(
             static fn (string $column): string => \in_array($column, self::JSON_COLUMNS, true) ? '?'.$jsonCast : '?',
             $columns
         )).')';

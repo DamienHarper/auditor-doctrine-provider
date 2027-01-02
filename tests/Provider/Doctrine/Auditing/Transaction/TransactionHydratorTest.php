@@ -170,7 +170,7 @@ final class TransactionHydratorTest extends TestCase
         $entries = $reader->createQuery(Author::class)->execute();
         $this->assertCount(2, $entries, 'One INSERT + one UPDATE entry expected.');
 
-        $types = array_map(static fn (Entry $e): string => $e->type, $entries);
+        $types = \array_map(static fn (Entry $e): string => $e->type, $entries);
         $this->assertContains(TransactionType::INSERT, $types);
         $this->assertContains(TransactionType::UPDATE, $types);
     }
@@ -198,7 +198,7 @@ final class TransactionHydratorTest extends TestCase
         $entries = $reader->createQuery(Author::class)->execute();
         $this->assertCount(2, $entries, 'One INSERT + one REMOVE entry expected.');
 
-        $types = array_map(static fn (Entry $e): string => $e->type, $entries);
+        $types = \array_map(static fn (Entry $e): string => $e->type, $entries);
         $this->assertContains(TransactionType::INSERT, $types);
         $this->assertContains(TransactionType::REMOVE, $types);
     }
@@ -231,7 +231,7 @@ final class TransactionHydratorTest extends TestCase
         $em->flush();
 
         $postEntries = $reader->createQuery(Post::class)->execute();
-        $types = array_map(static fn (Entry $e): string => $e->type, $postEntries);
+        $types = \array_map(static fn (Entry $e): string => $e->type, $postEntries);
         $this->assertContains(TransactionType::ASSOCIATE, $types, 'ManyToMany association must produce an ASSOCIATE entry.');
     }
 
@@ -264,7 +264,7 @@ final class TransactionHydratorTest extends TestCase
         $em->flush();
 
         $postEntries = $reader->createQuery(Post::class)->execute();
-        $types = array_map(static fn (Entry $e): string => $e->type, $postEntries);
+        $types = \array_map(static fn (Entry $e): string => $e->type, $postEntries);
         $this->assertContains(TransactionType::DISSOCIATE, $types, 'ManyToMany dissociation must produce a DISSOCIATE entry.');
     }
 
@@ -352,7 +352,7 @@ final class TransactionHydratorTest extends TestCase
         $em->persist($post);
         $em->flush();
 
-        $tagIds = array_map(static fn (Tag $tag): int => (int) $tag->getId(), $post->getTags()->toArray());
+        $tagIds = \array_map(static fn (Tag $tag): int => (int) $tag->getId(), $post->getTags()->toArray());
         sort($tagIds);
 
         return [$post, $tagIds];

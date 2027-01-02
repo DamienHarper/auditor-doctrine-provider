@@ -240,7 +240,7 @@ final class AuditInsertBufferTest extends TestCase
 
         $this->assertCount(3, $this->logger->statementsStartingWith('INSERT'), 'SQLite: at most 99 rows per statement.');
         $this->assertSame(250, $this->countRows('author_audit'));
-        $this->assertSame(array_map(strval(...), range(1, 250)), $this->objectIds('author_audit'));
+        $this->assertSame(\array_map(\strval(...), range(1, 250)), $this->objectIds('author_audit'));
     }
 
     public function testEachAuditTableIsWrittenByItsOwnStatementInTheOrderOfTheirFirstRow(): void
@@ -433,7 +433,7 @@ final class AuditInsertBufferTest extends TestCase
         $columns = \count(AuditInsertBuffer::COLUMNS);
         $this->assertSame(
             [2 * $columns, $columns, $columns, $columns],
-            array_map(static fn (array $statement): int => \count($statement[1]), $statements->getArrayCopy()),
+            \array_map(static fn (array $statement): int => \count($statement[1]), $statements->getArrayCopy()),
             'A statement closes before its values exceed 1 MiB, a larger row is written alone.',
         );
     }

@@ -63,7 +63,7 @@ final class Issue234Test extends TestCase
         $em->flush();
 
         $postEntries = $reader->createQuery(Post::class)->execute();
-        $types = array_map(static fn (Entry $e): string => $e->type, $postEntries);
+        $types = \array_map(static fn (Entry $e): string => $e->type, $postEntries);
 
         $this->assertContains(
             TransactionType::ASSOCIATE,
@@ -102,7 +102,7 @@ final class Issue234Test extends TestCase
         $em->flush();
 
         $postEntries = $reader->createQuery(Post::class)->execute();
-        $types = array_map(static fn (Entry $e): string => $e->type, $postEntries);
+        $types = \array_map(static fn (Entry $e): string => $e->type, $postEntries);
 
         $this->assertContains(
             TransactionType::DISSOCIATE,

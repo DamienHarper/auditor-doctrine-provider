@@ -227,7 +227,7 @@ final readonly class AuditAdopter
                 // which a large batch would take over the limit of bound parameters
                 return (int) $connection->executeStatement(
                     \sprintf('UPDATE %s SET hash = NULL, previous_hash = NULL WHERE id >= ? AND id <= ? AND hash IS NOT NULL', $auditTable),
-                    [min(array_map(intval(...), $ids)), $adoption],
+                    [min(\array_map(\intval(...), $ids)), $adoption],
                     [ParameterType::INTEGER, ParameterType::INTEGER],
                 );
             });
@@ -298,8 +298,8 @@ final readonly class AuditAdopter
      */
     private function assertNoLegacyEntry(Connection $connection, string $auditTable): void
     {
-        $columns = array_map(mb_strtolower(...), SchemaHelper::getTableColumnNames($connection, $auditTable));
-        $conditions = ['schema_version = 1', ...array_map(static fn (string $column): string => $column.' IS NOT NULL', array_values(array_intersect(EntryHasher::LEGACY_COLUMNS, $columns)))];
+        $columns = \array_map(mb_strtolower(...), SchemaHelper::getTableColumnNames($connection, $auditTable));
+        $conditions = ['schema_version = 1', ...\array_map(static fn (string $column): string => $column.' IS NOT NULL', array_values(array_intersect(EntryHasher::LEGACY_COLUMNS, $columns)))];
         $legacy = $connection->fetchOne($connection->getDatabasePlatform()->modifyLimitQuery(\sprintf('SELECT id FROM %s WHERE hash IS NULL AND (%s)', $auditTable, implode(' OR ', $conditions)), 1));
         if (false !== $legacy) {
             throw new \LogicException(\sprintf('Entries of "%s" are in the format of the schema v1 (#%s): convert them first (audit:schema:migrate --force --convert-all), then adopt them.', $auditTable, \is_scalar($legacy) ? (string) $legacy : '?'));
@@ -490,7 +490,7 @@ final readonly class AuditAdopter
             $query->andWhere('id <= :last')->setParameter('last', $lastId, ParameterType::INTEGER);
         }
 
-        return array_map(array_change_key_case(...), $query->executeQuery()->fetchAllAssociative());
+        return \array_map(array_change_key_case(...), $query->executeQuery()->fetchAllAssociative());
     }
 
     private static function int(mixed $value): ?int

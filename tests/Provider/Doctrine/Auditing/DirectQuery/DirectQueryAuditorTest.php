@@ -73,7 +73,7 @@ final class DirectQueryAuditorTest extends TestCase
         $this->assertCount(2, $events, 'The listeners are told of every statement.');
 
         $connection->executeStatement("UPDATE post SET title = 'x'");
-        $this->assertSame([(int) $connection->fetchOne('SELECT COUNT(*) FROM post')], array_map(static fn (array $log): mixed => $log[2]['rows'], $this->logs));
+        $this->assertSame([(int) $connection->fetchOne('SELECT COUNT(*) FROM post')], \array_map(static fn (array $log): mixed => $log[2]['rows'], $this->logs));
     }
 
     /**
@@ -103,7 +103,7 @@ final class DirectQueryAuditorTest extends TestCase
 
         $connection->executeQuery("UPDATE post SET title = 'x' WHERE id = 1 RETURNING id")->fetchAllAssociative();
 
-        $this->assertSame([$platform instanceof SQLitePlatform ? null : 1], array_map(static fn (array $log): mixed => $log[2]['rows'], $this->logs));
+        $this->assertSame([$platform instanceof SQLitePlatform ? null : 1], \array_map(static fn (array $log): mixed => $log[2]['rows'], $this->logs));
     }
 
     /**
@@ -195,7 +195,7 @@ final class DirectQueryAuditorTest extends TestCase
         // a statement whose condition is not read
         $connection->executeStatement('DELETE FROM '.$comment);
 
-        $this->assertSame(['comment', 'author', 'author', 'comment'], array_map(static fn (array $log): string => $log[2]['table'], $this->logs));
+        $this->assertSame(['comment', 'author', 'author', 'comment'], \array_map(static fn (array $log): string => $log[2]['table'], $this->logs));
         $this->assertSame(Author::class, $this->logs[1][2]['entities']);
     }
 

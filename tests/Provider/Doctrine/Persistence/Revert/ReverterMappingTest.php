@@ -105,7 +105,7 @@ final class ReverterMappingTest extends TestCase
 
         $this->assertNull($before['origin']);
         $this->assertSame(array_replace($before, ['secret' => null, 'note' => null, 'version' => 1]), $this->row($id));
-        $notices = array_map(static fn (Obstacle $notice): array => [$notice->kind, $notice->field], $plan->notices);
+        $notices = \array_map(static fn (Obstacle $notice): array => [$notice->kind, $notice->field], $plan->notices);
         $this->assertSame(!$snapshot, \in_array([ObstacleKind::UnknownState, 'origin'], $notices, true));
         $this->assertNotContains('codes', array_column($plan->notices, 'field'));
     }
@@ -270,7 +270,7 @@ final class ReverterMappingTest extends TestCase
         }
 
         $obstacles = new Reverter($this->provider)->plan($transaction)->obstacles;
-        $this->assertSame([[ObstacleKind::UnreadableValue, 'sku']], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $obstacles));
+        $this->assertSame([[ObstacleKind::UnreadableValue, 'sku']], \array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $obstacles));
         new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
         $this->assertSame(['B', '12.50'], [$this->row($product->id)['sku'], number_format((float) $this->row($product->id)['price'], 2)]);
     }
@@ -289,7 +289,7 @@ final class ReverterMappingTest extends TestCase
         $this->provider->getConfiguration()->setEntities([Product::class => ['enabled' => true] + $options]);
 
         $obstacles = new Reverter($this->provider)->plan($transaction)->obstacles;
-        $this->assertContains([ObstacleKind::UnreadableValue, 'sku'], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $obstacles));
+        $this->assertContains([ObstacleKind::UnreadableValue, 'sku'], \array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $obstacles));
     }
 
     public function testADocumentReplacedByNull(): void
@@ -319,7 +319,7 @@ final class ReverterMappingTest extends TestCase
 
         $plan = new Reverter($this->provider)->revert($transaction);
 
-        $this->assertSame(['update'], array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
+        $this->assertSame(['update'], \array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
         $this->entityManager()->clear();
         $this->assertSame($first->id, $this->entityManager()->find(Sheet::class, $uuid)?->product->id);
     }
@@ -354,7 +354,7 @@ final class ReverterMappingTest extends TestCase
         $this->provider->getConfiguration()->setIgnoredColumnsResolver(static fn (object $entity): array => $entity instanceof Product && $entity->id === $first->id ? ['price'] : []);
 
         $plan = new Reverter($this->provider)->plan($transaction);
-        $this->assertSame([[ObstacleKind::UnreadableValue, (string) $first->id]], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->object->id], $plan->obstacles));
+        $this->assertSame([[ObstacleKind::UnreadableValue, (string) $first->id]], \array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->object->id], $plan->obstacles));
         new Reverter($this->provider)->revert($transaction, ConflictStrategy::Skip);
         $this->assertEqualsWithDelta(15.0, (float) $this->row($first->id)['price'], 0.001);
         $this->assertEqualsWithDelta(12.5, (float) $this->row($second->id)['price'], 0.001);
@@ -383,7 +383,7 @@ final class ReverterMappingTest extends TestCase
 
         $plan = new Reverter($this->provider)->plan($transaction, ConflictStrategy::Skip);
 
-        $this->assertSame([[ObstacleKind::Unsupported, Car::class.'#'.$id]], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, (string) $obstacle->object], $plan->obstacles));
+        $this->assertSame([[ObstacleKind::Unsupported, Car::class.'#'.$id]], \array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, (string) $obstacle->object], $plan->obstacles));
     }
 
     /**
@@ -461,7 +461,7 @@ final class ReverterMappingTest extends TestCase
 
         $plan = new Reverter($this->provider)->revert($transaction);
 
-        $this->assertSame([Member::class, Card::class], array_map(static fn (RevertOperation $operation): string => $operation->object->class, $plan->operations));
+        $this->assertSame([Member::class, Card::class], \array_map(static fn (RevertOperation $operation): string => $operation->object->class, $plan->operations));
         $this->entityManager()->clear();
         $this->assertSame('A', $this->entityManager()->find(Member::class, $member->id)?->card?->number);
     }
@@ -490,7 +490,7 @@ final class ReverterMappingTest extends TestCase
         });
 
         $plan = new Reverter($this->provider)->plan($transaction);
-        $this->assertSame(['update', 'delete', 'delete'], array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
+        $this->assertSame(['update', 'delete', 'delete'], \array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
         $this->assertSame(2, $this->entityManager()->getRepository(Member::class)->count(), 'A plan writes nothing.');
         $this->assertSame($plan->fingerprint(), new Reverter($this->provider)->revert($transaction, fingerprint: $plan->fingerprint())->fingerprint());
 
@@ -499,7 +499,7 @@ final class ReverterMappingTest extends TestCase
 
         $revert = new Reader($this->provider)->createQuery(Member::class, ['page' => 1, 'page_size' => 1])->resetOrderBy()->addOrderBy('id')->execute()[0];
         $this->assertSame(BlameContext::REVERT, $revert->via['type'] ?? null);
-        $types = array_map(static fn (Entry $entry): string => $entry->type, new Reader($this->provider)->createQuery(Member::class, ['transaction_id' => $revert->transactionId])->execute());
+        $types = \array_map(static fn (Entry $entry): string => $entry->type, new Reader($this->provider)->createQuery(Member::class, ['transaction_id' => $revert->transactionId])->execute());
         sort($types);
         $this->assertSame(['remove', 'remove'], $types);
         new Reverter($this->provider)->revert((string) $revert->transactionId);
@@ -533,7 +533,7 @@ final class ReverterMappingTest extends TestCase
 
         $plan = new Reverter($this->provider)->revert($transaction);
 
-        $this->assertSame($operations, array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
+        $this->assertSame($operations, \array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
         $this->assertSame([1, 2], [$this->entityManager()->getRepository(Cart::class)->count(), $this->entityManager()->getRepository(CartLine::class)->count()]);
     }
 
@@ -680,7 +680,7 @@ final class ReverterMappingTest extends TestCase
 
         $plan = new Reverter($this->provider)->plan($transaction);
 
-        $this->assertSame([[ObstacleKind::Referenced, 'friends']], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
+        $this->assertSame([[ObstacleKind::Referenced, 'friends']], \array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
     }
 
     /**
@@ -741,7 +741,7 @@ final class ReverterMappingTest extends TestCase
 
         $plan = new Reverter($this->provider)->plan($transaction);
 
-        $this->assertSame([[ObstacleKind::UnreadableValue, 'options']], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
+        $this->assertSame([[ObstacleKind::UnreadableValue, 'options']], \array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
     }
 
     public function testTheKeyOfAnEntityThatIsNotAuditedIsNoError(): void
@@ -844,7 +844,7 @@ final class ReverterMappingTest extends TestCase
         $transaction = $this->flush(static fn (): Card => $member->card = $other, Member::class);
 
         $plan = new Reverter($this->provider)->plan($transaction, ConflictStrategy::Overwrite);
-        $this->assertSame([[ObstacleKind::Referenced, Card::class.'#'.$other->id]], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, (string) $obstacle->object], $plan->obstacles));
+        $this->assertSame([[ObstacleKind::Referenced, Card::class.'#'.$other->id]], \array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, (string) $obstacle->object], $plan->obstacles));
 
         // the card that the action itself created goes with it
         $transaction = $this->flush(static fn (): Card => $member->card = new Card('new'), Member::class);

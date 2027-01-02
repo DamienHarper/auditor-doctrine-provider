@@ -76,6 +76,6 @@ final readonly class DirectWrite
      */
     public function entityNames(): array
     {
-        return array_map(static fn (ClassMetadata $meta): string => $meta->getName(), $this->classes);
+        return \array_map(static fn (ClassMetadata $meta): string => $meta->getName(), $this->classes);
     }
 }

@@ -242,7 +242,7 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
         $quote = self::MARIADB === $platform
             ? static fn (string $key): string => json_encode($key, JSON_THROW_ON_ERROR)
             : static fn (string $key): string => '"'.$key.'"';
-        $params = ['json_path' => '$'.implode('', array_map(static fn (string $key): string => '.'.$quote($key), $this->keys))];
+        $params = ['json_path' => '$'.implode('', \array_map(static fn (string $key): string => '.'.$quote($key), $this->keys))];
 
         if (self::SQLITE === $platform) {
             // json_extract() returns typed values: booleans as 1 and 0, numbers as numbers
@@ -264,7 +264,7 @@ final readonly class JsonFilter implements PlatformAwareFilterInterface
      */
     private function comparedValue(): array|string
     {
-        $texts = array_map(fn (mixed $item): string => $this->text($item, $this->operator), $this->values);
+        $texts = \array_map(fn (mixed $item): string => $this->text($item, $this->operator), $this->values);
 
         return \in_array($this->operator, self::LIST_OPERATORS, true) ? $texts : $texts[0];
     }

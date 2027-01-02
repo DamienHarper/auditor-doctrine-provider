@@ -115,7 +115,7 @@ final class RootIdentityTest extends TestCase
         \assert(null !== $kitten->id);
         $entries = iterator_to_array(new Reader($this->provider)->createRootQuery(Pet::class, $kitten->id)->iterate(), false);
 
-        $entities = array_values(array_unique(array_map(static fn (Entry $entry): ?string => $entry->entity, $entries)));
+        $entities = array_values(array_unique(\array_map(static fn (Entry $entry): ?string => $entry->entity, $entries)));
         sort($entities);
 
         $this->assertSame([Kitten::class, Toy::class], $entities, 'The entries of the root itself carry the class of their audit table.');
@@ -176,7 +176,7 @@ final class RootIdentityTest extends TestCase
     {
         $rows = $this->entityManager()->getConnection()->fetchAllNumeric('SELECT root_class, root_id, root_path, object_id FROM audit_root ORDER BY root_class, root_id, root_path, object_id');
 
-        return array_map(static fn (array $row): array => array_map(strval(...), $row), $rows);
+        return \array_map(static fn (array $row): array => \array_map(\strval(...), $row), $rows);
     }
 
     private function entityManager(): EntityManagerInterface

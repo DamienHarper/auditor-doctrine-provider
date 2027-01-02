@@ -79,7 +79,7 @@ final class MultipleStoragesTest extends TestCase
 
         $this->second->getConnection()->executeStatement("UPDATE writer_audit SET diffs = '{}'");
         $report = $manager->verify('writer_audit');
-        $this->assertSame([ViolationKind::ModifiedEntry], array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $report->getViolations()));
+        $this->assertSame([ViolationKind::ModifiedEntry], \array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $report->getViolations()));
         $this->assertTrue($manager->verify('author_audit')->isValid());
     }
 

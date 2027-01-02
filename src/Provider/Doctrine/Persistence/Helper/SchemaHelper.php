@@ -501,7 +501,7 @@ abstract class SchemaHelper
     {
         $columns = $connection->createSchemaManager()->introspectTableColumns(Parsers::parseOptionallyQualifiedName($tableName));
 
-        return array_map(
+        return \array_map(
             static fn (Column $column): string => mb_strtolower($column->getObjectName()->getIdentifier()->getValue()),
             $columns,
         );

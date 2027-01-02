@@ -151,7 +151,7 @@ final readonly class Reverter implements ReverterInterface
 
         asort($transactionIds, SORT_STRING);
 
-        return array_map(strval(...), array_keys($transactionIds));
+        return \array_map(\strval(...), array_keys($transactionIds));
     }
 
     /**

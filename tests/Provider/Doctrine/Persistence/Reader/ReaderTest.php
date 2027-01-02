@@ -417,7 +417,7 @@ final class ReaderTest extends TestCase
     public function testPagesFollowTheOrderOfTheWholeList(): void
     {
         $reader = $this->createReader();
-        $ids = static fn (array $entries): array => array_map(static fn (Entry $entry): ?int => $entry->id, $entries);
+        $ids = static fn (array $entries): array => \array_map(static fn (Entry $entry): ?int => $entry->id, $entries);
 
         $all = $ids($reader->createQuery(Author::class, ['page_size' => null])->execute());
         $pages = [];
