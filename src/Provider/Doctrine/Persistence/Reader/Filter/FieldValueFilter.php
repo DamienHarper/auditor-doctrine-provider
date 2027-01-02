@@ -148,7 +148,7 @@ final readonly class FieldValueFilter implements PlatformAwareFilterInterface
         $texts[] = match (true) {
             $platform instanceof PostgreSQLPlatform => \sprintf(
                 "((CAST(diffs AS jsonb) #> ARRAY[%1\$s]) ->> ((CAST(diffs AS jsonb) #> ARRAY[%1\$s]) ->> 'pkName'))",
-                implode(', ', array_map(static fn (int $position): string => \sprintf('CAST(:%s_k0_%d AS TEXT)', $param, $position), [0, 1, 2])),
+                implode(', ', \array_map(static fn (int $position): string => \sprintf('CAST(:%s_k0_%d AS TEXT)', $param, $position), [0, 1, 2])),
             ),
             $platform instanceof AbstractMySQLPlatform => \sprintf("JSON_UNQUOTE(JSON_EXTRACT(diffs, CONCAT(:%1\$s, '.', JSON_QUOTE(JSON_UNQUOTE(JSON_EXTRACT(diffs, CONCAT(:%1\$s, '.pkName')))))))", $base),
             default => \sprintf("CAST(json_extract(diffs, :%1\$s || '.\"' || json_extract(diffs, :%1\$s || '.pkName') || '\"') AS TEXT)", $base),
@@ -156,7 +156,7 @@ final readonly class FieldValueFilter implements PlatformAwareFilterInterface
 
         $sql = \sprintf(
             '(schema_version >= 2 AND (%s))',
-            implode(' OR ', array_map(static fn (string $text): string => $text.' '.$compared, $texts)),
+            implode(' OR ', \array_map(static fn (string $text): string => $text.' '.$compared, $texts)),
         );
 
         return ['sql' => $sql, 'params' => $params];

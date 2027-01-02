@@ -284,7 +284,7 @@ final class BatchInsertTest extends TestCase
 
         $em->flush();
 
-        $expected = array_map(static fn (Author $author): string => (string) $author->getId(), $authors);
+        $expected = \array_map(static fn (Author $author): string => (string) $author->getId(), $authors);
         $objectIds = $this->auditedObjectIds(Author::class);
         sort($expected);
         sort($objectIds);

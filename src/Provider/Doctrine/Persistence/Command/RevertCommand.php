@@ -161,8 +161,8 @@ final class RevertCommand extends Command
     private function show(SymfonyStyle $io, RevertPlan $plan): void
     {
         if (!$plan->isEmpty()) {
-            $io->table(['Operation', 'Object', 'Changes'], array_map(
-                static fn (array $row): array => array_map(OutputFormatter::escape(...), $row),
+            $io->table(['Operation', 'Object', 'Changes'], \array_map(
+                static fn (array $row): array => \array_map(OutputFormatter::escape(...), $row),
                 new PlanDescriber()->rows($plan),
             ));
         }
@@ -170,7 +170,7 @@ final class RevertCommand extends Command
         foreach (['Obstacles' => $plan->obstacles, 'Notices' => $plan->notices] as $title => $messages) {
             if ([] !== $messages) {
                 $io->section($title);
-                $io->listing(array_map(static fn (Obstacle $obstacle): string => OutputFormatter::escape($obstacle->message), $messages));
+                $io->listing(\array_map(static fn (Obstacle $obstacle): string => OutputFormatter::escape($obstacle->message), $messages));
             }
         }
     }

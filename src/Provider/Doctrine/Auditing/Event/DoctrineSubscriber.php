@@ -180,7 +180,7 @@ final class DoctrineSubscriber implements ResetInterface
         $configuration = $this->provider->getConfiguration();
         if ($configuration instanceof Configuration && $configuration->hasRoots()) {
             $this->rootResolver ??= new RootResolver($this->provider);
-            foreach ([...$insertions, ...$updates, ...array_map(static fn (array $removal): array => [$removal[0], []], $removals)] as [$entity, $changeset]) {
+            foreach ([...$insertions, ...$updates, ...\array_map(static fn (array $removal): array => [$removal[0], []], $removals)] as [$entity, $changeset]) {
                 if ($configuration->hasRoots(DoctrineHelper::getRealClassName($entity))) {
                     $changes->addRoots($entity, $this->rootResolver->resolve($entityManager, $entity, $changeset));
                 }
@@ -338,7 +338,7 @@ final class DoctrineSubscriber implements ResetInterface
 
         // if the driver is an instance of AbstractDriverMiddleware, return the wrapped driver
         if ($driver instanceof AbstractDriverMiddleware) {
-            return \Closure::bind(fn (): \Closure|\Doctrine\DBAL\Driver
+            return \Closure::bind(fn (): \Closure|Driver
                 // @var AbstractDriverMiddleware $this
                 => $that->getWrappedDriver($this->wrappedDriver), $driver, AbstractDriverMiddleware::class)();
         }

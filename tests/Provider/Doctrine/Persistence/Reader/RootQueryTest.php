@@ -65,16 +65,16 @@ final class RootQueryTest extends TestCase
             'Comment#2 insert post.author',
             'Author#1 associate -',
             'Author#1 insert -',
-        ], array_map($this->describe(...), $entries), 'The edit of the second comment, made after the move, is not in the history of Alice.');
+        ], \array_map($this->describe(...), $entries), 'The edit of the second comment, made after the move, is not in the history of Alice.');
         $this->assertSame(12, $query->count());
-        $this->assertCount(5, array_unique(array_map(static fn (Entry $entry): ?string => $entry->transactionId, $entries)));
+        $this->assertCount(5, array_unique(\array_map(static fn (Entry $entry): ?string => $entry->transactionId, $entries)));
     }
 
     public function testHistoryOfTheNewRoot(): void
     {
         $entries = iterator_to_array($this->reader()->createRootQuery(Author::class, $this->id($this->bob), ['self' => false])->iterate(), false);
 
-        $this->assertSame(['Comment#2 update post.author', 'Post#1 update author'], array_map($this->describe(...), $entries));
+        $this->assertSame(['Comment#2 update post.author', 'Post#1 update author'], \array_map($this->describe(...), $entries));
     }
 
     public function testPathsAndIncludeOptions(): void
@@ -82,11 +82,11 @@ final class RootQueryTest extends TestCase
         $reader = $this->reader();
 
         $comments = iterator_to_array($reader->createRootQuery(Author::class, $this->id($this->alice), ['paths' => ['post.author']])->iterate(), false);
-        $this->assertSame(['Comment#1 update post.author', 'Comment#1 insert post.author', 'Comment#2 insert post.author'], array_map($this->describe(...), $comments), 'Filtering on paths leaves the root itself out.');
+        $this->assertSame(['Comment#1 update post.author', 'Comment#1 insert post.author', 'Comment#2 insert post.author'], \array_map($this->describe(...), $comments), 'Filtering on paths leaves the root itself out.');
 
         $posts = iterator_to_array($reader->createRootQuery(Author::class, $this->id($this->alice), ['include' => [Post::class], 'self' => false])->iterate(), false);
         $this->assertCount(5, $posts);
-        $this->assertSame([Post::class], array_values(array_unique(array_map(static fn (Entry $entry): ?string => $entry->entity, $posts))));
+        $this->assertSame([Post::class], array_values(array_unique(\array_map(static fn (Entry $entry): ?string => $entry->entity, $posts))));
     }
 
     public function testFiltersApplyToEveryTable(): void
@@ -102,10 +102,10 @@ final class RootQueryTest extends TestCase
     public function testPagesKeepTransactionsWhole(): void
     {
         $query = $this->reader()->createRootQuery(Author::class, $this->id($this->alice));
-        $all = array_map($this->describe(...), iterator_to_array($query->iterate(), false));
+        $all = \array_map($this->describe(...), iterator_to_array($query->iterate(), false));
 
         $page = $query->fetch(2);
-        $this->assertSame(['Author#1 update -', 'Post#1 update author', 'Author#1 dissociate -'], array_map($this->describe(...), $page->entries), 'The page is extended to the end of the transaction of its last entry.');
+        $this->assertSame(['Author#1 update -', 'Post#1 update author', 'Author#1 dissociate -'], \array_map($this->describe(...), $page->entries), 'The page is extended to the end of the transaction of its last entry.');
         $this->assertTrue($page->hasMore);
         $this->assertCount(2, $page->group());
 
@@ -119,7 +119,7 @@ final class RootQueryTest extends TestCase
                 $after = null;
                 do {
                     $page = $query->fetch($limit, $after, groupKey: $groupKey);
-                    array_push($read, ...array_map($this->describe(...), $page->entries));
+                    array_push($read, ...\array_map($this->describe(...), $page->entries));
                     $after = $page->lastCursor;
                 } while ($page->hasMore);
 
@@ -131,11 +131,11 @@ final class RootQueryTest extends TestCase
     public function testPagesOfTransactions(): void
     {
         $query = $this->reader()->createRootQuery(Author::class, $this->id($this->alice));
-        $all = array_map($this->describe(...), iterator_to_array($query->iterate(), false));
+        $all = \array_map($this->describe(...), iterator_to_array($query->iterate(), false));
         $transactions = \count(new HistoryGrouper()->group(iterator_to_array($query->iterate(), false)));
 
         $page = $query->fetchTransactions(2);
-        $this->assertSame(['Author#1 update -', 'Post#1 update author', 'Author#1 dissociate -'], array_map($this->describe(...), $page->entries));
+        $this->assertSame(['Author#1 update -', 'Post#1 update author', 'Author#1 dissociate -'], \array_map($this->describe(...), $page->entries));
         $this->assertCount(2, $page->group());
         $this->assertTrue($page->hasMore);
         $this->assertSame($transactions, $query->countTransactions());
@@ -151,7 +151,7 @@ final class RootQueryTest extends TestCase
                     $this->assertCount($limit, $page->group(), \sprintf('Pages of %d transactions.', $limit));
                 }
 
-                array_push($read, ...array_map($this->describe(...), $page->entries));
+                array_push($read, ...\array_map($this->describe(...), $page->entries));
                 $after = $page->lastCursor;
             } while ($page->hasMore);
 
@@ -169,7 +169,7 @@ final class RootQueryTest extends TestCase
 
         // since the 4th entry (the edit of the first comment)
         $newer = $query->fetch(50, since: $cursors[3]);
-        $this->assertSame(['Author#1 update -', 'Post#1 update author', 'Author#1 dissociate -'], array_map($this->describe(...), $newer->entries));
+        $this->assertSame(['Author#1 update -', 'Post#1 update author', 'Author#1 dissociate -'], \array_map($this->describe(...), $newer->entries));
         $this->assertFalse($newer->hasMore);
         $this->assertSame($cursors[0], $newer->firstCursor);
 
@@ -239,25 +239,25 @@ final class RootQueryTest extends TestCase
     {
         $reader = $this->reader();
         $id = $this->id($this->alice);
-        $all = array_map($this->describe(...), iterator_to_array($reader->createRootQuery(Author::class, $id)->iterate(), false));
+        $all = \array_map($this->describe(...), iterator_to_array($reader->createRootQuery(Author::class, $id)->iterate(), false));
 
         $read = [];
         $after = null;
         do {
             $page = $reader->find(new EntryCriteria(rootClass: Author::class, rootId: (string) $id), 2, $after);
-            array_push($read, ...array_map($this->describe(...), $page->entries));
+            array_push($read, ...\array_map($this->describe(...), $page->entries));
             $after = $page->nextCursor;
         } while ($page->hasMore());
 
         $this->assertSame($all, $read);
 
         $comments = $reader->find(new EntryCriteria(rootClass: Author::class, rootId: (string) $id, rootPaths: ['post.author'], types: ['insert']), 100);
-        $this->assertSame(['Comment#1 insert post.author', 'Comment#2 insert post.author'], array_map($this->describe(...), $comments->entries));
+        $this->assertSame(['Comment#1 insert post.author', 'Comment#2 insert post.author'], \array_map($this->describe(...), $comments->entries));
 
         $posts = $reader->find(new EntryCriteria(entities: [Post::class], rootClass: Author::class, rootId: (string) $id), 100);
         $this->assertSame(
             ['Post'],
-            array_values(array_unique(array_map(static fn (Entry $entry): string => mb_substr((string) $entry->entity, (int) mb_strrpos((string) $entry->entity, '\\') + 1), $posts->entries))),
+            array_values(array_unique(\array_map(static fn (Entry $entry): string => mb_substr((string) $entry->entity, (int) mb_strrpos((string) $entry->entity, '\\') + 1), $posts->entries))),
             'The entities narrow the entities read, the root included.',
         );
     }
@@ -268,7 +268,7 @@ final class RootQueryTest extends TestCase
         $id = (string) $this->id($this->alice);
         $this->provider->getAuditor()->getConfiguration()->setRoleChecker(static fn (string $entity): bool => Comment::class !== $entity);
 
-        $entities = array_map(static fn (Entry $entry): ?string => $entry->entity, $reader->find(new EntryCriteria(rootClass: Author::class, rootId: $id), 100)->entries);
+        $entities = \array_map(static fn (Entry $entry): ?string => $entry->entity, $reader->find(new EntryCriteria(rootClass: Author::class, rootId: $id), 100)->entries);
         $this->assertContains(Post::class, $entities);
         $this->assertNotContains(Comment::class, $entities, 'The entities the user cannot read are skipped.');
 
@@ -333,7 +333,7 @@ final class RootQueryTest extends TestCase
         $this->setupEntities();
 
         $history = $this->reader()->createRootQuery(Author::class, $this->id($this->alice));
-        $ids = array_map(static fn (Entry $entry): string => $entry->entity.'#'.$entry->id, iterator_to_array($history->iterate(), false));
+        $ids = \array_map(static fn (Entry $entry): string => $entry->entity.'#'.$entry->id, iterator_to_array($history->iterate(), false));
 
         $this->assertSame(12, $history->count());
         $this->assertCount(12, $ids);
@@ -367,7 +367,7 @@ final class RootQueryTest extends TestCase
     {
         $entries = $this->reader()->getFieldHistory(Comment::class, null, 'body')->execute();
 
-        $this->assertSame(['Comment#2 update', 'Comment#1 update', 'Comment#1 insert', 'Comment#2 insert'], array_map(static fn (Entry $entry): string => 'Comment#'.$entry->objectId.' '.$entry->type, $entries));
+        $this->assertSame(['Comment#2 update', 'Comment#1 update', 'Comment#1 insert', 'Comment#2 insert'], \array_map(static fn (Entry $entry): string => 'Comment#'.$entry->objectId.' '.$entry->type, $entries));
         $this->assertCount(2, $this->reader()->getFieldHistory(Comment::class, $this->id($this->first), 'body')->execute());
     }
 
@@ -382,7 +382,7 @@ final class RootQueryTest extends TestCase
         $history = $reader->createRootQuery(Author::class, $id);
         $this->assertSame(4, $history->count());
         $this->assertCount(4, iterator_to_array($history->iterate(), false));
-        $this->assertSame(['insert'], array_values(array_unique(array_map(static fn (Entry $entry): string => $entry->type, $history->fetch(100, groupKey: false)->entries))));
+        $this->assertSame(['insert'], array_values(array_unique(\array_map(static fn (Entry $entry): string => $entry->type, $history->fetch(100, groupKey: false)->entries))));
         $this->assertCount(2, $reader->createQuery(Comment::class)->execute());
 
         $changes = $reader->getLastChanges(Post::class, $this->id($this->post), ['title']);
@@ -401,8 +401,8 @@ final class RootQueryTest extends TestCase
         $entries = iterator_to_array($this->reader()->createRootQuery(Author::class, $this->id($this->alice))->iterate(), false);
 
         $this->assertNotEmpty($entries);
-        $this->assertSame([Comment::class], array_values(array_unique(array_map(static fn (Entry $entry): string => (string) $entry->entity, $entries))), 'Only the comments are in both histories.');
-        $this->assertSame(['post.author'], array_values(array_unique(array_map(static fn (Entry $entry): ?string => $entry->rootPath, $entries))), 'The path is the one of the history, not of the scope.');
+        $this->assertSame([Comment::class], array_values(array_unique(\array_map(static fn (Entry $entry): string => (string) $entry->entity, $entries))), 'Only the comments are in both histories.');
+        $this->assertSame(['post.author'], array_values(array_unique(\array_map(static fn (Entry $entry): ?string => $entry->rootPath, $entries))), 'The path is the one of the history, not of the scope.');
     }
 
     public function testSeveralFlushesInOneTransaction(): void

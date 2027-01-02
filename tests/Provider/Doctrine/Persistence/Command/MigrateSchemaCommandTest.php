@@ -500,7 +500,7 @@ final class MigrateSchemaCommandTest extends TestCase
         $connection = $this->auditConnection();
         $this->assertSame(
             \array_slice($ids, 0, 700),
-            array_map(intval(...), $connection->fetchFirstColumn('SELECT id FROM post_audit WHERE schema_version = 2 ORDER BY id')),
+            \array_map(\intval(...), $connection->fetchFirstColumn('SELECT id FROM post_audit WHERE schema_version = 2 ORDER BY id')),
         );
 
         $this->executeConvertDiffs();
@@ -537,7 +537,7 @@ final class MigrateSchemaCommandTest extends TestCase
         }
 
         $after = $this->insertLegacyRow('post_audit', 'update', '6', ['title' => ['old' => 'Old', 'new' => 'New']]);
-        $legacyDiffs = array_map(static fn (int $id): mixed => $connection->fetchOne('SELECT diffs FROM post_audit WHERE id = ?', [$id]), $unconvertible);
+        $legacyDiffs = \array_map(static fn (int $id): mixed => $connection->fetchOne('SELECT diffs FROM post_audit WHERE id = ?', [$id]), $unconvertible);
 
         $commandTester = new CommandTester($this->createCommand());
         $exitCode = $commandTester->execute(['--force' => true, '--convert-all' => true]);
@@ -701,7 +701,7 @@ final class MigrateSchemaCommandTest extends TestCase
         $id = $this->insertLegacyRow('post_audit', 'insert', '1', ['title' => ['new' => 'First']]);
         $connection->update('post_audit', ['blame_user' => 'dark.vador', 'ip' => '1.2.3.4'], ['id' => $id]);
         foreach ($this->auditTable('post_audit')->getIndexes() as $index) {
-            if (\in_array('transaction_hash', array_map(static fn ($column): string => $column->getColumnName()->getIdentifier()->getValue(), $index->getIndexedColumns()), true)) {
+            if (\in_array('transaction_hash', \array_map(static fn ($column): string => $column->getColumnName()->getIdentifier()->getValue(), $index->getIndexedColumns()), true)) {
                 $connection->executeStatement($connection->getDatabasePlatform()->getDropIndexSQL($index->getObjectName()->toSQL($connection->getDatabasePlatform()), 'post_audit'));
             }
         }
@@ -871,14 +871,14 @@ final class MigrateSchemaCommandTest extends TestCase
         $row = static fn (int $id, int $bytes): array => ['id' => $id, 'diffs' => str_repeat('x', $bytes), 'blame' => null];
 
         // by the number of parameters: 3 per row (300 rows), 5 with the blame (180 rows)
-        $small = array_map(static fn (int $id): array => $row($id, 10), range(1, 500));
-        $this->assertSame([300, 200], array_map(count(...), $chunk->invoke($command, $small, false)));
-        $this->assertSame([180, 180, 140], array_map(count(...), $chunk->invoke($command, $small, true)));
+        $small = \array_map(static fn (int $id): array => $row($id, 10), range(1, 500));
+        $this->assertSame([300, 200], \array_map(\count(...), $chunk->invoke($command, $small, false)));
+        $this->assertSame([180, 180, 140], \array_map(\count(...), $chunk->invoke($command, $small, true)));
 
         // by the size of the values: 4 MiB per statement, a larger row alone
         $mib = 1_024 * 1_024;
         $large = [$row(1, 3 * $mib), $row(2, $mib), $row(3, 1), $row(4, 5 * $mib), $row(5, 1)];
-        $this->assertSame([[1, 2], [3], [4], [5]], array_map(static fn (array $statement): array => array_column($statement, 'id'), $chunk->invoke($command, $large, false)));
+        $this->assertSame([[1, 2], [3], [4], [5]], \array_map(static fn (array $statement): array => array_column($statement, 'id'), $chunk->invoke($command, $large, false)));
     }
 
     /**
@@ -1017,13 +1017,13 @@ final class MigrateSchemaCommandTest extends TestCase
         // audit:schema:update then brings the table to the v2 indexes, and only those.
         new SchemaManager($this->provider)->updateAuditSchema();
 
-        $expectedIndexes = array_map(
+        $expectedIndexes = \array_map(
             static fn (array $struct): string => mb_strtolower($struct['name']),
             array_filter(SchemaHelper::getAuditTableIndices('post_audit'), static fn (array $struct): bool => isset($struct['name'])),
         );
         $actualIndexes = [];
         foreach ($this->auditTable('post_audit')->getIndexes() as $index) {
-            $columns = array_map(static fn (IndexedColumn $column): string => $column->getColumnName()->toString(), $index->getIndexedColumns());
+            $columns = \array_map(static fn (IndexedColumn $column): string => $column->getColumnName()->toString(), $index->getIndexedColumns());
             if (['id'] !== $columns) { // primary key
                 $actualIndexes[] = mb_strtolower($index->getObjectName()->toString());
             }
@@ -1055,7 +1055,7 @@ final class MigrateSchemaCommandTest extends TestCase
             // whether schema_version changes. Compare the introspected table with the expected one instead.
             $expectedTable = new SchemaManager($this->provider)->createAuditTable(Post::class, new Schema())->getTable('post_audit');
             $diff = $connection->createSchemaManager()->createComparator()->compareTables($this->auditTable('post_audit'), $expectedTable);
-            $changedColumns = array_map(
+            $changedColumns = \array_map(
                 static fn (ColumnDiff $columnDiff): string => mb_strtolower($columnDiff->getOldColumn()->getObjectName()->getIdentifier()->getValue()),
                 array_values($diff->getChangedColumns()),
             );
@@ -1397,7 +1397,7 @@ final class MigrateSchemaCommandTest extends TestCase
     {
         ksort($array);
 
-        return array_map(fn (mixed $value): mixed => \is_array($value) ? $this->sortKeysRecursively($value) : $value, $array);
+        return \array_map(fn (mixed $value): mixed => \is_array($value) ? $this->sortKeysRecursively($value) : $value, $array);
     }
 
     /**

@@ -402,7 +402,7 @@ final class MigrateSchemaCommand extends Command
 
         if ([] !== $unconvertible) {
             $lines = [
-                \sprintf('%d row(s) could not be converted and were left as they are (schema_version = 1):', array_sum(array_map(count(...), $unconvertible))),
+                \sprintf('%d row(s) could not be converted and were left as they are (schema_version = 1):', array_sum(\array_map(\count(...), $unconvertible))),
                 'their diffs are not valid JSON, do not decode to an object, hold a field entry that is not an object, or their type is unknown.',
                 '',
             ];
@@ -740,7 +740,7 @@ final class MigrateSchemaCommand extends Command
             // --convert-transaction-hash looks rows up by transaction_hash.
             $droppedIndexes = [];
             foreach ($table->getIndexes() as $index) {
-                $indexedColumns = array_map(
+                $indexedColumns = \array_map(
                     static fn (IndexedColumn $column): string => mb_strtolower($column->getColumnName()->getIdentifier()->getValue()),
                     $index->getIndexedColumns(),
                 );
@@ -756,7 +756,7 @@ final class MigrateSchemaCommand extends Command
             $isLastLegacyAlteration = [] === array_diff(array_filter(self::LEGACY_COLUMNS, $table->hasColumn(...)), $droppedColumns);
             $schemaVersionDefault = SchemaHelper::getAuditTableColumns()['schema_version']['options']['default'];
 
-            $droppedColumnNames = array_map(static fn (string $colName): UnqualifiedName => $table->getColumn($colName)->getObjectName(), $droppedColumns);
+            $droppedColumnNames = \array_map(static fn (string $colName): UnqualifiedName => $table->getColumn($colName)->getObjectName(), $droppedColumns);
             if ([] !== $droppedColumnNames) {
                 $destructive = $alter(static function (TableEditor $editor) use ($droppedIndexes, $droppedColumnNames, $isLastLegacyAlteration, $schemaVersionDefault): TableEditor {
                     foreach ($droppedIndexes as $indexName) {
@@ -878,7 +878,7 @@ final class MigrateSchemaCommand extends Command
                     break;
                 }
 
-                $hashes = array_map(strval(...), array_keys($dates));
+                $hashes = \array_map(\strval(...), array_keys($dates));
 
                 // the ULID each hash got in a table converted before, otherwise a new one
                 $ulids = [];
@@ -1059,7 +1059,7 @@ final class MigrateSchemaCommand extends Command
         ));
 
         // the rows left unconverted are read again by every run, but never converted
-        $leftRows = $totalRows - $convertedTotal - array_sum(array_map(count(...), $unconvertible));
+        $leftRows = $totalRows - $convertedTotal - array_sum(\array_map(\count(...), $unconvertible));
         if (null !== $limit && 0 < $leftRows) {
             $estimatedSeconds = $convertedTotal > 0 ? (int) round($elapsed * $leftRows / $convertedTotal) : 0;
             $io->text(\sprintf(
@@ -1239,7 +1239,7 @@ final class MigrateSchemaCommand extends Command
             implode(', ', array_fill(0, \count($ids), '?')),
         );
         $parameters = [...$diffsParameters, ...$blameParameters, ...$ids];
-        $types = array_map(static fn (int|string $value): ParameterType => \is_int($value) ? ParameterType::INTEGER : ParameterType::STRING, $parameters);
+        $types = \array_map(static fn (int|string $value): ParameterType => \is_int($value) ? ParameterType::INTEGER : ParameterType::STRING, $parameters);
 
         $rewritten = $connection->executeStatement($sql, $parameters, $types);
         if ($rewritten !== \count($ids)) {

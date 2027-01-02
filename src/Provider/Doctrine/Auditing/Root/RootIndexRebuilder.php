@@ -176,7 +176,7 @@ final class RootIndexRebuilder
                 [ParameterType::STRING, ArrayParameterType::STRING],
             );
             foreach ($result->iterateNumeric() as $existingRow) {
-                $existing[implode("\0", array_map(strval(...), $existingRow))] = true;
+                $existing[implode("\0", \array_map(\strval(...), $existingRow))] = true;
             }
         }
 

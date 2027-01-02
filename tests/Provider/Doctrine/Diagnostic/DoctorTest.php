@@ -572,7 +572,7 @@ final class DoctorTest extends TestCase
     {
         $findings = [];
         foreach (($doctor ?? new Doctor($auditor))->examine() as $check) {
-            array_push($findings, ...array_map(static fn (Finding $finding): string => $finding->severity->name.': '.$finding->message, $check->findings));
+            array_push($findings, ...\array_map(static fn (Finding $finding): string => $finding->severity->name.': '.$finding->message, $check->findings));
         }
 
         return $findings;

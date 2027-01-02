@@ -493,7 +493,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
             // (the driver otherwise infers the placeholder type as text, causing a type mismatch).
             $jsonCast = $isPostgreSQL ? '::jsonb' : '';
             $keys = $columns;
-            $placeholders = array_map(
+            $placeholders = \array_map(
                 static fn (string $col): string => \in_array($col, AuditInsertBuffer::JSON_COLUMNS, true)
                     ? '?'.$jsonCast
                     : '?',
@@ -517,7 +517,7 @@ final class DoctrineProvider extends AbstractProvider implements LoggerAwareInte
         $statement = $this->preparedStatements[$cacheKey];
 
         // the chained columns start with the other ones: one index serves both
-        $fieldIndex = self::$fieldIndex ??= array_map(
+        $fieldIndex = self::$fieldIndex ??= \array_map(
             static fn (int $i): int => $i + 1,
             array_flip(AuditInsertBuffer::CHAINED_COLUMNS)
         );

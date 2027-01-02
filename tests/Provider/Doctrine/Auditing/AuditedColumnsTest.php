@@ -59,7 +59,7 @@ final class AuditedColumnsTest extends TestCase
         $this->flush();
 
         $audits = $this->createReader()->createQuery(Post::class)->execute();
-        $this->assertSame(['remove', 'insert'], array_map(static fn (Entry $entry): string => $entry->type, $audits));
+        $this->assertSame(['remove', 'insert'], \array_map(static fn (Entry $entry): string => $entry->type, $audits));
         $this->assertSame([], $audits[1]->getDiffs());
     }
 
@@ -224,7 +224,7 @@ final class AuditedColumnsTest extends TestCase
      */
     private function sortedKeys(array $diffs): array
     {
-        $keys = array_map(strval(...), array_keys($diffs));
+        $keys = \array_map(\strval(...), array_keys($diffs));
         sort($keys);
 
         return $keys;

@@ -156,7 +156,7 @@ final class OrphanCollectionDeletionTest extends TestCase
         $entityManager->createQuery('DELETE FROM '.Note::class.' n WHERE n.id = :id')->setParameter('id', $note->getId())->execute();
         $connection->commit();
 
-        $diffs = array_map(static fn (string $diffs): mixed => json_decode($diffs, true)['direct'] ?? false, $connection->fetchFirstColumn("SELECT diffs FROM orphan_collection_note_audit WHERE type = 'remove' ORDER BY id"));
+        $diffs = \array_map(static fn (string $diffs): mixed => json_decode($diffs, true)['direct'] ?? false, $connection->fetchFirstColumn("SELECT diffs FROM orphan_collection_note_audit WHERE type = 'remove' ORDER BY id"));
         $this->assertSame([false, true], $diffs);
     }
 
@@ -179,7 +179,7 @@ final class OrphanCollectionDeletionTest extends TestCase
         $entityManager->remove($first);
         $entityManager->flush();
 
-        $this->assertSame([false, true], array_map(static fn (array $row): bool => $row['diffs']['direct'] ?? false, $this->removals()), 'The removal of the flush, and the direct query that deleted the row.');
+        $this->assertSame([false, true], \array_map(static fn (array $row): bool => $row['diffs']['direct'] ?? false, $this->removals()), 'The removal of the flush, and the direct query that deleted the row.');
     }
 
     public function testOnlyACollectionWithOrphanRemovalOfAnAuditedEntityIsWatched(): void
@@ -487,7 +487,7 @@ final class OrphanCollectionDeletionTest extends TestCase
             }
 
             $this->assertSame([], $this->removals());
-            $this->assertSame($items, array_map(strval(...), $connection->fetchFirstColumn('SELECT id FROM inverse_side_deletion_bundle_item WHERE bundle_id = ?', [$bundle->getId()])), 'Rolled back.');
+            $this->assertSame($items, \array_map(\strval(...), $connection->fetchFirstColumn('SELECT id FROM inverse_side_deletion_bundle_item WHERE bundle_id = ?', [$bundle->getId()])), 'Rolled back.');
             $this->rebuild([]);
         }
     }
@@ -559,7 +559,7 @@ final class OrphanCollectionDeletionTest extends TestCase
         $entityManager->flush();
 
         $removed = $entityManager->getConnection()->fetchFirstColumn("SELECT object_id FROM orphan_collection_badge_audit WHERE type = 'remove'");
-        $this->assertSame($this->sorted([(string) $first->getId(), (string) $second->getId()]), $this->sorted(array_map(strval(...), $removed)));
+        $this->assertSame($this->sorted([(string) $first->getId(), (string) $second->getId()]), $this->sorted(\array_map(\strval(...), $removed)));
     }
 
     public function testASoftDeletedElement(): void
@@ -577,7 +577,7 @@ final class OrphanCollectionDeletionTest extends TestCase
         $entityManager->flush();
 
         $removed = $entityManager->getConnection()->fetchFirstColumn("SELECT object_id FROM orphan_collection_note_audit WHERE type = 'remove'");
-        $this->assertSame($this->sorted([(string) $first->getId(), (string) $second->getId()]), $this->sorted(array_map(strval(...), $removed)));
+        $this->assertSame($this->sorted([(string) $first->getId(), (string) $second->getId()]), $this->sorted(\array_map(\strval(...), $removed)));
     }
 
     public function testASingleTableInheritance(): void
@@ -598,10 +598,10 @@ final class OrphanCollectionDeletionTest extends TestCase
             // the ORM deletes the rows of the discriminator value of the target class only (the cat stays): the entries
             // follow the DELETE, whose condition on the discriminator is read with the others
             $connection = $entityManager->getConnection();
-            $this->assertSame([(string) $cat->getId()], array_map(strval(...), $connection->fetchFirstColumn('SELECT id FROM orphan_collection_pet')));
+            $this->assertSame([(string) $cat->getId()], \array_map(\strval(...), $connection->fetchFirstColumn('SELECT id FROM orphan_collection_pet')));
             $removed = $connection->fetchAllNumeric("SELECT object_id, discriminator FROM orphan_collection_pet_audit WHERE type = 'remove'");
             $expected = Pet::class === $audited[0] ? [[(string) $pet->getId(), Pet::class]] : [];
-            $this->assertSame($expected, array_map(static fn (array $row): array => array_map(strval(...), $row), $removed), 'Audited: '.implode(', ', $audited));
+            $this->assertSame($expected, \array_map(static fn (array $row): array => \array_map(\strval(...), $row), $removed), 'Audited: '.implode(', ', $audited));
         }
     }
 
@@ -615,7 +615,7 @@ final class OrphanCollectionDeletionTest extends TestCase
         $this->entityManager()->flush();
 
         $roots = $this->entityManager()->getConnection()->fetchAllNumeric('SELECT a.root_id, a.object_id FROM audit_root a JOIN '.self::ITEM_AUDIT." e ON e.transaction_id = a.transaction_id AND e.object_id = a.object_id WHERE e.type = 'remove'");
-        $this->assertSame([[(string) $bundle->getId(), $items[0]]], array_map(static fn (array $row): array => array_map(strval(...), $row), $roots));
+        $this->assertSame([[(string) $bundle->getId(), $items[0]]], \array_map(static fn (array $row): array => \array_map(\strval(...), $row), $roots));
     }
 
     /**
@@ -626,11 +626,11 @@ final class OrphanCollectionDeletionTest extends TestCase
     private function bundleWith(string ...$labels): array
     {
         $bundle = new Bundle('bundle');
-        $items = array_map(static fn (string $label): BundleItem => new BundleItem($bundle, $label), $labels);
+        $items = \array_map(static fn (string $label): BundleItem => new BundleItem($bundle, $label), $labels);
         $this->entityManager()->persist($bundle);
         $this->entityManager()->flush();
 
-        return [$bundle, array_map(static fn (BundleItem $item): string => (string) $item->getId(), $items)];
+        return [$bundle, \array_map(static fn (BundleItem $item): string => (string) $item->getId(), $items)];
     }
 
     /**
@@ -652,7 +652,7 @@ final class OrphanCollectionDeletionTest extends TestCase
     {
         $rows = $this->entityManager()->getConnection()->fetchAllAssociative('SELECT * FROM '.self::ITEM_AUDIT." WHERE type = 'remove' ORDER BY id");
 
-        return array_map(static function (array $row): array {
+        return \array_map(static function (array $row): array {
             $row['diffs'] = json_decode((string) $row['diffs'], true);
             $row['object_id'] = (string) $row['object_id'];
 

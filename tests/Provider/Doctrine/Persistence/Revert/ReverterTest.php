@@ -372,7 +372,7 @@ final class ReverterTest extends TestCase
         $plan = new Reverter($this->provider)->revert($transaction);
 
         $this->assertSame([], $plan->obstacles);
-        $this->assertSame(['update', 'delete'], array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
+        $this->assertSame(['update', 'delete'], \array_map(static fn (RevertOperation $operation): string => $operation->kind->value, $plan->operations));
         $this->entityManager()->clear();
         $this->assertNotInstanceOf(Author::class, $this->entityManager()->find(Author::class, $ids[0]));
         $row = $this->entityManager()->getConnection()->fetchAssociative('SELECT * FROM post WHERE id = ?', [$ids[1]]);
@@ -422,7 +422,7 @@ final class ReverterTest extends TestCase
         new Reverter($this->provider)->revert($transaction);
         $this->assertSame(['remove', 'remove', 'update', 'remove', 'remove', 'flush'], $events);
         $entries = new Reader($this->provider)->createQuery(Post::class, ['page' => 1, 'page_size' => 2])->execute();
-        $this->assertEqualsCanonicalizing(['remove', 'update'], array_map(static fn (Entry $entry): string => $entry->type, $entries));
+        $this->assertEqualsCanonicalizing(['remove', 'update'], \array_map(static fn (Entry $entry): string => $entry->type, $entries));
     }
 
     /**
@@ -435,7 +435,7 @@ final class ReverterTest extends TestCase
 
         $plan = new Reverter($this->provider)->plan($transaction);
 
-        $this->assertSame([[ObstacleKind::Referenced, 'author']], array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
+        $this->assertSame([[ObstacleKind::Referenced, 'author']], \array_map(static fn (Obstacle $obstacle): array => [$obstacle->kind, $obstacle->field], $plan->obstacles));
     }
 
     public function testTheContextOfTheRevertKeepsItsUser(): void
@@ -725,7 +725,7 @@ final class ReverterTest extends TestCase
      */
     private function summary(RevertPlan $plan): array
     {
-        return array_map(static fn (RevertOperation $operation): array => [
+        return \array_map(static fn (RevertOperation $operation): array => [
             $operation->kind->value,
             basename(str_replace('\\', '/', $operation->object->class)),
             $operation->values,

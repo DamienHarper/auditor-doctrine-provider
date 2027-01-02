@@ -299,7 +299,7 @@ final class MigrationEndToEndTest extends TestCase
         $this->assertSame(Command::SUCCESS, $this->migrate(['--force' => true, '--convert-transaction-hash' => true]));
         $this->assertMigrated();
         $this->assertSame(
-            array_map(static fn (array $row): array => array_diff_key($row, ['transaction_hash' => true]), $newRows),
+            \array_map(static fn (array $row): array => array_diff_key($row, ['transaction_hash' => true]), $newRows),
             $this->rowsWrittenByV2(),
             'The 2.x entry must be left as it was written.',
         );
@@ -360,7 +360,7 @@ final class MigrationEndToEndTest extends TestCase
      */
     private function rowsWrittenByV2(): array
     {
-        $lastLegacyId = max(array_map(static fn (array $row): int => (int) $row['id'], $this->snapshot[Environment::PRIMARY]['e2e_author_audit']));
+        $lastLegacyId = max(\array_map(static fn (array $row): int => (int) $row['id'], $this->snapshot[Environment::PRIMARY]['e2e_author_audit']));
 
         return $this->connection(Environment::PRIMARY)->fetchAllAssociative('SELECT * FROM e2e_author_audit WHERE id > ? ORDER BY id', [$lastLegacyId]);
     }
@@ -613,7 +613,7 @@ final class MigrationEndToEndTest extends TestCase
 
         foreach ($this->snapshot as $tables) {
             foreach ($tables as $table => $legacyRows) {
-                $expected = array_map(static fn (array $row): string => (string) $row['id'], $legacyRows);
+                $expected = \array_map(static fn (array $row): string => (string) $row['id'], $legacyRows);
                 $actual = array_values(array_intersect(array_unique($idsByTable[$table] ?? []), $expected));
                 sort($expected);
                 sort($actual);
@@ -632,7 +632,7 @@ final class MigrationEndToEndTest extends TestCase
             }
         }
 
-        $this->assertSame($expected, array_sum(array_map(count(...), $reader->getAuditsByTransactionId($ulid))), 'entries of a migrated transaction');
+        $this->assertSame($expected, array_sum(\array_map(\count(...), $reader->getAuditsByTransactionId($ulid))), 'entries of a migrated transaction');
     }
 
     /**
@@ -739,7 +739,7 @@ final class MigrationEndToEndTest extends TestCase
                 uksort($value, static fn (int|string $a, int|string $b): int => [mb_strlen((string) $a, '8bit'), (string) $a] <=> [mb_strlen((string) $b, '8bit'), (string) $b]);
             }
 
-            return array_map($sort, $value);
+            return \array_map($sort, $value);
         };
 
         return null === $json ? null : json_encode($sort($this->json($json)), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
@@ -806,7 +806,7 @@ final class MigrationEndToEndTest extends TestCase
      */
     private function columns(Connection $connection, string $table): array
     {
-        return array_map(
+        return \array_map(
             static fn ($column): string => mb_strtolower($column->getObjectName()->getIdentifier()->getValue()),
             $connection->createSchemaManager()->introspectTableByUnquotedName($table)->getColumns(),
         );
@@ -839,7 +839,7 @@ final class MigrationEndToEndTest extends TestCase
      */
     private function changes(ChangeExtractor $extractor, Entry $entry): array
     {
-        return array_map(static fn (Change $change): array => [
+        return \array_map(static fn (Change $change): array => [
             'kind' => $change->kind->value,
             'entity' => $change->entity,
             'object_id' => $change->objectId,
@@ -885,6 +885,6 @@ final class MigrationEndToEndTest extends TestCase
             ksort($value);
         }
 
-        return \is_array($value) ? array_map($this->sorted(...), $value) : $value;
+        return \is_array($value) ? \array_map($this->sorted(...), $value) : $value;
     }
 }

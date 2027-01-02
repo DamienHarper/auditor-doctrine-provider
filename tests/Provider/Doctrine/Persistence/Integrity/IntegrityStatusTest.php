@@ -689,7 +689,7 @@ final class IntegrityStatusTest extends TestCase
 
     public function testTheVerificationTableIsCreatedWithTheOtherIntegrityTables(): void
     {
-        $columns = array_map(
+        $columns = \array_map(
             static fn (Column $column): string => mb_strtolower($column->getObjectName()->getIdentifier()->getValue()),
             $this->connection()->createSchemaManager()->introspectTableColumnsByUnquotedName($this->verificationTable()),
         );

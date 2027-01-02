@@ -99,10 +99,10 @@ final readonly class ObsoleteAttributeFinder
         }
 
         $shortName = mb_substr($replacement, (int) mb_strrpos($replacement, '\\') + 1);
-        $names = array_map(static fn (\ReflectionAttribute $attribute): string => $attribute->getName(), $element->getAttributes());
+        $names = \array_map(static fn (\ReflectionAttribute $attribute): string => $attribute->getName(), $element->getAttributes());
 
         return array_values(array_intersect(
-            array_map(static fn (string $namespace): string => $namespace.$shortName, self::NAMESPACES),
+            \array_map(static fn (string $namespace): string => $namespace.$shortName, self::NAMESPACES),
             $names,
         ));
     }

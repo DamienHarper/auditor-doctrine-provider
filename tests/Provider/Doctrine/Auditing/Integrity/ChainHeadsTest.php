@@ -237,7 +237,7 @@ final class ChainHeadsTest extends TestCase
      */
     private function storedHeads(): array
     {
-        return array_map(
+        return \array_map(
             static fn (array $row): array => [(string) $row[0], mb_trim((string) $row[1])],
             $this->connection()->fetchAllNumeric(\sprintf('SELECT audit_table, hash FROM %s ORDER BY audit_table', $this->chainTable())),
         );

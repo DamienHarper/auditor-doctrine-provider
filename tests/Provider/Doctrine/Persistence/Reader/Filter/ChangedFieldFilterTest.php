@@ -219,7 +219,7 @@ final class ChangedFieldFilterTest extends TestCase
      */
     private function ids(array $entries): array
     {
-        return array_map(static fn (Entry $entry): int => (int) $entry->id, $entries);
+        return \array_map(static fn (Entry $entry): int => (int) $entry->id, $entries);
     }
 
     /**
@@ -229,7 +229,7 @@ final class ChangedFieldFilterTest extends TestCase
      */
     private function types(array $entries): array
     {
-        $types = array_values(array_unique(array_map(static fn (Entry $entry): string => $entry->type, $entries)));
+        $types = array_values(array_unique(\array_map(static fn (Entry $entry): string => $entry->type, $entries)));
         sort($types);
 
         return $types;

@@ -315,7 +315,7 @@ final readonly class SchemaManager
             }
 
             $sqls[$name] = [
-                ...array_values(array_map($platform->getCreateSchemaSQL(...), $createdNamespaces)),
+                ...array_values(\array_map($platform->getCreateSchemaSQL(...), $createdNamespaces)),
                 ...([] === $createdTables ? [] : $platform->getCreateTablesSQL($createdTables)),
                 ...$alterSqls,
             ];
@@ -601,11 +601,11 @@ final readonly class SchemaManager
     {
         $platform = $connection->getDatabasePlatform();
 
-        $alteredColumns = array_map(
+        $alteredColumns = \array_map(
             static fn (Column $column): string => mb_strtolower($column->getObjectName()->getIdentifier()->getValue()),
             [
                 ...$tableDiff->getAddedColumns(),
-                ...array_map(static fn (ColumnDiff $diff): Column => $diff->getNewColumn(), $tableDiff->getChangedColumns()),
+                ...\array_map(static fn (ColumnDiff $diff): Column => $diff->getNewColumn(), $tableDiff->getChangedColumns()),
             ],
         );
 
@@ -900,7 +900,7 @@ final readonly class SchemaManager
 
                     // Skip drop+recreate when the index already exists with the same columns — avoids
                     // generating DROP INDEX SQL (MySQL requires ON <table> which DBAL omits on ALTER).
-                    $existingColumns = array_map(
+                    $existingColumns = \array_map(
                         static fn (IndexedColumn $col): string => $col->getColumnName()->toString(),
                         $currentIndex->getIndexedColumns(),
                     );

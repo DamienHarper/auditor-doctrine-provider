@@ -124,7 +124,7 @@ final class Issue310Test extends TestCase
         $em->flush();
 
         // Author A: must have one ASSOCIATE (initial assignment) and one DISSOCIATE (re-assignment away).
-        $typesA = array_map(
+        $typesA = \array_map(
             static fn (Entry $e): string => $e->type,
             $reader->createQuery(Author::class, ['object_id' => $authorA->getId()])->execute(),
         );
@@ -141,7 +141,7 @@ final class Issue310Test extends TestCase
         );
 
         // Author B: must have one ASSOCIATE (re-assignment to B) and no DISSOCIATE.
-        $typesB = array_map(
+        $typesB = \array_map(
             static fn (Entry $e): string => $e->type,
             $reader->createQuery(Author::class, ['object_id' => $authorB->getId()])->execute(),
         );

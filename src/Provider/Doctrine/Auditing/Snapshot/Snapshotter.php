@@ -156,7 +156,7 @@ final readonly class Snapshotter
                     $auditTables[] = $this->provider->chainedAuditTable($entity::class, $storageConnection);
                 }
 
-                $chainHeads->lock($storageConnection, array_unique(array_filter($auditTables, is_string(...))));
+                $chainHeads->lock($storageConnection, array_unique(array_filter($auditTables, \is_string(...))));
             }
 
             $count = $this->processor->snapshot($entityManager, $entities, $transactionId, $force);

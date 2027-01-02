@@ -37,7 +37,7 @@ final readonly class BlameOriginFilter implements PlatformAwareFilterInterface
     {
         $list = [];
         foreach (\is_array($origins) ? $origins : [$origins] as $origin) {
-            $list[] = $origin instanceof BlameOrigin ? $origin : (BlameOrigin::tryFrom($origin) ?? throw new InvalidArgumentException(\sprintf('Invalid blame origin "%s", allowed values: %s.', $origin, implode(', ', array_map(static fn (BlameOrigin $case): string => $case->value, BlameOrigin::cases())))));
+            $list[] = $origin instanceof BlameOrigin ? $origin : (BlameOrigin::tryFrom($origin) ?? throw new InvalidArgumentException(\sprintf('Invalid blame origin "%s", allowed values: %s.', $origin, implode(', ', \array_map(static fn (BlameOrigin $case): string => $case->value, BlameOrigin::cases())))));
         }
 
         if ([] === $list) {

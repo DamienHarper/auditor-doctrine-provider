@@ -80,7 +80,7 @@ final class RebuildRootsCommand extends Command
 
         $configuration = $provider->getConfiguration();
         \assert($configuration instanceof Configuration);
-        $unknown = array_diff($entities, array_map(strval(...), array_keys($configuration->getEntities())));
+        $unknown = array_diff($entities, \array_map(\strval(...), array_keys($configuration->getEntities())));
         if ([] !== $unknown) {
             $io->error(\sprintf('Unknown audited entities: %s.', implode(', ', $unknown)));
             $this->release();

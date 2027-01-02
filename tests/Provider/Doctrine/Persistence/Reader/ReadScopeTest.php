@@ -109,6 +109,6 @@ final class ReadScopeTest extends TestCase
      */
     private function objectIds(array $entries): array
     {
-        return array_values(array_unique(array_map(static fn (Entry $entry): string => $entry->objectId, $entries)));
+        return array_values(array_unique(\array_map(static fn (Entry $entry): string => $entry->objectId, $entries)));
     }
 }

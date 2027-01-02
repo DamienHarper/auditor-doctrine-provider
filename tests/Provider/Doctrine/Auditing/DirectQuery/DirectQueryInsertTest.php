@@ -64,10 +64,10 @@ final class DirectQueryInsertTest extends TestCase
         $count = $this->connection()->executeStatement("INSERT INTO tag (title) VALUES ('a'), ('b'), ('c')");
 
         $this->assertSame(3, $count);
-        $ids = array_map(strval(...), $this->connection()->fetchFirstColumn("SELECT id FROM tag WHERE title IN ('a', 'b', 'c') ORDER BY id"));
+        $ids = \array_map(\strval(...), $this->connection()->fetchFirstColumn("SELECT id FROM tag WHERE title IN ('a', 'b', 'c') ORDER BY id"));
         $entries = $this->newEntries();
-        $this->assertSame($ids, array_map(static fn (array $entry): string => (string) $entry['object_id'], $entries));
-        $this->assertSame(['a', 'b', 'c'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $entries));
+        $this->assertSame($ids, \array_map(static fn (array $entry): string => (string) $entry['object_id'], $entries));
+        $this->assertSame(['a', 'b', 'c'], \array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $entries));
         $this->assertCount(1, array_unique(array_column($entries, 'transaction_id')));
         $this->assertSame($this->lastInsertIdOf($ids), (string) $this->connection()->lastInsertId(), 'The identifier the database gives without the audit.');
     }
@@ -90,9 +90,9 @@ final class DirectQueryInsertTest extends TestCase
             $connection->executeStatement('SET SESSION auto_increment_increment = 1');
         }
 
-        $ids = array_map(intval(...), $connection->fetchFirstColumn("SELECT id FROM tag WHERE title IN ('a', 'b', 'c') ORDER BY id"));
+        $ids = \array_map(\intval(...), $connection->fetchFirstColumn("SELECT id FROM tag WHERE title IN ('a', 'b', 'c') ORDER BY id"));
         $this->assertSame([$ids[0], $ids[0] + 3, $ids[0] + 6], $ids);
-        $this->assertSame($ids, array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries()));
+        $this->assertSame($ids, \array_map(static fn (array $entry): int => (int) $entry['object_id'], $this->newEntries()));
     }
 
     /**
@@ -143,7 +143,7 @@ final class DirectQueryInsertTest extends TestCase
         $connection->executeStatement("INSERT INTO tag (title) VALUES ('second')");
         $connection->commit();
 
-        $this->assertSame(array_map(static fn (array $entry): int => (int) $entry['id'], $this->newEntries()), $ids->getArrayCopy());
+        $this->assertSame(\array_map(static fn (array $entry): int => (int) $entry['id'], $this->newEntries()), $ids->getArrayCopy());
         $this->assertSame($this->maxTagId(), (int) $connection->lastInsertId(), 'The application gets the one of its INSERT.');
     }
 
@@ -158,7 +158,7 @@ final class DirectQueryInsertTest extends TestCase
             $titles[] = 'comment';
         }
 
-        $this->assertSame($titles, array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries()));
+        $this->assertSame($titles, \array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries()));
     }
 
     /**
@@ -194,7 +194,7 @@ final class DirectQueryInsertTest extends TestCase
         }
 
         $this->assertSame(2, $this->connection()->executeStatement($sql));
-        $this->assertSame(['First post', 'Second post'], $this->sorted(array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries())));
+        $this->assertSame(['First post', 'Second post'], $this->sorted(\array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries())));
     }
 
     public function testAQueryAndAPreparedStatement(): void
@@ -209,7 +209,7 @@ final class DirectQueryInsertTest extends TestCase
         $statement->bindValue(1, 'prepared 2');
         $this->assertSame(1, $statement->executeStatement());
 
-        $this->assertSame(['by query', 'prepared 1', 'prepared 2'], array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries()));
+        $this->assertSame(['by query', 'prepared 1', 'prepared 2'], \array_map(static fn (array $entry): mixed => $entry['diffs']['changes']['title']['new'], $this->newEntries()));
     }
 
     /**
@@ -345,7 +345,7 @@ final class DirectQueryInsertTest extends TestCase
 
         // counted once it has run: the identifier the database gives, read past the rows kept for the entries
         $this->connection()->executeStatement('INSERT INTO tag (title) SELECT title FROM post');
-        $ids = array_map(strval(...), $this->connection()->fetchFirstColumn('SELECT id FROM tag WHERE title IN (SELECT title FROM post) ORDER BY id'));
+        $ids = \array_map(\strval(...), $this->connection()->fetchFirstColumn('SELECT id FROM tag WHERE title IN (SELECT title FROM post) ORDER BY id'));
         $this->assertGreaterThan(1, \count($ids));
         $this->assertSame($this->lastInsertIdOf($ids), (string) $this->connection()->lastInsertId());
         $this->assertSame([], $this->newEntries());
@@ -505,7 +505,7 @@ final class DirectQueryInsertTest extends TestCase
         $this->assertNotNull($this->seeded);
         $rows = $this->connection()->fetchAllAssociative('SELECT * FROM tag_audit WHERE id > ? ORDER BY id', [$this->seeded]);
 
-        return array_map(static function (array $row): array {
+        return \array_map(static function (array $row): array {
             $row['diffs'] = json_decode((string) $row['diffs'], true);
 
             return $row;

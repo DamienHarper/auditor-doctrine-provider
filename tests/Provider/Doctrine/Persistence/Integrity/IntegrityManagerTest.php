@@ -164,7 +164,7 @@ final class IntegrityManagerTest extends TestCase
         $report = $this->verify(Author::class);
         $this->assertTrue($report->isValid());
         $this->assertSame(1, $report->entriesBeforeActivation);
-        $this->assertSame([ViolationKind::EntriesBeforeActivation], array_map(static fn (Violation $notice): ViolationKind => $notice->kind, $report->getNotices()));
+        $this->assertSame([ViolationKind::EntriesBeforeActivation], \array_map(static fn (Violation $notice): ViolationKind => $notice->kind, $report->getNotices()));
     }
 
     public function testAnEntryDispatchedOutsideOfACommitIsChained(): void
@@ -321,7 +321,7 @@ final class IntegrityManagerTest extends TestCase
         $em->persist(new Author()->setFullname('Chuck')->setEmail('chuck@example.com'));
         $em->flush();
 
-        $this->assertSame(['Chuck'], array_map(
+        $this->assertSame(['Chuck'], \array_map(
             static fn (array $row): string => json_decode((string) $row['diffs'], true)['changes']['fullname']['new'],
             $this->rows(Author::class),
         ));
@@ -465,7 +465,7 @@ final class IntegrityManagerTest extends TestCase
 
         $stored = new IntegrityManager($this->provider)->getCheckpoints($this->auditTable(Author::class));
         $this->assertSame(['ml-dsa-65', $signature], [$stored[0]->algorithm, $stored[0]->signature]);
-        $findings = array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getViolations());
+        $findings = \array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getViolations());
         $this->assertSame([ViolationKind::UnsupportedAlgorithm], $findings);
     }
 
@@ -487,7 +487,7 @@ final class IntegrityManagerTest extends TestCase
         $this->assertSame([$seal->hash()], $first->hashes);
         $this->assertSame([$seal->hash()], $second->hashes);
         $stored = $manager->getCheckpoints($table)[0];
-        $this->assertSame(['first', 'second'], array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $stored->timestamps));
+        $this->assertSame(['first', 'second'], \array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $stored->timestamps));
         $this->assertSame($seal->payload(), $stored->payload(), 'the signed payload is unchanged');
 
         // nothing left to timestamp
@@ -496,7 +496,7 @@ final class IntegrityManagerTest extends TestCase
         // verified: the fake timestamps are of a kind the verifier does not know
         $report = $this->verify(Author::class);
         $this->assertTrue($report->isValid());
-        $this->assertContains(ViolationKind::UnverifiedTimestamps, array_map(static fn (Violation $notice): ViolationKind => $notice->kind, $report->getNotices()));
+        $this->assertContains(ViolationKind::UnverifiedTimestamps, \array_map(static fn (Violation $notice): ViolationKind => $notice->kind, $report->getNotices()));
     }
 
     public function testAnAuthorityThatFailsDoesNotStopTheOthers(): void
@@ -520,7 +520,7 @@ final class IntegrityManagerTest extends TestCase
         [$timestamped, $failures] = $manager->timestamp($table);
         $this->assertCount(1, $timestamped);
         $this->assertSame([], $failures);
-        $this->assertSame(['up', 'down'], array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($table)[0]->timestamps));
+        $this->assertSame(['up', 'down'], \array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($table)[0]->timestamps));
     }
 
     public function testATimestampAddedMeanwhileIsKept(): void
@@ -538,7 +538,7 @@ final class IntegrityManagerTest extends TestCase
         $this->writeTimestamps($seal, $other->timestampsColumn());
         $this->addTimestamp($manager, $seal, $authority);
 
-        $this->assertSame(['theirs', 'mine'], array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($table)[0]->timestamps));
+        $this->assertSame(['theirs', 'mine'], \array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($table)[0]->timestamps));
     }
 
     public function testOnlyTheCheckpointsThatVerifyAreTimestamped(): void
@@ -552,9 +552,9 @@ final class IntegrityManagerTest extends TestCase
 
         [$timestamped, $failures] = $manager->timestamp($first->auditTable);
 
-        $this->assertSame([$second->id], array_map(static fn (Checkpoint $checkpoint): ?int => $checkpoint->id, $timestamped));
+        $this->assertSame([$second->id], \array_map(static fn (Checkpoint $checkpoint): ?int => $checkpoint->id, $timestamped));
         $this->assertSame([$second->hash()], $authority->hashes);
-        $this->assertSame([\sprintf('Checkpoint #%d is not timestamped: its signature does not verify. Run audit:verify.', $first->id)], array_map(static fn (TimestampException $failure): string => $failure->getMessage(), $failures));
+        $this->assertSame([\sprintf('Checkpoint #%d is not timestamped: its signature does not verify. Run audit:verify.', $first->id)], \array_map(static fn (TimestampException $failure): string => $failure->getMessage(), $failures));
     }
 
     public function testWithoutAuthorityNoCheckpointIsReported(): void
@@ -607,7 +607,7 @@ final class IntegrityManagerTest extends TestCase
 
         $this->assertCount(1, $timestamped);
         $this->assertSame([$seal->hash()], $up->hashes);
-        $this->assertSame(['The timestamp authority "broken" could not be built: no client.'], array_map(static fn (TimestampException $failure): string => $failure->getMessage(), $failures));
+        $this->assertSame(['The timestamp authority "broken" could not be built: no client.'], \array_map(static fn (TimestampException $failure): string => $failure->getMessage(), $failures));
     }
 
     public function testAnAuthorityThatFailsIsCalledOncePerRun(): void
@@ -635,7 +635,7 @@ final class IntegrityManagerTest extends TestCase
 
         $this->addTimestamp($manager, $seal, $authority);
 
-        $this->assertSame(['mine'], array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($seal->auditTable)[0]->timestamps));
+        $this->assertSame(['mine'], \array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($seal->auditTable)[0]->timestamps));
     }
 
     public function testTimestampsWrittenInAnotherFormatAreKept(): void
@@ -646,7 +646,7 @@ final class IntegrityManagerTest extends TestCase
 
         $this->addTimestamp($manager, $seal, $authority);
 
-        $this->assertSame(['theirs', 'mine'], array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($seal->auditTable)[0]->timestamps));
+        $this->assertSame(['theirs', 'mine'], \array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($seal->auditTable)[0]->timestamps));
     }
 
     /**
@@ -667,7 +667,7 @@ final class IntegrityManagerTest extends TestCase
 
         $this->addTimestamp($manager, $seal, $authority);
 
-        $this->assertSame([...$before ?? [], 'theirs', 'mine'], array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($seal->auditTable)[0]->timestamps));
+        $this->assertSame([...$before ?? [], 'theirs', 'mine'], \array_map(static fn (Timestamp $timestamp): string => $timestamp->authority, $manager->getCheckpoints($seal->auditTable)[0]->timestamps));
     }
 
     /**
@@ -713,7 +713,7 @@ final class IntegrityManagerTest extends TestCase
         // an RFC 3161 timestamp whose token is not one
         $this->writeTimestamps($seal, $seal->withTimestamp(new Timestamp(Timestamp::RFC3161, 'forged', base64_encode('not a token')))->timestampsColumn());
 
-        $this->assertSame([ViolationKind::InvalidTimestamp], array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getViolations()));
+        $this->assertSame([ViolationKind::InvalidTimestamp], \array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getViolations()));
     }
 
     public function testTheAnchoredCopyFindsDeletedCheckpoints(): void
@@ -741,7 +741,7 @@ final class IntegrityManagerTest extends TestCase
             // the last seal deleted, and its entry rewritten: the database alone cannot tell
             $this->connection()->executeStatement(\sprintf('DELETE FROM %s WHERE id = ?', $this->configuration()->getCheckpointTableName()), [$last->id]);
             $this->assertTrue($manager->verify($table)->isValid());
-            $this->assertSame([[ViolationKind::AnchorMismatch, null]], array_map(static fn (Violation $violation): array => [$violation->kind, $violation->entryId], $manager->verify($table, anchored: $log->read())->getViolations()));
+            $this->assertSame([[ViolationKind::AnchorMismatch, null]], \array_map(static fn (Violation $violation): array => [$violation->kind, $violation->entryId], $manager->verify($table, anchored: $log->read())->getViolations()));
         } finally {
             @unlink($path);
         }
@@ -824,7 +824,7 @@ final class IntegrityManagerTest extends TestCase
         $report = $this->verify(Author::class);
         $this->assertTrue($report->isValid(), json_encode($report->toArray()));
         $this->assertSame([3 - $chainedBefore, $chainedBefore + $chained], [$report->entriesBeforeActivation, $report->entries]);
-        $this->assertContains(ViolationKind::AdoptionInProgress, array_map(static fn (Violation $notice): ViolationKind => $notice->kind, $report->getNotices()));
+        $this->assertContains(ViolationKind::AdoptionInProgress, \array_map(static fn (Violation $notice): ViolationKind => $notice->kind, $report->getNotices()));
 
         $this->assertSame([3 - $chainedBefore, $chained], new IntegrityManager($this->provider)->adopt($this->auditTable(Author::class)));
         $report = $this->verify(Author::class);
@@ -893,7 +893,7 @@ final class IntegrityManagerTest extends TestCase
         HookedStatement::attach($pdo, '/^SELECT \* FROM '.$table.' WHERE id > /i', static function () use (&$walks, $change, $rows, $head, $table, $chain, $connection, $jsonCast): void {
             $values = 1 === ++$walks ? $change : array_intersect_key($rows[1], $change);
             $connection->executeStatement(
-                \sprintf('UPDATE %s SET %s WHERE id = ?', $table, implode(', ', array_map(static fn (string $column): string => $column.' = ?'.('diffs' === $column ? $jsonCast : ''), array_keys($values)))),
+                \sprintf('UPDATE %s SET %s WHERE id = ?', $table, implode(', ', \array_map(static fn (string $column): string => $column.' = ?'.('diffs' === $column ? $jsonCast : ''), array_keys($values)))),
                 [...array_values($values), $rows[1]['id']],
             );
             $connection->executeStatement(\sprintf('UPDATE %s SET hash = ? WHERE audit_table = ?', $chain), [1 === $walks ? $rows[0]['hash'] : $head, $table]);
@@ -1180,7 +1180,7 @@ final class IntegrityManagerTest extends TestCase
         $this->connection()->executeStatement(\sprintf('UPDATE %s SET adoption = ? WHERE audit_table = ?', $this->configuration()->getChainTableName()), [$rows[0]['id'], $table]);
         $manager = new IntegrityManager($this->provider);
 
-        $findings = array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getNotices());
+        $findings = \array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getNotices());
         $this->assertContains(ViolationKind::AdoptionInProgress, $findings);
 
         foreach ([
@@ -1199,7 +1199,7 @@ final class IntegrityManagerTest extends TestCase
 
         // the adoption goes on, then the checkpoints are written
         $this->assertSame([1, \count($rows) - 1], $manager->adopt($table));
-        $this->assertNotContains(ViolationKind::AdoptionInProgress, array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getNotices()));
+        $this->assertNotContains(ViolationKind::AdoptionInProgress, \array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getNotices()));
         $this->assertInstanceOf(Checkpoint::class, $manager->seal($table));
     }
 
@@ -1539,7 +1539,7 @@ final class IntegrityManagerTest extends TestCase
 
         $this->assertSame($check, $checks);
         $rows = $this->rows(Author::class);
-        $this->assertSame(1 === $unchained ? [false, false, true] : [false, false, false], array_map(static fn (array $row): bool => null === $row['hash'], \array_slice($rows, 0, 3)), 'The batch, or the link, is rolled back.');
+        $this->assertSame(1 === $unchained ? [false, false, true] : [false, false, false], \array_map(static fn (array $row): bool => null === $row['hash'], \array_slice($rows, 0, 3)), 'The batch, or the link, is rolled back.');
         $this->assertSame(\array_slice($before, 3), \array_slice($rows, 3));
     }
 
@@ -1593,7 +1593,7 @@ final class IntegrityManagerTest extends TestCase
         $this->assertSame($check, $checks);
         $rows = $this->rows(Author::class);
         // the entry unchained by the other connection stays so
-        $this->assertSame([false, 1 === $unchained, true], array_map(static fn (array $row): bool => null === $row['hash'], \array_slice($rows, 0, 3)), 'The batch, or the link, is rolled back.');
+        $this->assertSame([false, 1 === $unchained, true], \array_map(static fn (array $row): bool => null === $row['hash'], \array_slice($rows, 0, 3)), 'The batch, or the link, is rolled back.');
     }
 
     /**
@@ -1839,7 +1839,7 @@ final class IntegrityManagerTest extends TestCase
         $this->assertInstanceOf(Checkpoint::class, $seal);
         $this->connection()->executeStatement(\sprintf('UPDATE %s SET entry_id = ? WHERE id = ?', $this->configuration()->getCheckpointTableName()), [1, $seal->id]);
 
-        $findings = array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getViolations());
+        $findings = \array_map(static fn (Violation $violation): ViolationKind => $violation->kind, $this->verify(Author::class)->getViolations());
         $this->assertContains(ViolationKind::InvalidSignature, $findings);
     }
 
@@ -2262,7 +2262,7 @@ final class IntegrityManagerTest extends TestCase
     {
         $this->assertSame(
             $expected,
-            array_map(static fn (Violation $violation): array => [$violation->kind, $violation->entryId], $report->getViolations()),
+            \array_map(static fn (Violation $violation): array => [$violation->kind, $violation->entryId], $report->getViolations()),
         );
     }
 
@@ -2273,7 +2273,7 @@ final class IntegrityManagerTest extends TestCase
     {
         $rows = $this->connection()->fetchAllAssociative(\sprintf('SELECT * FROM %s ORDER BY id', $this->auditTable($entity)));
 
-        return array_map(static fn (array $row): array => array_map(static fn (mixed $value): mixed => \is_string($value) ? mb_rtrim($value) : $value, array_change_key_case($row)), $rows);
+        return \array_map(static fn (array $row): array => \array_map(static fn (mixed $value): mixed => \is_string($value) ? mb_rtrim($value) : $value, array_change_key_case($row)), $rows);
     }
 
     /**
@@ -2281,7 +2281,7 @@ final class IntegrityManagerTest extends TestCase
      */
     private function objectIds(string $entity): array
     {
-        return array_map(strval(...), $this->connection()->fetchFirstColumn(\sprintf('SELECT object_id FROM %s ORDER BY id', $this->auditTable($entity))));
+        return \array_map(\strval(...), $this->connection()->fetchFirstColumn(\sprintf('SELECT object_id FROM %s ORDER BY id', $this->auditTable($entity))));
     }
 
     /**
@@ -2289,7 +2289,7 @@ final class IntegrityManagerTest extends TestCase
      */
     private function columns(string $entity): array
     {
-        return array_map(
+        return \array_map(
             static fn (Column $column): string => mb_strtolower($column->getObjectName()->getIdentifier()->getValue()),
             $this->connection()->createSchemaManager()->introspectTableColumnsByUnquotedName($this->auditTable($entity)),
         );

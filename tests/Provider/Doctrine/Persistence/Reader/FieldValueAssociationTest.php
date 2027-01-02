@@ -53,7 +53,7 @@ final class FieldValueAssociationTest extends TestCase
      */
     private function types(FieldValue $value): array
     {
-        return array_map(static fn (Entry $entry): string => $entry->type, $this->createReader()->find(new EntryCriteria(entities: [Car::class], fieldValues: [$value]))->entries);
+        return \array_map(static fn (Entry $entry): string => $entry->type, $this->createReader()->find(new EntryCriteria(entities: [Car::class], fieldValues: [$value]))->entries);
     }
 
     private function entityManager(): EntityManagerInterface

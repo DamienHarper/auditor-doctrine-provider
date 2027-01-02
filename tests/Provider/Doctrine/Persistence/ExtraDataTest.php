@@ -160,7 +160,7 @@ final class ExtraDataTest extends TestCase
         $this->assertCount(2, $entries, 'INSERT + UPDATE must each produce an audit entry.');
 
         // Each entry carries its own extra_data value
-        $calls = array_map(static fn (Entry $e) => $e->extraData['call'], $entries);
+        $calls = \array_map(static fn (Entry $e) => $e->extraData['call'], $entries);
         sort($calls);
         $this->assertSame([1, 2], $calls, 'Each audit entry must have its own extra_data snapshot.');
     }

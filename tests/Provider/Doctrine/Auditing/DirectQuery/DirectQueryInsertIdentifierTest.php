@@ -116,7 +116,7 @@ final class DirectQueryInsertIdentifierTest extends TestCase
      */
     private function entries(string $table): array
     {
-        return array_map(static function (array $row): array {
+        return \array_map(static function (array $row): array {
             $row['diffs'] = json_decode((string) $row['diffs'], true);
 
             return $row;
@@ -133,7 +133,7 @@ final class DirectQueryInsertIdentifierTest extends TestCase
         $changes = $entry['diffs']['changes'];
         ksort($changes);
 
-        return array_map(static function (array $change): array {
+        return \array_map(static function (array $change): array {
             ksort($change);
 
             return $change;

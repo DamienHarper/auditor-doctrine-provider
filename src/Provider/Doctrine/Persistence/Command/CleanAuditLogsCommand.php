@@ -69,7 +69,7 @@ final class CleanAuditLogsCommand extends Command
         $pruner = new RetentionPruner($provider);
 
         $keep = $input->getArgument('keep');
-        $keep = (\is_array($keep) ? $keep[0] : $keep);
+        $keep = \is_array($keep) ? $keep[0] : $keep;
 
         /** @var ?string $date */
         $date = $input->getOption('date');
@@ -119,7 +119,7 @@ final class CleanAuditLogsCommand extends Command
             $io->writeln('Per-entity retention policies (they override the global cutoff for these entities):');
             $io->table(
                 ['Entity', 'Max age', 'Max entries'],
-                array_map(
+                \array_map(
                     static fn (string $entity, RetentionPolicy $policy): array => [$entity, $policy->maxAge ?? '-', $policy->maxEntries ?? '-'],
                     array_keys($policies),
                     $policies,

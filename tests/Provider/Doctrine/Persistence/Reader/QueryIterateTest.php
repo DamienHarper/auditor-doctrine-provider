@@ -39,8 +39,8 @@ final class QueryIterateTest extends TestCase
         $this->assertNotEmpty($entries, 'The blog fixtures must have produced author audit entries.');
         $this->assertCount(\count($entries), $rows);
         $this->assertSame(
-            array_map(static fn (Entry $entry): string => $entry->objectId, $entries),
-            array_map(static fn (array $row): string => (string) $row['object_id'], $rows),
+            \array_map(static fn (Entry $entry): string => $entry->objectId, $entries),
+            \array_map(static fn (array $row): string => (string) $row['object_id'], $rows),
         );
     }
 
@@ -118,10 +118,10 @@ final class QueryIterateTest extends TestCase
         $orders['order by date alone'] = static fn (Query $query): Query => $query->resetOrderBy()->addOrderBy(Query::CREATED_AT, 'DESC');
 
         foreach ($orders as $name => $order) {
-            $expected = array_map(static fn (Entry $entry): int => (int) $entry->id, $order($this->createAuthorQuery())->execute());
+            $expected = \array_map(static fn (Entry $entry): int => (int) $entry->id, $order($this->createAuthorQuery())->execute());
             $rows = iterator_to_array($order($this->createAuthorQuery())->iterate());
 
-            $ids = array_map(static fn (array $row): int => is_numeric($row['id']) ? (int) $row['id'] : 0, $rows);
+            $ids = \array_map(static fn (array $row): int => is_numeric($row['id']) ? (int) $row['id'] : 0, $rows);
             if (\in_array($name, ['order by date alone', 'order not ending with the id'], true)) {
                 sort($expected);
                 sort($ids);

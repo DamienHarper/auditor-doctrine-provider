@@ -123,7 +123,7 @@ final class DirectQueryAuditor
 
             [$entityManager, $classes] = $found;
             // a statement on several tables is looked at for the first one whose entities do not ignore it
-            $entities = array_values(array_filter(array_map(static fn (ClassMetadata $meta): string => $meta->getName(), $classes), $this->provider->isAudited(...)));
+            $entities = array_values(array_filter(\array_map(static fn (ClassMetadata $meta): string => $meta->getName(), $classes), $this->provider->isAudited(...)));
             $mode = [] === $entities ? Configuration::DIRECT_QUERIES_IGNORE : $this->modeOf($entities);
             if (Configuration::DIRECT_QUERIES_IGNORE === $mode && (!$collectionDeletion || [] === $entities)) {
                 continue;
@@ -206,7 +206,7 @@ final class DirectQueryAuditor
      */
     private function modeOf(array $entities): string
     {
-        $modes = array_map($this->configuration()->getDirectQueriesFor(...), $entities);
+        $modes = \array_map($this->configuration()->getDirectQueriesFor(...), $entities);
         foreach ([Configuration::DIRECT_QUERIES_AUDIT, Configuration::DIRECT_QUERIES_WARN] as $mode) {
             if (\in_array($mode, $modes, true)) {
                 return $mode;
@@ -411,7 +411,7 @@ final class DirectQueryAuditor
             // consecutive identifiers (one row, or innodb_autoinc_lock_mode 0 or 1), apart by auto_increment_increment
             $first = (int) $lastInsertId;
             $increment = $this->autoIncrement($write)[1];
-            $inserted = array_values($this->reselectRows($write, $rows, array_map(static fn (int $k): string => (string) ($first + $k * $increment), range(0, $count - 1))));
+            $inserted = array_values($this->reselectRows($write, $rows, \array_map(static fn (int $k): string => (string) ($first + $k * $increment), range(0, $count - 1))));
             if (\count($inserted) !== $count) {
                 $reason = \sprintf('%d of the %d rows it inserted could be read back by their identifiers', \count($inserted), $count);
                 $this->refuse($write, $entities, $reason);
@@ -913,7 +913,7 @@ final class DirectQueryAuditor
         $services = $this->provider->getAuditingServices();
 
         // the audited entities and the auditing entity managers can change after the first statement
-        $version = implode("\0", $entities)."\0".implode(',', array_map(spl_object_id(...), $services));
+        $version = implode("\0", $entities)."\0".implode(',', \array_map(spl_object_id(...), $services));
         if (isset($this->tables[$driverConnection]) && $this->tables[$driverConnection][0] === $version) {
             return [$this->tables[$driverConnection][1], $this->tables[$driverConnection][2]];
         }

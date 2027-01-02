@@ -80,7 +80,7 @@ final class SchemaManager1AEM2SEMTest extends TestCase
         foreach ($storageServices as $name => $storageService) {
             $connection = $storageService->getEntityManager()->getConnection();
             $schemaManager = $connection->createSchemaManager();
-            $tables = array_map(
+            $tables = \array_map(
                 static fn (Table $t): string => $t->getName(),
                 $schemaManager->listTables()
             );

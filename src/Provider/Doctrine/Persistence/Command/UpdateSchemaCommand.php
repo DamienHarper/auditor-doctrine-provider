@@ -78,7 +78,7 @@ final class UpdateSchemaCommand extends Command
         if ([] !== $legacyTables) {
             $io->error([
                 \sprintf('%d audit table(s) are still on the legacy v1 schema:', \count($legacyTables)),
-                ...array_map(static fn (string $t): string => '  - '.$t, $legacyTables),
+                ...\array_map(static fn (string $t): string => '  - '.$t, $legacyTables),
                 '',
                 'Running audit:schema:update on v1 tables would silently drop transaction_hash and',
                 'related columns, destroying data that can be preserved.',

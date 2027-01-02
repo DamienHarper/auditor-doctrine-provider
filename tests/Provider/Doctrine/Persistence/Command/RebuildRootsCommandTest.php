@@ -191,7 +191,7 @@ final class RebuildRootsCommandTest extends TestCase
     private function rows(): array
     {
         $rows = $this->connection()->fetchAllNumeric('SELECT root_class, root_id, root_path, audit_table, object_id, transaction_id, created_at FROM audit_root');
-        $rows = array_map(static fn (array $row): array => array_map(strval(...), $row), $rows);
+        $rows = \array_map(static fn (array $row): array => \array_map(\strval(...), $row), $rows);
         sort($rows);
 
         return $rows;

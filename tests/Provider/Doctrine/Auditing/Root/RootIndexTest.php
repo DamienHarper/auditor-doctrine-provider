@@ -220,7 +220,7 @@ final class RootIndexTest extends TestCase
     {
         $rows = $this->entityManager()->getConnection()->fetchAllNumeric('SELECT root_class, root_id, root_path, audit_table, object_id FROM audit_root ORDER BY root_path, audit_table, object_id, id');
 
-        return array_map(static fn (array $row): array => array_map(strval(...), $row), $rows);
+        return \array_map(static fn (array $row): array => \array_map(\strval(...), $row), $rows);
     }
 
     private function entityManager(): EntityManagerInterface

@@ -291,7 +291,7 @@ final class Query implements QueryInterface
             ->fetchAllAssociative()
         ;
 
-        return array_map(function (array $row): TransactionSummary {
+        return \array_map(function (array $row): TransactionSummary {
             $lastAt = $row['last_at'];
             \assert(\is_string($lastAt));
 
@@ -1044,7 +1044,7 @@ final class Query implements QueryInterface
             $rows = $first->connection->fetchAllAssociative($sql, $params, $types);
         }
 
-        return array_map(static function (array $row) use ($first): TransactionSummary {
+        return \array_map(static function (array $row) use ($first): TransactionSummary {
             $lastAt = $row['last_at'];
             \assert(\is_string($lastAt));
 
@@ -1203,7 +1203,7 @@ final class Query implements QueryInterface
             if ([] !== $met) {
                 $latest = [];
                 // by chunks: old SQLite versions bind at most 999 parameters
-                foreach (array_chunk(array_map(strval(...), array_keys($met)), 500) as $chunk) {
+                foreach (array_chunk(\array_map(\strval(...), array_keys($met)), 500) as $chunk) {
                     $latest += $this->buildTransactionQueryBuilder()
                         ->select(\sprintf('%s AS tx, MAX(at.created_at) AS last_at', $column))
                         ->andWhere(\sprintf('%s IN (:walk_transactions)', $column))
@@ -1275,7 +1275,7 @@ final class Query implements QueryInterface
     private function summaries(array $found, int $limit, int $offset): array
     {
         $column = $this->transactionColumn();
-        $page = array_map(fn (array $transaction): array => [$transaction[0], $transaction[1], new \DateTimeImmutable($transaction[2], $this->timezone)], array_values($found));
+        $page = \array_map(fn (array $transaction): array => [$transaction[0], $transaction[1], new \DateTimeImmutable($transaction[2], $this->timezone)], array_values($found));
         usort($page, static fn (array $a, array $b): int => [$b[2], $b[0] ?? '', $b[1] ?? 0] <=> [$a[2], $a[0] ?? '', $a[1] ?? 0]);
         $page = \array_slice($page, $offset, $limit);
 
@@ -1290,7 +1290,7 @@ final class Query implements QueryInterface
             ->fetchAllKeyValue()
         ;
 
-        return array_map(fn (array $transaction): TransactionSummary => new TransactionSummary(
+        return \array_map(fn (array $transaction): TransactionSummary => new TransactionSummary(
             $transaction[0],
             $transaction[1],
             null === $transaction[0] ? $this->table : null,

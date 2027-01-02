@@ -22,7 +22,7 @@ trait ObsoleteAttributesReportTrait
         $io->text(\sprintf('<comment>%d</comment> entity class(es) still use attributes of a previous version:', \count($obsolete)));
 
         // a list rather than a block, which would cut the class names
-        $io->listing(array_map(
+        $io->listing(\array_map(
             static fn (string $entity, array $attributes): string => \sprintf('<info>%s</info> (%s)', $entity, implode(', ', $attributes)),
             array_keys($obsolete),
             $obsolete,
